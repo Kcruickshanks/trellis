@@ -1,9 +1,7 @@
 import type { Metadata } from "next";
-import { Fraunces, DM_Sans, Geist } from "next/font/google";
-import "./globals.css";
+import { Fraunces, DM_Sans } from "next/font/google";
 import { cn } from "@/lib/utils";
-
-const geist = Geist({subsets:['latin'],variable:'--font-sans'});
+import "./globals.css";
 
 const fraunces = Fraunces({
   subsets: ["latin"],
@@ -13,7 +11,7 @@ const fraunces = Fraunces({
 
 const dmSans = DM_Sans({
   subsets: ["latin"],
-  variable: "--font-body",
+  variable: "--font-sans",
   display: "swap",
 });
 
@@ -29,7 +27,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={cn(fraunces.variable, dmSans.variable, "font-sans", geist.variable)}>
+    <html lang="en" className={cn(fraunces.variable, dmSans.variable, "font-sans")}>
       <body>{children}</body>
     </html>
   );

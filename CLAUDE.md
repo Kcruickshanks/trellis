@@ -134,32 +134,54 @@ A fusion of organic warmth, restrained elegance, and energetic trading card desi
 - High confidence → silent save + inline badge. Medium → gentle suggestion. Never intrusive.
 - Always inject lessons before agent calls. Knowledge is on-demand (relevance-matched).
 
-## Phased Build Plan
+## Phased Build Plan (Revised)
 
-The project is built in 5 phases. Each phase is independently testable. Claude builds the code; Kyle provides feedback at key decision points.
+The project is built in 7 incremental phases. Each phase ends with something Kyle can verify in the browser. See `trellis-prototype-plan.md` for the original vision document and the approved plan at `.claude/plans/synthetic-weaving-kay.md` for the refined build order.
 
-1. **MVP** (~2-3 sessions): Orchestrator + Interview + 3 agents + hero workflow + memory + simple cards
-2. **Theater + Builder** (~1-2 sessions): Execution Theater + lineup builder + workflow editor + templates
-3. **Progression** (~1-2 sessions): XP, levels, card evolution, badges, Memory panel
-4. **Depth** (~1-2 sessions): Sub-agent hierarchies, knowledge browser, habit detection
-5. **Beta** (~1-2 sessions): Onboarding, auth, landing page, polish
+### Current Progress
+- **Phase 1: Skeleton + Design Tokens** — COMPLETE
+- **Phase 2: Chat Shell** — COMPLETE
+- **Phase 3: First LLM Integration** — COMPLETE
+- **Phase 4: Hardcoded Team + Orchestrator** — NEXT
 
-"Session" = one focused Claude Code working session with Kyle available for feedback. Bottleneck is design iteration and Kyle's input, not coding speed.
+### Phase Summary
+1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
+2. **Chat Shell** — Chat UI with message list + input ✅
+3. **First LLM Integration** — Claude Sonnet streaming via SSE, markdown rendering ✅
+4. **Hardcoded Team + Orchestrator** — 3 named agents, Haiku intent routing, rich handoffs
+5. **Database + Persistence** — Supabase + Drizzle, teams/agents/conversations persist
+6. **The Interview + Trading Cards** — Conversational agent creation, archetype picker, card reveal
+7. **Memory + Execution Theater** — Lesson memory, visual agent activity panel
 
-See `trellis-prototype-plan.md` for the full plan with verification steps.
+### Key Decisions Made
+- **Database**: Supabase PostgreSQL via Drizzle ORM (not SQLite — incompatible with Vercel)
+- **Intent routing**: Claude Haiku for classification (fast, cheap, universal — not rule-based)
+- **No adapter directory**: Next.js API routes ARE the adapter layer
+- **No React Flow yet**: Flexbox lineup is sufficient until genuine graph editing is needed
+- **Modules built incrementally**: Start with 5, not 11. Add modules as features ship.
+- **System prompts**: Template-based interpolation for MVP, LLM-generated prompts later
 
 ## File Structure Reference
 
 ```
 src/
-  lib/           → Backend modules (modular monolith)
-    modules.ts   → Composition root (wires everything)
-    orchestrator/ → Layer 1
-    [module]/     → Layer 2 modules (10 total)
-    shared-types/ → Shared TypeScript interfaces
-    shared/       → Cross-cutting utilities
-    db/           → Drizzle schema + migrations
-  app/           → Next.js pages + API routes (routes ARE the adapter)
-  components/    → React components
-  templates/     → Pre-built team + agent configs
+  lib/                    → Backend modules (modular monolith)
+    modules.ts            → Composition root (wires everything) — Phase 4
+    agent-execution/      → LLM calls via Anthropic SDK (ONLY module touching SDK) ✅
+    orchestrator/         → Layer 1: intent routing + handoffs — Phase 4
+    agent-management/     → Agent CRUD + Interview — Phase 5-6
+    team/                 → Team CRUD — Phase 5
+    conversation/         → Message persistence — Phase 5
+    memory/               → Lessons, Knowledge — Phase 7
+    realtime/             → SSE for Execution Theater — Phase 7
+    db/                   → Drizzle schema + Supabase connection — Phase 5
+    templates/            → Hardcoded team/agent configs — Phase 4
+  app/                    → Next.js pages + API routes (routes ARE the adapter)
+    api/chat/route.ts     → Chat endpoint with SSE streaming ✅
+    chat/page.tsx         → Chat page ✅
+    page.tsx              → Landing page ✅
+  components/
+    chat/                 → ChatPanel, MessageInput ✅
+    builder/              → Trading cards, Interview, Lineup — Phase 6
+    ui/                   → shadcn/ui components ✅
 ```

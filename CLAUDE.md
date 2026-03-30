@@ -142,13 +142,14 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 - **Phase 1: Skeleton + Design Tokens** — COMPLETE
 - **Phase 2: Chat Shell** — COMPLETE
 - **Phase 3: First LLM Integration** — COMPLETE
-- **Phase 4: Hardcoded Team + Orchestrator** — NEXT
+- **Phase 4: Hardcoded Team + Orchestrator** — COMPLETE
+- **Phase 5: Database + Persistence** — NEXT
 
 ### Phase Summary
 1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
 2. **Chat Shell** — Chat UI with message list + input ✅
 3. **First LLM Integration** — Claude Sonnet streaming via SSE, markdown rendering ✅
-4. **Hardcoded Team + Orchestrator** — 3 named agents, Haiku intent routing, rich handoffs
+4. **Hardcoded Team + Orchestrator** — 3 agents, Haiku intent routing, rich handoffs, multi-bubble streaming ✅
 5. **Database + Persistence** — Supabase + Drizzle, teams/agents/conversations persist
 6. **The Interview + Trading Cards** — Conversational agent creation, archetype picker, card reveal
 7. **Memory + Execution Theater** — Lesson memory, visual agent activity panel
@@ -160,28 +161,43 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 - **No React Flow yet**: Flexbox lineup is sufficient until genuine graph editing is needed
 - **Modules built incrementally**: Start with 5, not 11. Add modules as features ship.
 - **System prompts**: Template-based interpolation for MVP, LLM-generated prompts later
+- **Single team lead**: Users interact with ONE team lead who delegates to specialists. No multi-lead UI.
+- **Visible agent output**: Each agent's output gets its own chat bubble (Option A). Execution Theater in Phase 7 will enhance this.
+- **Testing**: Vitest for unit tests. 24 tests covering templates, prompt assembler, router, orchestrator.
+
+### Backlog
+See `docs/backlog.md` for known issues and feature gaps found during testing.
 
 ## File Structure Reference
 
 ```
 src/
   lib/                    → Backend modules (modular monolith)
-    modules.ts            → Composition root (wires everything) — Phase 4
+    modules.ts            → Composition root (wires everything) ✅
     agent-execution/      → LLM calls via Anthropic SDK (ONLY module touching SDK) ✅
-    orchestrator/         → Layer 1: intent routing + handoffs — Phase 4
+    orchestrator/         → Layer 1: intent routing + handoffs ✅
+      types.ts            → OrchestratorEvent, HandoffEnvelope, RouteDecision, etc.
+      router.ts           → Haiku intent classification (direct/single_agent/team)
+      prompt-assembler.ts → Rich handoff envelope construction
+      index.ts            → createOrchestrator() factory
+    templates/            → Hardcoded team/agent configs ✅
+      content-team.ts     → Riley, Morgan, Casey + directAnswerPrompt
     agent-management/     → Agent CRUD + Interview — Phase 5-6
     team/                 → Team CRUD — Phase 5
     conversation/         → Message persistence — Phase 5
     memory/               → Lessons, Knowledge — Phase 7
     realtime/             → SSE for Execution Theater — Phase 7
     db/                   → Drizzle schema + Supabase connection — Phase 5
-    templates/            → Hardcoded team/agent configs — Phase 4
   app/                    → Next.js pages + API routes (routes ARE the adapter)
-    api/chat/route.ts     → Chat endpoint with SSE streaming ✅
+    api/chat/route.ts     → Chat endpoint — thin SSE adapter over orchestrator ✅
     chat/page.tsx         → Chat page ✅
     page.tsx              → Landing page ✅
   components/
-    chat/                 → ChatPanel, MessageInput ✅
+    chat/                 → ChatPanel (multi-agent streaming), MessageInput ✅
     builder/              → Trading cards, Interview, Lineup — Phase 6
     ui/                   → shadcn/ui components ✅
+  docs/
+    backlog.md            → Known issues + feature gaps
+    superpowers/specs/    → Design specs
+    superpowers/plans/    → Implementation plans
 ```

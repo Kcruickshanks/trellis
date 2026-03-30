@@ -131,7 +131,12 @@ export function ChatPanel() {
             const line = event.trim();
             if (!line.startsWith("data: ")) continue;
 
-            const json = JSON.parse(line.slice(6));
+            let json;
+            try {
+              json = JSON.parse(line.slice(6));
+            } catch {
+              continue;
+            }
 
             if (json.type === "status" && json.agent) {
               setHasStartedResponse(true);
@@ -170,10 +175,17 @@ export function ChatPanel() {
                   },
                 ]);
               } else {
+                const errorMsg = friendlyError(new Error(json.content));
                 setMessages((prev) =>
                   prev.map((m) =>
                     m.id === errorId
-                      ? { ...m, content: m.content || friendlyError(new Error(json.content)), agent: m.content ? m.agent : "System" }
+                      ? {
+                          ...m,
+                          content: m.content
+                            ? `${m.content}\n\n_${errorMsg}_`
+                            : errorMsg,
+                          agent: m.content ? m.agent : "System",
+                        }
                       : m,
                   ),
                 );

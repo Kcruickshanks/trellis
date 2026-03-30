@@ -1,24 +1,34 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { orchestrator } from "@/lib/modules";
-import type { ChatMessage } from "@/lib/agent-execution/types";
+
+const ChatMessageSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  content: z.string(),
+});
+
+const BodySchema = z.object({
+  message: z.string().min(1),
+  history: z.array(ChatMessageSchema).optional().default([]),
+});
 
 export async function POST(req: NextRequest) {
-  const body = (await req.json()) as { message: string; history?: ChatMessage[] };
+  const parsed = BodySchema.safeParse(await req.json());
 
-  if (!body.message || typeof body.message !== "string") {
+  if (!parsed.success) {
     return NextResponse.json(
       { error: "Message is required" },
       { status: 400 },
     );
   }
 
-  const history: ChatMessage[] = body.history ?? [];
+  const { message, history } = parsed.data;
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        for await (const event of orchestrator.handleMessage(body.message, history)) {
+        for await (const event of orchestrator.handleMessage(message, history)) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

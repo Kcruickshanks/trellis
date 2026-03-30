@@ -55,6 +55,32 @@ describe("router", () => {
     expect(result.intent).toBe("direct");
   });
 
+  it("extracts JSON from markdown code fences", async () => {
+    const mock = createMockAgentExecution({
+      executeAgent: async () => ({
+        content: '```json\n{"intent": "team", "agentId": null, "reasoning": "complex request"}\n```',
+        inputTokens: 10,
+        outputTokens: 10,
+      }),
+    });
+    const router = createRouter(mock, contentTeam);
+    const result = await router.classifyIntent("Write a blog post", []);
+    expect(result.intent).toBe("team");
+  });
+
+  it("extracts JSON when surrounded by extra text", async () => {
+    const mock = createMockAgentExecution({
+      executeAgent: async () => ({
+        content: 'Here is my classification:\n{"intent": "team", "agentId": null, "reasoning": "needs research"}',
+        inputTokens: 10,
+        outputTokens: 10,
+      }),
+    });
+    const router = createRouter(mock, contentTeam);
+    const result = await router.classifyIntent("Write about dogs", []);
+    expect(result.intent).toBe("team");
+  });
+
   it("uses Haiku model for classification", async () => {
     let capturedModel: string | undefined;
     const mock = createMockAgentExecution({

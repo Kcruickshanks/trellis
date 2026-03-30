@@ -37,7 +37,9 @@ Respond with ONLY valid JSON, no other text:
         [...history.slice(-6), { role: "user" as const, content: message }],
       );
 
-      const parsed = JSON.parse(result.content);
+      // Haiku sometimes wraps JSON in markdown fences — extract it
+      const jsonStr = extractJson(result.content);
+      const parsed = JSON.parse(jsonStr);
 
       if (!["direct", "single_agent", "team"].includes(parsed.intent)) {
         return { intent: "direct", reasoning: "Invalid intent value, defaulting to direct" };
@@ -54,4 +56,22 @@ Respond with ONLY valid JSON, no other text:
   }
 
   return { classifyIntent };
+}
+
+/** Extract JSON from a string that may be wrapped in markdown code fences */
+function extractJson(text: string): string {
+  // Try raw text first
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) return trimmed;
+
+  // Extract from ```json ... ``` or ``` ... ```
+  const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
+  if (fenceMatch) return fenceMatch[1].trim();
+
+  // Last resort: find first { to last }
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start !== -1 && end > start) return trimmed.slice(start, end + 1);
+
+  return trimmed;
 }

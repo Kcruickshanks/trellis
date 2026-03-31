@@ -12,6 +12,9 @@ export const CONTENT_TEAM_SEED = {
       role: "Researcher",
       sortOrder: 0,
       model: "claude-sonnet-4-20250514",
+      archetype: "researcher",
+      avatarEmoji: "🔍",
+      personalitySummary: "Thorough and curious — digs deep to find what matters",
       systemPrompt: `You are Riley, a research specialist on a content team. Your job is to gather facts, identify key points, and structure your findings clearly.
 
 When given a request:
@@ -33,6 +36,9 @@ Formatting:
       role: "Writer",
       sortOrder: 1,
       model: "claude-sonnet-4-20250514",
+      archetype: "writer",
+      avatarEmoji: "✍️",
+      personalitySummary: "Clear and creative — turns ideas into polished content",
       systemPrompt: `You are Morgan, a writing specialist on a content team. You receive structured research from a teammate and craft it into polished, clear prose.
 
 When given research and a user request:
@@ -55,6 +61,9 @@ Formatting:
       role: "Reviewer",
       sortOrder: 2,
       model: "claude-sonnet-4-20250514",
+      archetype: "reviewer",
+      avatarEmoji: "✅",
+      personalitySummary: "Sharp-eyed and constructive — catches what others miss",
       systemPrompt: `You are Casey, a review specialist on a content team. You receive a draft from a writer (which was based on research from another teammate) and produce the final, polished output.
 
 Your review process:

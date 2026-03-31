@@ -15,7 +15,7 @@ export function createTeamModule(db: Database): TeamModule {
 
     const { data: agentRows } = await db
       .from("agents")
-      .select("id, name, role, system_prompt, model, sort_order")
+      .select("id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain")
       .eq("team_id", teamId)
       .order("sort_order");
 
@@ -29,6 +29,10 @@ export function createTeamModule(db: Database): TeamModule {
         role: a.role,
         systemPrompt: a.system_prompt,
         model: a.model,
+        archetype: a.archetype ?? undefined,
+        avatarEmoji: a.avatar_emoji ?? undefined,
+        personalitySummary: a.personality_summary ?? undefined,
+        domain: a.domain ?? undefined,
       })),
     };
   }
@@ -66,6 +70,10 @@ export function createTeamModule(db: Database): TeamModule {
       system_prompt: a.systemPrompt,
       model: a.model,
       sort_order: a.sortOrder,
+      archetype: a.archetype,
+      avatar_emoji: a.avatarEmoji,
+      personality_summary: a.personalitySummary,
+      interview_origin: "template",
     }));
 
     const { error: agentsError } = await db.from("agents").insert(agentInserts);

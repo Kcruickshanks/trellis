@@ -152,7 +152,7 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 4. **Hardcoded Team + Orchestrator** — 3 agents, Haiku intent routing, rich handoffs, multi-bubble streaming ✅
 5. **Database + Persistence** — Supabase + Drizzle, teams/agents/conversations persist
 6. **The Interview + Trading Cards** — Conversational agent creation, archetype picker, card reveal
-7. **Memory + Execution Theater** — Lesson memory, visual agent activity panel
+7. **Memory + Execution Theater** — Lesson memory, visual agent activity panel, cross-conversation memory for the team lead
 
 ### Key Decisions Made
 - **Database**: Supabase PostgreSQL via Drizzle ORM (not SQLite — incompatible with Vercel)
@@ -164,6 +164,38 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 - **Single team lead**: Users interact with ONE team lead who delegates to specialists. No multi-lead UI.
 - **Visible agent output**: Each agent's output gets its own chat bubble (Option A). Execution Theater in Phase 7 will enhance this.
 - **Testing**: Vitest for unit tests. 24 tests covering templates, prompt assembler, router, orchestrator.
+
+### Phase 7 Memory Design Direction
+
+Kyle's goal: the team lead should remember things across ALL conversations — not just the current session. "I want the team lead to always be able to pull back stuff that was talked about in any chat."
+
+**Design inspiration:** [Signet AI open-source memory handler](https://github.com/Signet-AI/signetai) — study this repo before building Phase 7 memory.
+
+**Key patterns to adopt from Signet:**
+
+1. **Session-start injection** — At the start of every new conversation, retrieve the top-N relevant memories from past conversations and inject them into the team lead's system prompt. The user doesn't have to do anything; the team lead just "remembers."
+
+2. **Session-end extraction** — After each conversation ends, run an async LLM pass to extract learnings (decisions made, facts stated, preferences expressed) and store them as memory rows. Doesn't block the user.
+
+3. **Hybrid retrieval** — Find relevant memories using both semantic similarity (70%) and keyword matching (30%). Semantic finds conceptual matches; keyword finds exact project names, dates, etc.
+
+4. **Memory types** — Align with Trellis's planned types but add structure:
+   - **Lessons** (corrections): "Don't use bullet points in my deliverables"
+   - **Knowledge** (saved context): "Client X prefers formal tone, works in healthcare"
+   - **Habits** (auto-detected patterns): "User always asks for a shorter version after review"
+   - **Decisions** (cross-chat): "Team switched to PostgreSQL on 2026-03-15 because of Vercel incompatibility"
+
+5. **Deduplication** — Track which memories were already injected in the current conversation so the team lead doesn't repeat itself.
+
+6. **Knowledge graph (future)** — Entities (projects, clients, tools) with relationships. Constraints (always-surfaced rules) vs. aspects (context-dependent facts). This is post-MVP but worth designing toward.
+
+7. **Confidence + decay** — Each memory has an importance score. Memories decay unless pinned or frequently used. Explicit user-saved memories don't decay.
+
+**What this means for Phase 7 architecture:**
+- Extend the `memory/` module with `getContextForConversation(userId)` — called at conversation start
+- Extend the orchestrator to call this and inject into the team lead's system prompt
+- Add an async post-conversation job: `extractAndSaveMemories(conversationId)` — called after `done` event
+- UI: "Team Lead remembered X from a previous conversation" badge (subtle, expandable)
 
 ### Backlog
 See `docs/backlog.md` for known issues and feature gaps found during testing.
@@ -185,7 +217,7 @@ src/
     agent-management/     → Agent CRUD + Interview — Phase 5-6
     team/                 → Team CRUD — Phase 5
     conversation/         → Message persistence — Phase 5
-    memory/               → Lessons, Knowledge — Phase 7
+    memory/               → Lessons, Knowledge, cross-chat recall — Phase 7
     realtime/             → SSE for Execution Theater — Phase 7
     db/                   → Drizzle schema + Supabase connection — Phase 5
   app/                    → Next.js pages + API routes (routes ARE the adapter)

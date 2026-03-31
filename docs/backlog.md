@@ -8,17 +8,9 @@ Everything we've found that needs attention — bugs, missing features, and UX g
 
 Bugs and unexpected behavior found during testing.
 
-### 1. Follow-ups don't route back to the previous agent
+### ~~1. Follow-ups don't route back to the previous agent~~ — FIXED in Phase 5
 
-**Found:** 2026-03-30 (Phase 4 testing)
-
-**What happened:** User asked Casey to proofread text. Then said "make it shorter." Haiku classified the follow-up as "direct" and routed to Trellis, which compressed the explanation instead of shortening the corrected text.
-
-**What should happen:** Follow-ups after an agent response should route back to that agent (or at least include context about what was just worked on). "Make it shorter" means "shorten the text you just worked on," not "give me a shorter explanation."
-
-**Where to fix:** `src/lib/orchestrator/router.ts` — the router needs awareness of which agent last responded. May also need the orchestrator to pass "last agent" context to the router. Likely needs Phase 5 persistence to track conversation state properly.
-
-**Severity:** Medium — affects conversational flow with agents
+**Fixed:** 2026-03-30 (Phase 5). The orchestrator now tracks `last_agent_id` on the conversation record and passes it to the router. The router's system prompt includes follow-up handling instructions so short follow-ups ("make it shorter", "try again") route back to the agent that just responded.
 
 ---
 
@@ -35,3 +27,21 @@ Capabilities that don't exist yet but will be needed.
 **What's needed:** Give agents tools — starting with web search for Riley. The Anthropic SDK supports tool use natively. The architecture is ready: tool support would be contained to `src/lib/agent-execution/` (the only module that touches the SDK). Orchestrator and prompt assembler wouldn't change.
 
 **Severity:** High — undermines the core value proposition until addressed
+
+---
+
+### ~~3. Conversation dropdown shows nothing on fresh accounts~~ — FIXED in Phase 5
+
+**Fixed:** 2026-03-31 (Phase 5 bug fix round). The dropdown now always opens and shows "New Chat" at the top plus "No previous chats" when empty.
+
+---
+
+### 4. Conversation switcher dropdown UI could be more polished
+
+**Found:** 2026-03-31 (Phase 5 testing by Kyle)
+
+**What happened:** The dropdown layout works but feels rough. Kyle flagged it as "could be better."
+
+**What should happen:** Revisit the dropdown design in a future polish pass — consider better spacing, transitions, or a small sidebar approach.
+
+**Severity:** Low — functional, just not beautiful yet

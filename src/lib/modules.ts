@@ -3,6 +3,7 @@ import { createDb } from "./db";
 import { createUserModule } from "./user";
 import { createTeamModule } from "./team";
 import { createConversationModule } from "./conversation";
+import { createAgentManagementModule } from "./agent-management";
 import { createOrchestrator } from "./orchestrator";
 import { directAnswerPrompt } from "./templates/content-team";
 import type { TeamTemplate } from "./shared-types/team";
@@ -13,6 +14,7 @@ const agentExecution = createAgentExecutionModule();
 const userModule = createUserModule(db);
 const teamModule = createTeamModule(db);
 const conversationModule = createConversationModule(db);
+const agentManagementModule = createAgentManagementModule(db);
 
 /**
  * Create an orchestrator for a specific team.
@@ -27,5 +29,6 @@ export {
   userModule,
   teamModule,
   conversationModule,
+  agentManagementModule,
   createOrchestratorForTeam,
 };

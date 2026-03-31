@@ -5,6 +5,10 @@ export interface AgentTemplate {
   role: string;
   systemPrompt: string;
   model: string;
+  archetype?: string;
+  avatarEmoji?: string;
+  personalitySummary?: string;
+  domain?: string;
 }
 
 /** A team of agents with a defined execution order */

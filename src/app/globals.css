@@ -32,9 +32,8 @@
   --color-card-writer: #E0675A;
   --color-card-analyst: #7C5CBF;
   --color-card-reviewer: #3A8F6B;
-  --color-card-planner: #5B7FA5;
-  --color-card-communicator: #CC8E35;
-  --color-card-custom: #1B4332;
+  --color-card-strategist: #4A7C8F;
+  --color-card-engineer: #2D7D4F;
 
   /* ---- Status Colors (muted, never shouty) ---- */
   --color-status-complete: #A3B18A;

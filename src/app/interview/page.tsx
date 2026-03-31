@@ -14,41 +14,52 @@ export default function InterviewPage() {
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [isStarting, setIsStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
   const [cardData, setCardData] = useState<Partial<CardUpdateData>>({});
   const [phase, setPhase] = useState("purpose");
   const [showArchetypePicker, setShowArchetypePicker] = useState(false);
   const [finalized, setFinalized] = useState(false);
 
-  // Start interview session on mount
-  const startSession = useCallback(async () => {
-    if (isStarting || sessionId || !anonymousId) return;
-    setIsStarting(true);
-    try {
-      const res = await fetch("/api/interview/start", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Anonymous-Id": anonymousId,
-        },
-        body: JSON.stringify({}),
-      });
-      const data = await res.json();
-      if (data.sessionId) {
-        setSessionId(data.sessionId);
-      }
-    } catch (error) {
-      console.error("Failed to start interview:", error);
-    } finally {
-      setIsStarting(false);
-    }
-  }, [anonymousId, isStarting, sessionId]);
-
-  // Auto-start on mount
+  // Start interview session on mount — runs once when anonymousId is available
   useEffect(() => {
-    if (anonymousId && !sessionId && !isStarting) {
-      startSession();
-    }
-  }, [anonymousId, sessionId, isStarting, startSession]);
+    if (!anonymousId || sessionId || isStarting || startError) return;
+    let cancelled = false;
+    setIsStarting(true);
+
+    fetch("/api/interview/start", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Anonymous-Id": anonymousId,
+      },
+      body: JSON.stringify({}),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(`Server error ${res.status}: ${text.slice(0, 100)}`);
+        }
+        return res.json() as Promise<{ sessionId?: string }>;
+      })
+      .then((data) => {
+        if (!cancelled && data.sessionId) {
+          setSessionId(data.sessionId);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.error("Failed to start interview:", error);
+          setStartError(error instanceof Error ? error.message : "Failed to start interview");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsStarting(false);
+      });
+
+    return () => { cancelled = true; };
+  // Intentionally only depends on anonymousId — starts once when identity is ready
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anonymousId]);
 
   const handleCardUpdate = useCallback((data: Partial<CardUpdateData>) => {
     setCardData((prev) => ({ ...prev, ...data }));
@@ -124,6 +135,11 @@ export default function InterviewPage() {
               onFinalized={handleFinalized}
               onShowArchetypePicker={() => setShowArchetypePicker(true)}
             />
+          ) : startError ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8">
+              <div className="text-sm text-red-500">Failed to start interview</div>
+              <div className="text-xs text-[var(--color-text-secondary)]">{startError}</div>
+            </div>
           ) : (
             <div className="flex flex-1 items-center justify-center">
               <div className="text-[var(--color-text-secondary)]">

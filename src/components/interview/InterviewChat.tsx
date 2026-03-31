@@ -1,0 +1,260 @@
+"use client";
+
+import { useState, useRef, useEffect, useCallback } from "react";
+import type { InterviewEvent, CardUpdateData } from "@/lib/agent-management/types";
+
+interface Message {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+}
+
+interface InterviewChatProps {
+  sessionId: string;
+  anonymousId: string;
+  teamLeadName: string;
+  onCardUpdate: (data: Partial<CardUpdateData>) => void;
+  onPhaseChange: (phase: string) => void;
+  onFinalized: () => void;
+  onShowArchetypePicker: () => void;
+}
+
+export function InterviewChat({
+  sessionId,
+  anonymousId,
+  teamLeadName,
+  onCardUpdate,
+  onPhaseChange,
+  onFinalized,
+  onShowArchetypePicker,
+}: InterviewChatProps) {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [input, setInput] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [hasStarted, setHasStarted] = useState(false);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const scrollToBottom = useCallback(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, []);
+
+  useEffect(() => {
+    scrollToBottom();
+  }, [messages, scrollToBottom]);
+
+  // Send initial greeting when session starts
+  useEffect(() => {
+    if (!hasStarted && sessionId) {
+      setHasStarted(true);
+      sendMessage("Hello, I'd like to create a new teammate.");
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, hasStarted]);
+
+  async function sendMessage(text: string) {
+    const userMsg: Message = {
+      id: `user-${Date.now()}`,
+      role: "user",
+      content: text,
+    };
+
+    // Don't show the automatic greeting in the UI
+    if (text !== "Hello, I'd like to create a new teammate.") {
+      setMessages((prev) => [...prev, userMsg]);
+    }
+
+    setIsLoading(true);
+    setInput("");
+
+    try {
+      const response = await fetch("/api/interview/message", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Anonymous-Id": anonymousId,
+        },
+        body: JSON.stringify({ sessionId, message: text }),
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error("Failed to send interview message");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+
+      // Create assistant message placeholder
+      const assistantId = `assistant-${Date.now()}`;
+      setMessages((prev) => [
+        ...prev,
+        { id: assistantId, role: "assistant", content: "" },
+      ]);
+
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const jsonStr = line.slice(6).trim();
+          if (!jsonStr) continue;
+
+          let event: InterviewEvent;
+          try {
+            event = JSON.parse(jsonStr) as InterviewEvent;
+          } catch {
+            continue;
+          }
+
+          switch (event.type) {
+            case "text":
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId
+                    ? { ...m, content: m.content + event.content }
+                    : m,
+                ),
+              );
+              break;
+
+            case "card_update":
+              onCardUpdate(event.data);
+              break;
+
+            case "phase_change":
+              onPhaseChange(event.phase);
+              break;
+
+            case "extraction":
+              if (event.field === "archetype") {
+                onShowArchetypePicker();
+              }
+              break;
+
+            case "finalized":
+              onFinalized();
+              break;
+
+            case "error":
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId
+                    ? { ...m, content: `Error: ${event.content}` }
+                    : m,
+                ),
+              );
+              break;
+          }
+        }
+      }
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : "Something went wrong";
+      setMessages((prev) => [
+        ...prev,
+        { id: `error-${Date.now()}`, role: "assistant", content: `Error: ${errMsg}` },
+      ]);
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  function handleSubmit() {
+    const trimmed = input.trim();
+    if (!trimmed || isLoading) return;
+    sendMessage(trimmed);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      handleSubmit();
+    }
+  }
+
+  return (
+    <div className="flex h-full flex-col">
+      {/* Messages */}
+      <div className="flex-1 overflow-y-auto p-6">
+        {messages.map((msg) => (
+          <div
+            key={msg.id}
+            className={`mb-5 flex ${msg.role === "user" ? "justify-end" : "gap-3"}`}
+          >
+            {msg.role === "assistant" && (
+              <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-primary)] text-sm text-white">
+                🌿
+              </div>
+            )}
+            <div>
+              {msg.role === "assistant" && (
+                <div className="mb-1 text-xs font-semibold text-[var(--color-text-secondary)]">
+                  {teamLeadName}
+                </div>
+              )}
+              <div
+                className={`max-w-[420px] rounded-xl px-4 py-3 text-sm leading-relaxed ${
+                  msg.role === "user"
+                    ? "bg-[var(--color-accent-primary)] text-[var(--color-bg-primary)]"
+                    : "bg-[var(--color-bg-surface)] text-[var(--color-text-primary)]"
+                }`}
+                dangerouslySetInnerHTML={{
+                  __html: msg.content.replace(/\n/g, "<br>"),
+                }}
+              />
+            </div>
+          </div>
+        ))}
+        {isLoading && messages[messages.length - 1]?.role !== "assistant" && (
+          <div className="mb-5 flex gap-3">
+            <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-primary)] text-sm text-white">
+              🌿
+            </div>
+            <div className="rounded-xl bg-[var(--color-bg-surface)] px-4 py-3 text-sm text-[var(--color-text-secondary)]">
+              <span className="animate-pulse">Thinking...</span>
+            </div>
+          </div>
+        )}
+        <div ref={messagesEndRef} />
+      </div>
+
+      {/* Input */}
+      <div className="border-t border-[var(--color-border-subtle)] px-6 py-4">
+        <div className="flex gap-2">
+          <textarea
+            ref={textareaRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="Type your answer..."
+            disabled={isLoading}
+            rows={1}
+            className="flex-1 resize-none rounded-xl border border-[var(--color-border-subtle)] bg-white px-4 py-3 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)] focus:border-[var(--color-accent-primary)] focus:outline-none disabled:opacity-50"
+            style={{ maxHeight: "120px" }}
+            onInput={(e) => {
+              const target = e.target as HTMLTextAreaElement;
+              target.style.height = "auto";
+              target.style.height = `${Math.min(target.scrollHeight, 120)}px`;
+            }}
+          />
+          <button
+            onClick={handleSubmit}
+            disabled={isLoading || !input.trim()}
+            className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--color-accent-primary)] text-white transition-opacity disabled:opacity-50"
+          >
+            →
+          </button>
+        </div>
+        <div className="mt-2 text-[11px] text-[var(--color-text-secondary)]">
+          Press Enter to send · Shift+Enter for new line
+        </div>
+      </div>
+    </div>
+  );
+}

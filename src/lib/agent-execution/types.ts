@@ -3,7 +3,7 @@ export interface AgentConfig {
   /** System prompt that defines this agent's behavior */
   systemPrompt: string;
   /** Which Claude model to use */
-  model?: "claude-sonnet-4-20250514" | "claude-haiku-4-5-20251001";
+  model?: string;
   /** Max tokens for the response */
   maxTokens?: number;
 }

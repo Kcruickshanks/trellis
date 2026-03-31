@@ -1,12 +1,31 @@
 import { createAgentExecutionModule } from "./agent-execution";
+import { createDb } from "./db";
+import { createUserModule } from "./user";
+import { createTeamModule } from "./team";
+import { createConversationModule } from "./conversation";
 import { createOrchestrator } from "./orchestrator";
-import { contentTeam } from "./templates/content-team";
+import { directAnswerPrompt } from "./templates/content-team";
+import type { TeamTemplate } from "./shared-types/team";
+import type { ConversationModule } from "./conversation/types";
 
+const db = createDb();
 const agentExecution = createAgentExecutionModule();
+const userModule = createUserModule(db);
+const teamModule = createTeamModule(db);
+const conversationModule = createConversationModule(db);
 
-const orchestrator = createOrchestrator({
+/**
+ * Create an orchestrator for a specific team.
+ * Called per-request since teams differ per user (and will differ more in Phase 6).
+ */
+function createOrchestratorForTeam(team: TeamTemplate, conversation: ConversationModule) {
+  return createOrchestrator({ agentExecution, team, directAnswerPrompt, conversation });
+}
+
+export {
   agentExecution,
-  team: contentTeam,
-});
-
-export { orchestrator, agentExecution };
+  userModule,
+  teamModule,
+  conversationModule,
+  createOrchestratorForTeam,
+};

@@ -1,0 +1,131 @@
+import type { Database } from "../db";
+import type {
+  ConversationModule,
+  ConversationRecord,
+  ConversationSummary,
+  StoredMessage,
+  NewMessage,
+} from "./types";
+
+export function createConversationModule(db: Database): ConversationModule {
+  async function create(userId: string, teamId: string): Promise<{ id: string }> {
+    const { data, error } = await db
+      .from("conversations")
+      .insert({ user_id: userId, team_id: teamId })
+      .select("id")
+      .single();
+
+    if (error) throw new Error(`Failed to create conversation: ${error.message}`);
+    return { id: data.id };
+  }
+
+  async function get(conversationId: string): Promise<ConversationRecord | null> {
+    const { data } = await db
+      .from("conversations")
+      .select("id, user_id, team_id, title, last_agent_id, created_at, updated_at")
+      .eq("id", conversationId)
+      .maybeSingle();
+
+    if (!data) return null;
+
+    return {
+      id: data.id,
+      userId: data.user_id,
+      teamId: data.team_id,
+      title: data.title,
+      lastAgentId: data.last_agent_id,
+      createdAt: new Date(data.created_at),
+      updatedAt: new Date(data.updated_at),
+    };
+  }
+
+  async function list(userId: string): Promise<ConversationSummary[]> {
+    const { data } = await db
+      .from("conversations")
+      .select("id, title, created_at, updated_at")
+      .eq("user_id", userId)
+      .order("updated_at", { ascending: false });
+
+    return (data ?? []).map((row) => ({
+      id: row.id,
+      title: row.title,
+      createdAt: new Date(row.created_at),
+      updatedAt: new Date(row.updated_at),
+    }));
+  }
+
+  async function getMessages(conversationId: string): Promise<StoredMessage[]> {
+    const { data } = await db
+      .from("messages")
+      .select("id, conversation_id, agent_id, role, content, created_at")
+      .eq("conversation_id", conversationId)
+      .order("created_at", { ascending: true });
+
+    return (data ?? []).map((row) => ({
+      id: row.id,
+      conversationId: row.conversation_id,
+      agentId: row.agent_id,
+      role: row.role,
+      content: row.content,
+      createdAt: new Date(row.created_at),
+    }));
+  }
+
+  async function addMessage(
+    conversationId: string,
+    msg: NewMessage,
+  ): Promise<{ id: string }> {
+    const { data, error } = await db
+      .from("messages")
+      .insert({
+        conversation_id: conversationId,
+        agent_id: msg.agentId ?? null,
+        role: msg.role,
+        content: msg.content,
+      })
+      .select("id")
+      .single();
+
+    if (error) throw new Error(`Failed to add message: ${error.message}`);
+
+    // Touch the conversation's updated_at
+    await db
+      .from("conversations")
+      .update({ updated_at: new Date().toISOString() })
+      .eq("id", conversationId);
+
+    return { id: data.id };
+  }
+
+  async function updateLastAgent(conversationId: string, agentId: string): Promise<void> {
+    await db
+      .from("conversations")
+      .update({ last_agent_id: agentId, updated_at: new Date().toISOString() })
+      .eq("id", conversationId);
+  }
+
+  async function updateTitle(conversationId: string, title: string): Promise<void> {
+    await db
+      .from("conversations")
+      .update({ title, updated_at: new Date().toISOString() })
+      .eq("id", conversationId);
+  }
+
+  async function deleteConversation(conversationId: string): Promise<void> {
+    const { error: msgError } = await db
+      .from("messages")
+      .delete()
+      .eq("conversation_id", conversationId);
+
+    if (msgError) throw new Error(`Failed to delete messages: ${msgError.message}`);
+
+    const { error: convError } = await db
+      .from("conversations")
+      .delete()
+      .eq("id", conversationId);
+
+    if (convError) throw new Error(`Failed to delete conversation: ${convError.message}`);
+  }
+
+  return { create, get, list, getMessages, addMessage, updateLastAgent, updateTitle, deleteConversation };
+}

@@ -1,0 +1,42 @@
+import { NextRequest, NextResponse } from "next/server";
+import { userModule, conversationModule, teamModule } from "@/lib/modules";
+
+export async function GET(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  const anonymousId = req.headers.get("x-anonymous-id");
+  if (!anonymousId) {
+    return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+  }
+
+  const { id: conversationId } = await params;
+  const user = await userModule.ensureUser(anonymousId);
+  const conv = await conversationModule.get(conversationId);
+
+  if (!conv || conv.userId !== user.id) {
+    return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+  }
+
+  const team = await teamModule.getTeamWithAgents(conv.teamId);
+  const agentLookup = new Map<string, { name: string; role: string }>();
+  if (team) {
+    for (const agent of team.agents) {
+      agentLookup.set(agent.id, { name: agent.name, role: agent.role });
+    }
+  }
+
+  const messages = await conversationModule.getMessages(conversationId);
+  const enrichedMessages = messages.map((m) => {
+    const agentInfo = m.agentId ? agentLookup.get(m.agentId) : undefined;
+    return {
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      agentName: agentInfo?.name ?? null,
+      agentRole: agentInfo?.role ?? null,
+      createdAt: m.createdAt instanceof Date ? m.createdAt.toISOString() : m.createdAt,
+    };
+  });
+  return NextResponse.json({ messages: enrichedMessages });
+}

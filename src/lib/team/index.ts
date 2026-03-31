@@ -1,0 +1,79 @@
+import type { Database } from "../db";
+import type { TeamModule } from "./types";
+import type { TeamTemplate } from "../shared-types/team";
+import { CONTENT_TEAM_SEED } from "./seed";
+
+export function createTeamModule(db: Database): TeamModule {
+  async function getTeamWithAgents(teamId: string): Promise<TeamTemplate | null> {
+    const { data: team } = await db
+      .from("teams")
+      .select("id, name, description")
+      .eq("id", teamId)
+      .single();
+
+    if (!team) return null;
+
+    const { data: agentRows } = await db
+      .from("agents")
+      .select("id, name, role, system_prompt, model, sort_order")
+      .eq("team_id", teamId)
+      .order("sort_order");
+
+    return {
+      id: team.id,
+      name: team.name,
+      description: team.description,
+      agents: (agentRows ?? []).map((a) => ({
+        id: a.id,
+        name: a.name,
+        role: a.role,
+        systemPrompt: a.system_prompt,
+        model: a.model,
+      })),
+    };
+  }
+
+  async function ensureDefaultTeam(userId: string): Promise<TeamTemplate> {
+    // Check if user already has a team
+    const { data: existing } = await db
+      .from("teams")
+      .select("id")
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (existing) {
+      const team = await getTeamWithAgents(existing.id);
+      if (team) return team;
+    }
+
+    // Seed the Content Team for this user
+    const { data: newTeam, error: teamError } = await db
+      .from("teams")
+      .insert({
+        user_id: userId,
+        name: CONTENT_TEAM_SEED.name,
+        description: CONTENT_TEAM_SEED.description,
+      })
+      .select("id")
+      .single();
+
+    if (teamError) throw new Error(`Failed to create team: ${teamError.message}`);
+
+    const agentInserts = CONTENT_TEAM_SEED.agents.map((a) => ({
+      team_id: newTeam.id,
+      name: a.name,
+      role: a.role,
+      system_prompt: a.systemPrompt,
+      model: a.model,
+      sort_order: a.sortOrder,
+    }));
+
+    const { error: agentsError } = await db.from("agents").insert(agentInserts);
+    if (agentsError) throw new Error(`Failed to seed agents: ${agentsError.message}`);
+
+    const team = await getTeamWithAgents(newTeam.id);
+    return team!;
+  }
+
+  return { getTeamWithAgents, ensureDefaultTeam };
+}

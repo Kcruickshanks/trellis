@@ -1,34 +1,59 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { orchestrator } from "@/lib/modules";
-
-const ChatMessageSchema = z.object({
-  role: z.enum(["user", "assistant"]),
-  content: z.string(),
-});
+import {
+  userModule,
+  teamModule,
+  conversationModule,
+  createOrchestratorForTeam,
+} from "@/lib/modules";
 
 const BodySchema = z.object({
   message: z.string().min(1),
-  history: z.array(ChatMessageSchema).optional().default([]),
+  conversationId: z.string().uuid().optional(),
 });
 
 export async function POST(req: NextRequest) {
-  const parsed = BodySchema.safeParse(await req.json());
-
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: "Message is required" },
-      { status: 400 },
-    );
+  // Validate anonymous user identity
+  const anonymousId = req.headers.get("x-anonymous-id");
+  if (!anonymousId) {
+    return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
   }
 
-  const { message, history } = parsed.data;
+  const parsed = BodySchema.safeParse(await req.json());
+  if (!parsed.success) {
+    return NextResponse.json({ error: "Message is required" }, { status: 400 });
+  }
+
+  const { message, conversationId: providedConvId } = parsed.data;
+
+  // Set up user, team, and conversation
+  const user = await userModule.ensureUser(anonymousId);
+  const team = await teamModule.ensureDefaultTeam(user.id);
+
+  let conversationId: string;
+  if (providedConvId) {
+    // Verify conversation belongs to this user
+    const conv = await conversationModule.get(providedConvId);
+    if (!conv || conv.userId !== user.id) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+    conversationId = providedConvId;
+  } else {
+    const newConv = await conversationModule.create(user.id, team.id);
+    conversationId = newConv.id;
+  }
+
+  const orchestrator = createOrchestratorForTeam(team, conversationModule);
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        for await (const event of orchestrator.handleMessage(message, history)) {
+        // Send the conversationId as the first event so the frontend knows it
+        const convPayload = JSON.stringify({ type: "conversation_id", id: conversationId });
+        controller.enqueue(encoder.encode(`data: ${convPayload}\n\n`));
+
+        for await (const event of orchestrator.handleMessage(message, conversationId)) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

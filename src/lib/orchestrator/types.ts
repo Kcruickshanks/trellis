@@ -2,22 +2,7 @@ import type { ChatMessage } from "../agent-execution/types";
 
 export type { ChatMessage };
 
-/** Configuration for an agent in a team template */
-export interface AgentTemplate {
-  id: string;
-  name: string;
-  role: string;
-  systemPrompt: string;
-  model: "claude-sonnet-4-20250514" | "claude-haiku-4-5-20251001";
-}
-
-/** A team of agents with a defined execution order */
-export interface TeamTemplate {
-  id: string;
-  name: string;
-  description: string;
-  agents: AgentTemplate[];
-}
+export type { AgentTemplate, TeamTemplate } from "../shared-types/team";
 
 /** What the intent router returns */
 export interface RouteDecision {
@@ -53,6 +38,6 @@ export type OrchestratorEvent =
 export interface OrchestratorModule {
   handleMessage: (
     message: string,
-    history: ChatMessage[],
+    conversationId: string,
   ) => AsyncIterable<OrchestratorEvent>;
 }

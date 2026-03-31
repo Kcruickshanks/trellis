@@ -1,4 +1,4 @@
-import type { AgentTemplate, TeamTemplate } from "../orchestrator/types";
+import type { AgentTemplate, TeamTemplate } from "../shared-types/team";
 
 const researcher: AgentTemplate = {
   id: "researcher",

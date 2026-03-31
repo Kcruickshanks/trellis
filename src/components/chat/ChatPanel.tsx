@@ -4,12 +4,28 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import Markdown from "react-markdown";
 import { MessageInput } from "./MessageInput";
 
+interface ApiMessage {
+  id: string;
+  role: string;
+  content: string;
+  agentName: string | null;
+  agentRole: string | null;
+  createdAt: string;
+}
+
 interface Message {
   id: string;
   role: "user" | "assistant" | "status";
   content: string;
   agent?: string;
   agentRole?: string;
+  collapsed?: boolean;
+}
+
+interface ChatPanelProps {
+  conversationId: string | null;
+  anonymousId: string;
+  onConversationCreated: (id: string) => void;
 }
 
 /** Turn raw API/HTTP errors into friendly messages */
@@ -30,7 +46,7 @@ function friendlyError(error: unknown): string {
   return "Something went wrong. Try sending your message again.";
 }
 
-export function ChatPanel() {
+export function ChatPanel({ conversationId, anonymousId, onConversationCreated }: ChatPanelProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
@@ -51,6 +67,38 @@ export function ChatPanel() {
     scrollToBottom();
   }, [messages, scrollToBottom]);
 
+  // Load existing messages when conversationId changes
+  useEffect(() => {
+    if (!conversationId || !anonymousId) {
+      setMessages([]);
+      return;
+    }
+
+    async function loadMessages() {
+      try {
+        const res = await fetch(`/api/conversations/${conversationId}/messages`, {
+          headers: { "X-Anonymous-Id": anonymousId },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setMessages(
+            data.messages.map((m: ApiMessage) => ({
+              id: m.id,
+              role: m.role as "user" | "assistant",
+              content: m.content,
+              agent: m.agentName ?? undefined,
+              agentRole: m.agentRole ?? undefined,
+            })),
+          );
+        }
+      } catch {
+        setMessages([]);
+      }
+    }
+
+    loadMessages();
+  }, [conversationId, anonymousId]);
+
   const handleSend = useCallback(
     async (content: string) => {
       const userMessage: Message = {
@@ -62,23 +110,6 @@ export function ChatPanel() {
       setMessages((prev) => [...prev, userMessage]);
       setIsLoading(true);
       setHasStartedResponse(false);
-
-      // Build conversation history — exclude status items, merge consecutive assistant messages
-      const history = messages
-        .filter((m) => m.role !== "status")
-        .reduce<Array<{ role: "user" | "assistant"; content: string }>>((acc, m) => {
-          if (m.role === "user") {
-            acc.push({ role: "user", content: m.content });
-          } else if (m.role === "assistant" && m.content) {
-            const last = acc[acc.length - 1];
-            if (last && last.role === "assistant") {
-              last.content += `\n\n${m.content}`;
-            } else {
-              acc.push({ role: "assistant", content: m.content });
-            }
-          }
-          return acc;
-        }, []);
 
       // Track current agent message for streaming
       let currentAgentId: string | null = null;
@@ -107,8 +138,14 @@ export function ChatPanel() {
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: content, history }),
+          headers: {
+            "Content-Type": "application/json",
+            "X-Anonymous-Id": anonymousId,
+          },
+          body: JSON.stringify({
+            message: content,
+            conversationId: conversationId ?? undefined,
+          }),
         });
 
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -138,7 +175,9 @@ export function ChatPanel() {
               continue;
             }
 
-            if (json.type === "status" && json.agent) {
+            if (json.type === "conversation_id") {
+              onConversationCreated(json.id as string);
+            } else if (json.type === "status" && json.agent) {
               setHasStartedResponse(true);
               setMessages((prev) => [
                 ...prev,
@@ -215,7 +254,7 @@ export function ChatPanel() {
         setHasStartedResponse(false);
       }
     },
-    [messages],
+    [conversationId, anonymousId, onConversationCreated],
   );
 
   return (
@@ -239,45 +278,86 @@ export function ChatPanel() {
                 <p className="text-sm italic text-text-secondary py-1 pl-1">
                   {msg.content}
                 </p>
-              ) : (
+              ) : msg.role === "assistant" && msg.agent && msg.agent !== "Trellis" ? (
+                // Collapsible specialist agent bubble
                 <div className="space-y-1">
-                  {msg.role === "assistant" && msg.agent && (
+                  <button
+                    onClick={() =>
+                      setMessages((prev) =>
+                        prev.map((m) =>
+                          m.id === msg.id ? { ...m, collapsed: !m.collapsed } : m,
+                        ),
+                      )
+                    }
+                    className="flex items-center gap-1.5 text-xs font-medium text-text-secondary pl-1
+                               hover:text-text-primary transition-colors cursor-pointer"
+                    style={{ transitionDuration: "var(--duration-micro)" }}
+                  >
+                    <span
+                      className="inline-block transition-transform"
+                      style={{
+                        transform: msg.collapsed ? "rotate(-90deg)" : "rotate(0deg)",
+                        transitionDuration: "var(--duration-micro)",
+                      }}
+                    >
+                      ▼
+                    </span>
+                    {msg.agent}
+                    {msg.agentRole ? ` · ${msg.agentRole}` : ""}
+                    {msg.collapsed && (
+                      <span className="text-text-secondary/60 font-normal ml-1">(click to expand)</span>
+                    )}
+                  </button>
+
+                  {!msg.collapsed && (
+                    <div className="max-w-[80%] rounded-2xl rounded-bl-md bg-bg-surface px-4 py-3 text-text-primary">
+                      {!msg.content && isLoading ? (
+                        <div className="flex gap-1.5 py-1">
+                          <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse" />
+                          <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:150ms]" />
+                          <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:300ms]" />
+                        </div>
+                      ) : (
+                        <div className="prose prose-sm max-w-none text-[15px] leading-relaxed
+                                        prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
+                                        prose-strong:text-text-primary prose-headings:text-text-primary
+                                        prose-a:text-accent-primary">
+                          <Markdown>{msg.content}</Markdown>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : msg.role === "assistant" ? (
+                // Trellis and non-agent assistant messages — non-collapsible
+                <div className="space-y-1">
+                  {msg.agent && (
                     <p className="text-xs font-medium text-text-secondary pl-1">
                       {msg.agent}
-                      {msg.agentRole && msg.agent !== "Trellis"
-                        ? ` · ${msg.agentRole}`
-                        : ""}
+                      {msg.agentRole && msg.agent !== "Trellis" ? ` · ${msg.agentRole}` : ""}
                     </p>
                   )}
-
-                  <div
-                    className={
-                      msg.role === "user"
-                        ? "ml-auto max-w-[80%] rounded-2xl rounded-br-md bg-accent-primary text-bg-primary px-4 py-3"
-                        : "max-w-[80%] rounded-2xl rounded-bl-md bg-bg-surface px-4 py-3 text-text-primary"
-                    }
-                  >
-                    {msg.role === "assistant" && !msg.content && isLoading ? (
+                  <div className="max-w-[80%] rounded-2xl rounded-bl-md bg-bg-surface px-4 py-3 text-text-primary">
+                    {!msg.content && isLoading ? (
                       <div className="flex gap-1.5 py-1">
                         <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse" />
                         <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:150ms]" />
                         <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:300ms]" />
                       </div>
-                    ) : msg.role === "assistant" ? (
-                      <div
-                        className="prose prose-sm max-w-none text-[15px] leading-relaxed
-                                    prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
-                                    prose-strong:text-text-primary prose-headings:text-text-primary
-                                    prose-a:text-accent-primary"
-                      >
+                    ) : (
+                      <div className="prose prose-sm max-w-none text-[15px] leading-relaxed
+                                      prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
+                                      prose-strong:text-text-primary prose-headings:text-text-primary
+                                      prose-a:text-accent-primary">
                         <Markdown>{msg.content}</Markdown>
                       </div>
-                    ) : (
-                      <p className="text-[15px] leading-relaxed whitespace-pre-wrap">
-                        {msg.content}
-                      </p>
                     )}
                   </div>
+                </div>
+              ) : (
+                // User message bubble
+                <div className="ml-auto max-w-[80%] rounded-2xl rounded-br-md bg-accent-primary text-bg-primary px-4 py-3">
+                  <p className="text-[15px] leading-relaxed whitespace-pre-wrap">{msg.content}</p>
                 </div>
               )}
             </div>

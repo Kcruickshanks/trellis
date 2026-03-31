@@ -1,9 +1,30 @@
+"use client";
+
+import { useState, useCallback } from "react";
 import { ChatPanel } from "@/components/chat/ChatPanel";
+import { ConversationSwitcher } from "@/components/chat/ConversationSwitcher";
+import { useAnonymousId } from "@/hooks/useAnonymousId";
 
 export default function ChatPage() {
+  const anonymousId = useAnonymousId();
+  const [conversationId, setConversationId] = useState<string | null>(null);
+
+  const handleNewChat = useCallback(() => {
+    setConversationId(null);
+  }, []);
+
+  const handleDelete = useCallback((deletedId: string) => {
+    if (conversationId === deletedId) {
+      setConversationId(null);
+    }
+  }, [conversationId]);
+
+  const handleConversationCreated = useCallback((id: string) => {
+    setConversationId(id);
+  }, []);
+
   return (
     <div className="h-screen flex flex-col">
-      {/* Simple header */}
       <header className="shrink-0 border-b border-border-subtle bg-bg-elevated/50 px-6 py-4">
         <div className="mx-auto max-w-3xl flex items-center justify-between">
           <a
@@ -14,13 +35,23 @@ export default function ChatPage() {
           >
             Trellis
           </a>
-          <span className="text-sm text-text-secondary">Chat</span>
+
+          <ConversationSwitcher
+            anonymousId={anonymousId}
+            currentConversationId={conversationId}
+            onSelect={setConversationId}
+            onNewChat={handleNewChat}
+            onDelete={handleDelete}
+          />
         </div>
       </header>
 
-      {/* Chat fills remaining space */}
       <div className="flex-1 min-h-0">
-        <ChatPanel />
+        <ChatPanel
+          conversationId={conversationId}
+          anonymousId={anonymousId}
+          onConversationCreated={handleConversationCreated}
+        />
       </div>
     </div>
   );

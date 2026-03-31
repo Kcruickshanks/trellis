@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createOrchestrator } from "../index";
-import { contentTeam } from "../../templates/content-team";
-import { createMockAgentExecution } from "./helpers";
+import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
+import { createMockAgentExecution, createMockConversation } from "./helpers";
 import type { OrchestratorEvent } from "../types";
 
 /** Collect all events from the orchestrator into an array */
@@ -29,8 +29,13 @@ describe("orchestrator — direct intent", () => {
       },
     });
 
-    const orchestrator = createOrchestrator({ agentExecution: mock, team: contentTeam });
-    const events = await collectEvents(orchestrator.handleMessage("Hi!", []));
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Hi!", "conv-1"));
 
     expect(events[0]).toEqual({ type: "status", content: "Thinking..." });
     expect(events[1]).toEqual({ type: "agent_start", agent: "Trellis", role: "Assistant" });
@@ -54,8 +59,13 @@ describe("orchestrator — single_agent intent", () => {
       },
     });
 
-    const orchestrator = createOrchestrator({ agentExecution: mock, team: contentTeam });
-    const events = await collectEvents(orchestrator.handleMessage("Proofread this", []));
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1"));
 
     const agentStart = events.find((e) => e.type === "agent_start");
     expect(agentStart).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
@@ -84,25 +94,26 @@ describe("orchestrator — team intent", () => {
       },
     });
 
-    const orchestrator = createOrchestrator({ agentExecution: mock, team: contentTeam });
-    const events = await collectEvents(orchestrator.handleMessage("Write a blog post", []));
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Write a blog post", "conv-1"));
 
-    // Should have 3 agent cycles
     const agentStarts = events.filter((e) => e.type === "agent_start");
     expect(agentStarts).toHaveLength(3);
     expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Riley", role: "Researcher" });
     expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Morgan", role: "Writer" });
     expect(agentStarts[2]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
 
-    // Should have 3 agent_done events
     const agentDones = events.filter((e) => e.type === "agent_done");
     expect(agentDones).toHaveLength(3);
 
-    // Should have status messages for each agent
     const statuses = events.filter((e) => e.type === "status" && e.content !== "Thinking...");
     expect(statuses).toHaveLength(3);
 
-    // Final event is done
     expect(events[events.length - 1]).toEqual({ type: "done" });
   });
 
@@ -128,20 +139,76 @@ describe("orchestrator — team intent", () => {
       },
     });
 
-    const orchestrator = createOrchestrator({ agentExecution: mock, team: contentTeam });
-    await collectEvents(orchestrator.handleMessage("Write about dogs", []));
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+    });
+    await collectEvents(orchestrator.handleMessage("Write about dogs", "conv-1"));
 
-    // First agent (Riley) gets the raw user message
     expect(capturedMessages[0].userContent).toBe("Write about dogs");
-
-    // Second agent (Morgan) gets a constructed message with Riley's output
     expect(capturedMessages[1].userContent).toContain("Write about dogs");
     expect(capturedMessages[1].userContent).toContain("Research findings");
     expect(capturedMessages[1].userContent).toContain("Riley");
-
-    // Third agent (Casey) gets both prior outputs
     expect(capturedMessages[2].userContent).toContain("Research findings");
     expect(capturedMessages[2].userContent).toContain("Written article");
+  });
+});
+
+describe("orchestrator — message persistence", () => {
+  it("saves user and agent messages to the conversation module", async () => {
+    const mockConversation = createMockConversation();
+    const mock = createMockAgentExecution({
+      executeAgent: async () => ({
+        content: JSON.stringify({ intent: "direct", reasoning: "simple" }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }),
+      streamAgent: async function* () {
+        yield "Response text";
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: mockConversation,
+    });
+    await collectEvents(orchestrator.handleMessage("Hello", "conv-1"));
+
+    const messages = await mockConversation.getMessages("conv-1");
+    expect(messages).toHaveLength(2); // user + assistant
+    expect(messages[0].role).toBe("user");
+    expect(messages[0].content).toBe("Hello");
+    expect(messages[1].role).toBe("assistant");
+    expect(messages[1].content).toBe("Response text");
+  });
+
+  it("sets conversation title from first message", async () => {
+    const mockConversation = createMockConversation();
+    const mock = createMockAgentExecution({
+      executeAgent: async () => ({
+        content: JSON.stringify({ intent: "direct", reasoning: "simple" }),
+        inputTokens: 10,
+        outputTokens: 10,
+      }),
+      streamAgent: async function* () {
+        yield "Ok";
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: mockConversation,
+    });
+    await collectEvents(orchestrator.handleMessage("Hello world", "conv-1"));
+
+    const conv = await mockConversation.get("conv-1");
+    expect(conv?.title).toBe("Hello world");
   });
 });
 
@@ -158,8 +225,13 @@ describe("orchestrator — error handling", () => {
       },
     });
 
-    const orchestrator = createOrchestrator({ agentExecution: mock, team: contentTeam });
-    const events = await collectEvents(orchestrator.handleMessage("Hello", []));
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Hello", "conv-1"));
 
     const errorEvent = events.find((e) => e.type === "error");
     expect(errorEvent).toBeDefined();

@@ -24,17 +24,25 @@ Classify the user's message into one of three intents:
 3. "team" — Complex requests that benefit from research, writing, and review working together.
    Examples: "Write me a blog post about...", "Create a comprehensive guide to...", "Help me prepare a presentation on..."
 
+IMPORTANT — Follow-up handling:
+If "lastAgentId" is provided, the user's previous message was handled by that agent. Short follow-ups like "make it shorter", "try again", "add more detail", or "change the tone" should route BACK to that same agent (as "single_agent" with that agentId). Only override this if the follow-up clearly asks for a DIFFERENT specialist or a completely new topic.
+
 Respond with ONLY valid JSON, no other text:
 {"intent": "direct", "agentId": null, "reasoning": "brief explanation"}`;
 
   async function classifyIntent(
     message: string,
     history: Array<{ role: "user" | "assistant"; content: string }>,
+    lastAgentId?: string,
   ): Promise<RouteDecision> {
     try {
+      const userContent = lastAgentId
+        ? `[lastAgentId: ${lastAgentId}]\n${message}`
+        : message;
+
       const result = await agentExecution.executeAgent(
         { systemPrompt, model: ROUTER_MODEL, maxTokens: 256 },
-        [...history.slice(-6), { role: "user" as const, content: message }],
+        [...history.slice(-6), { role: "user" as const, content: userContent }],
       );
 
       // Haiku sometimes wraps JSON in markdown fences — extract it

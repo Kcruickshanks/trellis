@@ -36,7 +36,21 @@ Capabilities that don't exist yet but will be needed.
 
 ---
 
-### 4. Conversation switcher dropdown UI could be more polished
+### 4. Orchestrator should be smarter about single-agent vs. multi-agent routing
+
+**Found:** 2026-03-31 (Phase 6 design brainstorm)
+
+**Why it matters:** The current orchestrator runs all 3 agents sequentially for every "team" intent. Research from Google DeepMind ([Towards a Science of Scaling Agent Systems](https://research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/)) shows that multi-agent workflows only help when tasks are genuinely decomposable — and can hurt performance when they aren't. Some tasks that currently get the full research → write → review pipeline would produce better, faster output from a single capable agent.
+
+**What's needed:** The orchestrator's routing logic should evaluate whether a task actually benefits from multi-agent collaboration vs. a single agent with a strong prompt. Factors: task complexity, decomposability, whether subtasks can parallelize, and whether coordination overhead outweighs the benefits.
+
+**Severity:** Medium — the current approach works but adds unnecessary latency and cost for tasks that don't need it. Becomes more important as users create custom teams with more agents.
+
+**When to address:** Post-Phase 6, before or alongside Phase 7. This is orchestrator-level work that benefits from having more agent variety (custom agents from Phase 6) to test against.
+
+---
+
+### 5. Conversation switcher dropdown UI could be more polished
 
 **Found:** 2026-03-31 (Phase 5 testing by Kyle)
 

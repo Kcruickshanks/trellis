@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback } from "react";
+import Link from "next/link";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { ConversationSwitcher } from "@/components/chat/ConversationSwitcher";
 import { useAnonymousId } from "@/hooks/useAnonymousId";
@@ -36,13 +37,21 @@ export default function ChatPage() {
             Trellis
           </a>
 
-          <ConversationSwitcher
-            anonymousId={anonymousId}
-            currentConversationId={conversationId}
-            onSelect={setConversationId}
-            onNewChat={handleNewChat}
-            onDelete={handleDelete}
-          />
+          <div className="flex items-center gap-3">
+            <ConversationSwitcher
+              anonymousId={anonymousId}
+              currentConversationId={conversationId}
+              onSelect={setConversationId}
+              onNewChat={handleNewChat}
+              onDelete={handleDelete}
+            />
+            <Link
+              href="/interview"
+              className="rounded-lg bg-[var(--color-accent-primary)] px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90"
+            >
+              + Add Teammate
+            </Link>
+          </div>
         </div>
       </header>
 

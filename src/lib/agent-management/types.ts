@@ -30,6 +30,7 @@ export interface InterviewSession {
 
 export type InterviewEvent =
   | { type: "text"; content: string }
+  | { type: "text_complete"; content: string }
   | { type: "extraction"; field: string; value: unknown }
   | { type: "card_update"; data: Partial<CardUpdateData> }
   | { type: "phase_change"; phase: string }

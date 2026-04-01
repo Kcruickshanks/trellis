@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import Markdown from "react-markdown";
 import type { InterviewEvent, CardUpdateData } from "@/lib/agent-management/types";
 
 interface Message {
@@ -31,7 +32,8 @@ export function InterviewChat({
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
-  const [hasStarted, setHasStarted] = useState(false);
+  const [isFinalized, setIsFinalized] = useState(false);
+  const greetingSentRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -43,25 +45,21 @@ export function InterviewChat({
     scrollToBottom();
   }, [messages, scrollToBottom]);
 
-  // Send initial greeting when session starts
+  // Send initial greeting once when session starts — ref guard prevents React Strict Mode double-fire
   useEffect(() => {
-    if (!hasStarted && sessionId) {
-      setHasStarted(true);
-      sendMessage("Hello, I'd like to create a new teammate.");
-    }
+    if (!sessionId || greetingSentRef.current) return;
+    greetingSentRef.current = true;
+    sendMessage("Hello, I'd like to create a new teammate.");
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, hasStarted]);
+  }, [sessionId]);
 
   async function sendMessage(text: string) {
-    const userMsg: Message = {
-      id: `user-${Date.now()}`,
-      role: "user",
-      content: text,
-    };
-
     // Don't show the automatic greeting in the UI
     if (text !== "Hello, I'd like to create a new teammate.") {
-      setMessages((prev) => [...prev, userMsg]);
+      setMessages((prev) => [
+        ...prev,
+        { id: `user-${Date.now()}`, role: "user", content: text },
+      ]);
     }
 
     setIsLoading(true);
@@ -124,6 +122,15 @@ export function InterviewChat({
               );
               break;
 
+            case "text_complete":
+              // Replace raw streamed text (which may contain [EXTRACT: ...] markers) with clean text
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId ? { ...m, content: event.content } : m,
+                ),
+              );
+              break;
+
             case "card_update":
               onCardUpdate(event.data);
               break;
@@ -139,6 +146,7 @@ export function InterviewChat({
               break;
 
             case "finalized":
+              setIsFinalized(true);
               onFinalized();
               break;
 
@@ -167,7 +175,7 @@ export function InterviewChat({
 
   function handleSubmit() {
     const trimmed = input.trim();
-    if (!trimmed || isLoading) return;
+    if (!trimmed || isLoading || isFinalized) return;
     sendMessage(trimmed);
   }
 
@@ -202,12 +210,15 @@ export function InterviewChat({
                 className={`max-w-[420px] rounded-xl px-4 py-3 text-sm leading-relaxed ${
                   msg.role === "user"
                     ? "bg-[var(--color-accent-primary)] text-[var(--color-bg-primary)]"
-                    : "bg-[var(--color-bg-surface)] text-[var(--color-text-primary)]"
+                    : "prose prose-sm max-w-none bg-[var(--color-bg-surface)] text-[var(--color-text-primary)] prose-p:my-1 prose-ul:my-1 prose-ol:my-1 prose-li:my-0.5 prose-strong:text-inherit prose-headings:text-inherit"
                 }`}
-                dangerouslySetInnerHTML={{
-                  __html: msg.content.replace(/\n/g, "<br>"),
-                }}
-              />
+              >
+                {msg.role === "assistant" ? (
+                  <Markdown>{msg.content}</Markdown>
+                ) : (
+                  msg.content
+                )}
+              </div>
             </div>
           </div>
         ))}
@@ -226,34 +237,44 @@ export function InterviewChat({
 
       {/* Input */}
       <div className="border-t border-[var(--color-border-subtle)] px-6 py-4">
-        <div className="flex gap-2">
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Type your answer..."
-            disabled={isLoading}
-            rows={1}
-            className="flex-1 resize-none rounded-xl border border-[var(--color-border-subtle)] bg-white px-4 py-3 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)] focus:border-[var(--color-accent-primary)] focus:outline-none disabled:opacity-50"
-            style={{ maxHeight: "120px" }}
-            onInput={(e) => {
-              const target = e.target as HTMLTextAreaElement;
-              target.style.height = "auto";
-              target.style.height = `${Math.min(target.scrollHeight, 120)}px`;
-            }}
-          />
-          <button
-            onClick={handleSubmit}
-            disabled={isLoading || !input.trim()}
-            className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--color-accent-primary)] text-white transition-opacity disabled:opacity-50"
-          >
-            →
-          </button>
-        </div>
-        <div className="mt-2 text-[11px] text-[var(--color-text-secondary)]">
-          Press Enter to send · Shift+Enter for new line
-        </div>
+        {isFinalized ? (
+          <div className="flex items-center justify-center gap-3 py-2">
+            <span className="text-sm text-[var(--color-text-secondary)]">
+              Your new teammate has been created — heading back to your team...
+            </span>
+          </div>
+        ) : (
+          <>
+            <div className="flex gap-2">
+              <textarea
+                ref={textareaRef}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder="Type your answer..."
+                disabled={isLoading}
+                rows={1}
+                className="flex-1 resize-none rounded-xl border border-[var(--color-border-subtle)] bg-white px-4 py-3 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)] focus:border-[var(--color-accent-primary)] focus:outline-none disabled:opacity-50"
+                style={{ maxHeight: "120px" }}
+                onInput={(e) => {
+                  const target = e.target as HTMLTextAreaElement;
+                  target.style.height = "auto";
+                  target.style.height = `${Math.min(target.scrollHeight, 120)}px`;
+                }}
+              />
+              <button
+                onClick={handleSubmit}
+                disabled={isLoading || !input.trim()}
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--color-accent-primary)] text-white transition-opacity disabled:opacity-50"
+              >
+                →
+              </button>
+            </div>
+            <div className="mt-2 text-[11px] text-[var(--color-text-secondary)]">
+              Press Enter to send · Shift+Enter for new line
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

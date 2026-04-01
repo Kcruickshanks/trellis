@@ -74,27 +74,13 @@ export default function InterviewPage() {
     setShowArchetypePicker(false);
   }, []);
 
-  const handleFinalized = useCallback(async () => {
-    if (!sessionId) return;
+  const handleFinalized = useCallback(() => {
     setFinalized(true);
-
-    try {
-      await fetch(`/api/interview/${sessionId}/finalize`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Anonymous-Id": anonymousId ?? "",
-        },
-      });
-    } catch (error) {
-      console.error("Failed to finalize:", error);
-    }
-
-    // Navigate back to chat after a brief delay to show the card animation
+    // Backend already created the agent — navigate back after a brief delay
     setTimeout(() => {
       router.push("/chat");
     }, 2000);
-  }, [sessionId, anonymousId, router]);
+  }, [router]);
 
   if (!anonymousId) {
     return (

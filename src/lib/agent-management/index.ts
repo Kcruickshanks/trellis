@@ -170,6 +170,11 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
       yield { type: "card_update", data: cardUpdate };
     }
 
+    // Send clean text (markers stripped) so frontend can replace the raw streamed content
+    if (cleanText !== fullResponse) {
+      yield { type: "text_complete", content: cleanText.trim() };
+    }
+
     // Update session with new history and extracted data
     const updatedHistory = [
       ...history,
@@ -184,6 +189,17 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
         updated_at: new Date().toISOString(),
       })
       .eq("id", sessionId);
+
+    // Auto-finalize when the system prompt has been extracted
+    if (updatedExtractedData.systemPrompt) {
+      try {
+        const { agent } = await finalizeInterview(sessionId);
+        yield { type: "finalized", agent };
+      } catch (err) {
+        // Missing required fields (name/archetype) — interview continues
+        console.warn("Auto-finalize skipped:", err instanceof Error ? err.message : err);
+      }
+    }
 
     yield { type: "done" };
   }

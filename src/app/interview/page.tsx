@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useAnonymousId } from "@/hooks/useAnonymousId";
 import { InterviewChat } from "@/components/interview/InterviewChat";
@@ -20,11 +20,13 @@ export default function InterviewPage() {
   const [showArchetypePicker, setShowArchetypePicker] = useState(false);
   const [finalized, setFinalized] = useState(false);
 
-  // Start interview session on mount — runs once when anonymousId is available
+  // Start interview session on mount — ref guard prevents React Strict Mode double-fire
+  const sessionStartedRef = useRef(false);
   useEffect(() => {
-    if (!anonymousId || sessionId || isStarting || startError) return;
-    let cancelled = false;
+    if (!anonymousId || sessionStartedRef.current) return;
+    sessionStartedRef.current = true;
     setIsStarting(true);
+    let cancelled = false;
 
     fetch("/api/interview/start", {
       method: "POST",

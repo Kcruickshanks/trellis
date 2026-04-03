@@ -139,6 +139,8 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
 
     // Parse extractions from the full response
     const { text: cleanText, extractions } = parseExtractions(fullResponse);
+    console.log("[interview] Extractions found:", extractions.map(e => e.field));
+    console.log("[interview] Existing extracted data keys:", Object.keys(session.extractedData));
 
     // Process extractions
     const updatedExtractedData = { ...session.extractedData };
@@ -191,6 +193,8 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
       .eq("id", sessionId);
 
     // Auto-finalize when the system prompt has been extracted
+    console.log("[interview] Updated extracted data keys:", Object.keys(updatedExtractedData));
+    console.log("[interview] Has systemPrompt?", !!updatedExtractedData.systemPrompt);
     if (updatedExtractedData.systemPrompt) {
       try {
         const { agent } = await finalizeInterview(sessionId);

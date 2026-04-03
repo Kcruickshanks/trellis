@@ -26,7 +26,6 @@ export default function InterviewPage() {
     if (!anonymousId || sessionStartedRef.current) return;
     sessionStartedRef.current = true;
     setIsStarting(true);
-    let cancelled = false;
 
     fetch("/api/interview/start", {
       method: "POST",
@@ -44,22 +43,17 @@ export default function InterviewPage() {
         return res.json() as Promise<{ sessionId?: string }>;
       })
       .then((data) => {
-        if (!cancelled && data.sessionId) {
+        if (data.sessionId) {
           setSessionId(data.sessionId);
         }
       })
       .catch((error) => {
-        if (!cancelled) {
-          console.error("Failed to start interview:", error);
-          setStartError(error instanceof Error ? error.message : "Failed to start interview");
-        }
+        console.error("Failed to start interview:", error);
+        setStartError(error instanceof Error ? error.message : "Failed to start interview");
       })
       .finally(() => {
-        if (!cancelled) setIsStarting(false);
+        setIsStarting(false);
       });
-
-    return () => { cancelled = true; };
-  // Intentionally only depends on anonymousId — starts once when identity is ready
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [anonymousId]);
 

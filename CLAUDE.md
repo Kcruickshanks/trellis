@@ -27,13 +27,13 @@ Make multi-agent AI accessible to everyone. The architecture is the moat, but th
 
 - **Teams**: Named groups of AI agents configured by the user
 - **Agents**: AI specialists with personas, skills, and memories. Displayed as "trading cards"
-- **Team Lead**: The orchestrator agent — visible, named, has a personality. Users always talk to their team lead.
-- **The Interview**: Conversational agent creation (not forms). Feels like hiring a teammate.
-- **Trading Cards**: Visual agent identity. Cards evolve as agents level up (Seedling → Growing → Flourishing → Master)
-- **Execution Theater**: Animated visualization showing agents working in real time
+- **Team Lead**: The orchestrator agent — visible, named, has a personality the user chose. Users always talk to their team lead. The team lead has its own trading card (always center of the lineup), earns XP, levels up, and has its own memory (learns user preferences for routing). Under the hood, the team lead's system prompt includes routing logic + the team roster + personality from the interview. The orchestrator module is the engine, but the user experiences their named team lead.
+- **The Interview**: Conversational agent creation (not forms). Feels like hiring a teammate. The interview also extracts user-level context (industry, role, preferences) alongside agent data — this feeds the memory system and makes future interviews smarter.
+- **Trading Cards**: Visual agent identity. Cards evolve as agents level up. (Note: Kyle dislikes the "Seedling → Growing → Flourishing → Master" metaphor — revisit naming during progression design. Use generic level numbers for now.)
+- **Execution Theater**: Animated visualization showing agents working in real time — vine-like connection animations, active agent glow pulse, completion bloom, live stats (sources, step X/Y, time, confidence)
 - **Lineup Builder**: Horizontal card layout for assembling teams. Zoom-in navigation for sub-agent hierarchies.
-- **Memory**: Three types — Lessons (corrections), Knowledge (saved outputs), Habits (auto-detected patterns)
-- **Progression**: Agents earn XP and level up. Cards visually evolve. Badges for milestones.
+- **Memory**: Four types — Lessons (corrections), Knowledge (saved outputs), Habits (auto-detected patterns), Decisions (cross-chat facts). Memory detection is inline during conversations, not end-of-session.
+- **Progression**: Agents earn XP (from tasks, lessons, knowledge, feedback) and level up. Cards visually evolve. Achievement badges for milestones.
 
 ## Architecture Philosophy
 
@@ -43,7 +43,7 @@ The backend is a two-layer modular monolith:
 
 **Layer 1 — Orchestrator**: The brain. Receives user input, resolves intent, coordinates module calls, manages workflows.
 
-**Layer 2 — Feature Modules**: 10 independent modules (agent-management, agent-execution, memory, progression, workflow, team, conversation, user, analytics, realtime). Each has a clean typed interface.
+**Layer 2 — Feature Modules**: Independent modules with clean typed interfaces. Currently 7 active (agent-management, agent-execution, team, conversation, user, templates, db). Planned: memory, progression, realtime, workflow, analytics.
 
 **Rules that MUST be followed:**
 1. **Layer 2 modules NEVER import each other.** Only the orchestrator depends on modules.
@@ -69,18 +69,39 @@ A fusion of organic warmth, restrained elegance, and energetic trading card desi
 - **The "Canva Illusion"**: users should feel like they're building something incredibly technical while the interaction is dead simple.
 
 ### Colors
+
+**App Frame:**
 - Background: `#FAF6F1` (warm cream)
+- Surface: `#F5F0E8` (parchment — card/panel backgrounds)
+- Elevated: `#FFFBF5` (soft white — modals, popovers)
 - Primary: `#1B4332` (deep forest green)
 - Energy: `#C45D3E` (terracotta)
 - Soft: `#A3B18A` (sage)
 - Warm: `#D4943A` (amber)
 - Text: `#2D2D2D` (charcoal)
-- Card borders: per-archetype bold colors
+- Text secondary: `#7D7168` (warm stone — metadata, timestamps)
+- Border: `#E8E4DF` (warm gray — dividers)
+
+**Trading Card Archetype Colors (only on cards):**
+- Researcher: Ocean teal `#2B9EA4`
+- Writer/Communicator: Warm coral `#E0675A`
+- Analyst: Deep violet `#7C5CBF`
+- Reviewer: Emerald `#3A8F6B`
+- Planner/Strategist: Slate blue `#5B7FA5`
+- Engineer: Amber gold `#CC8E35`
+- Custom: Forest green `#1B4332`
 
 ### Typography
-- Display: **Fraunces** (warm serif, variable weight)
-- Body: **DM Sans** (geometric, clean)
+- Display: **Fraunces** (warm serif, variable weight — headings, agent names, hero text)
+- Body: **DM Sans** (geometric, clean — UI text, chat, buttons)
 - Monospace: **JetBrains Mono** (advanced prompt editor only)
+
+### Animation Durations
+- Micro-interactions (hover, focus): 150ms
+- Element transitions (panels, badges): 300ms
+- Page/view transitions: 400ms
+- Card reveal (3D flip): 600ms
+- Level-up celebration: 800ms
 
 ### Do NOT
 - Use Inter, Roboto, Arial, or system fonts
@@ -128,15 +149,11 @@ A fusion of organic warmth, restrained elegance, and energetic trading card desi
 - Multi-step tasks get visible team coordination with status messages
 - The team lead agent is what the user sees — the orchestrator module is the engine underneath
 
-### Memory System
-- Three types: Lessons ($0, user-initiated), Knowledge ($0, auto-saved), Habits (~$0, inline detection)
-- Memory detection piggybacks on the orchestrator review call — no separate LLM calls
-- High confidence → silent save + inline badge. Medium → gentle suggestion. Never intrusive.
-- Always inject lessons before agent calls. Knowledge is on-demand (relevance-matched).
+---
 
-## Phased Build Plan (Revised)
+## Phased Build Plan
 
-The project is built in 7 incremental phases. Each phase ends with something Kyle can verify in the browser. See `trellis-prototype-plan.md` for the original vision document and phase plans in `docs/superpowers/plans/`.
+The project is built in incremental phases. Each phase ends with something Kyle can verify in the browser. See `trellis-prototype-plan.md` for the original vision document.
 
 ### Current Progress
 - **Phase 1: Skeleton + Design Tokens** — COMPLETE
@@ -145,64 +162,160 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 - **Phase 4: Hardcoded Team + Orchestrator** — COMPLETE
 - **Phase 5: Database + Persistence** — COMPLETE
 - **Phase 6: The Interview + Trading Cards** — COMPLETE
-- **Phase 7: Memory + Execution Theater** — NEXT
+- **Phase 6b: Onboarding + Team Lead Creation** — NEXT
+- **Phase 7: Memory + Cross-Conversation Intelligence** — upcoming
+- **Phase 7b: Smart Agent Suggestions + Execution Theater** — upcoming
 
-### Phase Summary
+### What Phases 1-6 Delivered
+
 1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
 2. **Chat Shell** — Chat UI with message list + input ✅
 3. **First LLM Integration** — Claude Sonnet streaming via SSE, markdown rendering ✅
-4. **Hardcoded Team + Orchestrator** — 3 agents, Haiku intent routing, rich handoffs, multi-bubble streaming ✅
-5. **Database + Persistence** — Supabase via JS client, teams/agents/conversations persist, anonymous identity, collapsible bubbles, conversation switcher ✅
-6. **The Interview + Trading Cards** — Conversational agent creation, archetype picker, live card preview, team roster page ✅
-7. **Memory + Execution Theater** — Lesson memory, visual agent activity panel, cross-conversation memory for the team lead
+4. **Hardcoded Team + Orchestrator** — 3 agents (Riley/Researcher, Morgan/Writer, Casey/Editor), Haiku intent routing (direct/single_agent/team), rich handoff envelopes, multi-bubble streaming ✅
+5. **Database + Persistence** — Supabase via JS client, teams/agents/conversations persist, anonymous identity, collapsible agent bubbles, conversation switcher ✅
+6. **The Interview + Trading Cards** — `agent-management` module with interview sessions, structured extraction via `[EXTRACT: {...}]` markers, 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative), live card preview during interview, team roster page (`/team`) with trading card grid + agent detail panel ✅
 
-### Key Decisions Made
-- **Database**: Supabase PostgreSQL via `@supabase/supabase-js` (switched from Drizzle ORM due to connection issues; schema.ts kept as reference)
-- **Intent routing**: Claude Haiku for classification (fast, cheap, universal — not rule-based)
-- **No adapter directory**: Next.js API routes ARE the adapter layer
-- **No React Flow yet**: Flexbox lineup is sufficient until genuine graph editing is needed
-- **Modules built incrementally**: Start with 5, not 11. Add modules as features ship.
-- **System prompts**: Template-based interpolation for MVP, LLM-generated prompts later
-- **Single team lead**: Users interact with ONE team lead who delegates to specialists. No multi-lead UI.
-- **Visible agent output**: Each agent's output gets its own chat bubble (Option A). Execution Theater in Phase 7 will enhance this.
-- **Testing**: Vitest for unit tests. Tests across files covering templates, prompt assembler, router, orchestrator, user, team, conversation, interview extraction, and agent-management modules.
-- **Interview architecture**: One LLM in two modes — conversational phase then prompt-generation phase. Structured extraction via `[EXTRACT: {...}]` markers. Dedicated `/interview` page with split-panel layout.
-- **Trading card system**: 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative). Cards persist to Supabase. Team roster page shows all agents as cards.
+### Phase 6b: Onboarding + Team Lead Creation
 
-### Phase 7 Memory Design Direction
+**Goal:** When a new user first arrives, guide them to create their Team Lead — the named, personalized orchestrator agent they'll interact with in every conversation.
 
-Kyle's goal: the team lead should remember things across ALL conversations — not just the current session. "I want the team lead to always be able to pull back stuff that was talked about in any chat."
+**Why this must come before Phase 7:** The memory system needs a personalized team lead to attach memories to. A team lead named "Alex who specializes in marketing strategy" with cross-conversation memory is the core product promise. Without onboarding, users get an anonymous orchestrator that feels generic.
 
-**Design inspiration:** [Signet AI open-source memory handler](https://github.com/Signet-AI/signetai) — study this repo before building Phase 7 memory.
+**What ships:**
+- First-login detection + onboarding flow
+- "Every team needs a lead. Let's set yours up." — short interview: name, communication style (direct/friendly/detailed)
+- Team lead card appears at CENTER of the lineup, specialists on either side
+- Team lead gets its own trading card, personality, and system prompt
+- Pre-built team templates for quick start (Content Creation, Research & Analysis, Client/Customer, Blank)
+- "Create your team lead" is the FIRST thing that happens — before any chat
 
-**Key patterns to adopt from Signet:**
+**What this means for the orchestrator:**
+- Currently the orchestrator is invisible infrastructure. After 6b, the orchestrator's system prompt includes the team lead's personality and name from the interview.
+- Users talk to their team lead by name in chat ("Hey Alex, write me a blog about...")
+- The team lead explains what it's doing: "I'm sending this to Riley for research, then Morgan will draft it"
+- Under the hood: the team lead IS the orchestrator, just with a face and personality
 
-1. **Session-start injection** — At the start of every new conversation, retrieve the top-N relevant memories from past conversations and inject them into the team lead's system prompt. The user doesn't have to do anything; the team lead just "remembers."
+**What this means for the interview:**
+- The interview engine from Phase 6 is reused — same `/interview` page, same extraction
+- Team lead interview is a shorter variant (name + communication style, not full agent creation)
+- `users` table gets a `user_context` jsonb field populated from interview context extraction
 
-2. **Session-end extraction** — After each conversation ends, run an async LLM pass to extract learnings (decisions made, facts stated, preferences expressed) and store them as memory rows. Doesn't block the user.
+### Phase 7: Memory + Cross-Conversation Intelligence
 
-3. **Hybrid retrieval** — Find relevant memories using both semantic similarity (70%) and keyword matching (30%). Semantic finds conceptual matches; keyword finds exact project names, dates, etc.
+**Goal:** The team lead remembers things across ALL conversations automatically. "I want the team lead to always be able to pull back stuff that was talked about in any chat."
 
-4. **Memory types** — Align with Trellis's planned types but add structure:
-   - **Lessons** (corrections): "Don't use bullet points in my deliverables"
-   - **Knowledge** (saved context): "Client X prefers formal tone, works in healthcare"
-   - **Habits** (auto-detected patterns): "User always asks for a shorter version after review"
-   - **Decisions** (cross-chat): "Team switched to PostgreSQL on 2026-03-15 because of Vercel incompatibility"
+**Design inspiration:** [Signet AI open-source memory handler](https://github.com/Signet-AI/signetai) — study this repo before building.
 
-5. **Deduplication** — Track which memories were already injected in the current conversation so the team lead doesn't repeat itself.
+**Key patterns:**
 
-6. **Knowledge graph (future)** — Entities (projects, clients, tools) with relationships. Constraints (always-surfaced rules) vs. aspects (context-dependent facts). This is post-MVP but worth designing toward.
+1. **Session-start injection** — At new conversation start, retrieve top-N relevant memories from past conversations and inject into team lead's system prompt. User doesn't have to do anything.
 
-7. **Confidence + decay** — Each memory has an importance score. Memories decay unless pinned or frequently used. Explicit user-saved memories don't decay.
+2. **Session-end extraction** — After conversation ends, async LLM pass extracts learnings (decisions, facts, preferences) and stores as memory rows. Doesn't block the user.
 
-**What this means for Phase 7 architecture:**
-- Extend the `memory/` module with `getContextForConversation(userId)` — called at conversation start
-- Extend the orchestrator to call this and inject into the team lead's system prompt
-- Add an async post-conversation job: `extractAndSaveMemories(conversationId)` — called after `done` event
+3. **Hybrid retrieval** — 70% semantic similarity + 30% keyword matching. Semantic finds conceptual matches; keyword finds exact names, dates, etc.
+
+4. **Four memory types:**
+   - **Lessons** (corrections): "Don't use bullet points in my deliverables" — user-initiated or auto-detected
+   - **Knowledge** (saved context): "Client X prefers formal tone, works in healthcare" — saved from approved outputs
+   - **Habits** (auto-detected patterns): "User always asks for a shorter version after review" — detected inline during conversation
+   - **Decisions** (cross-chat facts): "Team switched to PostgreSQL on 2026-03-15" — extracted at session end
+
+5. **Inline detection (not end-of-session)** — Memory detection piggybacks on the orchestrator's review step (already runs after every agent output). Two confidence tiers:
+   - **HIGH confidence → silent save + inline badge**: `💾 Saved: "Avoid bullet points in blog posts"` — visible but not interruptive. User can click to edit/delete.
+   - **MEDIUM confidence → gentle mid-chat prompt**: `💡 Morgan noticed: "You seem to prefer shorter paragraphs — should I always keep them brief?" [Yes, remember this] [Not really]` — max 1 suggestion per conversation.
+
+6. **Deduplication** — Track which memories were already injected so the team lead doesn't repeat itself.
+
+7. **Confidence + decay** — Importance scores. Memories decay unless pinned or frequently used. Explicit user-saved memories don't decay. Knowledge entries older than 6 months flagged as stale.
+
+8. **Shared vs. agent-specific** — Lessons are agent-specific by default (orchestrator can propagate broadly). Habits are agent-specific. Knowledge is team-shared. Team-level lessons affect routing behavior.
+
+**Architecture changes:**
+- New `memory/` module: `getContextForConversation(userId)` + `extractAndSaveMemories(conversationId)` + memory CRUD
+- Orchestrator calls `getContextForConversation` at start, injects into team lead's system prompt
+- Async post-conversation extraction triggered after `done` SSE event
+- New Supabase tables for memories (lessons, knowledge_entries, habits)
 - UI: "Team Lead remembered X from a previous conversation" badge (subtle, expandable)
 
-### Backlog
-See `docs/backlog.md` for known issues and feature gaps found during testing.
+**Cost model:** ~$0.0005 extra per review call (200 tokens added to existing call). At 1,000 DAU x 20 interactions/day = ~$10/month. No separate LLM calls needed.
+
+### Phase 7b: Smart Agent Suggestions + Execution Theater
+
+**Goal:** The team lead detects capability gaps and suggests new agents mid-chat. The Execution Theater makes agent coordination visible and satisfying.
+
+**Smart suggestions:**
+- Team lead recognizes when a task would benefit from a specialist that doesn't exist yet
+- Suggests creating a new agent: "This seems like a legal review task — want me to help you create a Legal Reviewer?"
+- Pre-populates the interview from chat context so the user doesn't repeat themselves
+
+**Execution Theater:**
+- Animated sidebar showing agent flow during tasks
+- Vine-like connection lines grow between cards as work flows (SVG path animation)
+- Active agent: card border shifts to archetype color + gentle glow pulse (2s cycle)
+- Completed agent: border settles to sage green + checkmark fade-in
+- Live stats: sources found, step X/Y, time elapsed, confidence score
+- Progress: organic vine grows horizontally beneath active card
+
+### Future Phases (Post-MVP)
+
+These are designed but not scheduled:
+
+- **Progression System**: XP from tasks/lessons/knowledge/feedback, 4-tier card evolution, achievement badges (First Draft, Quick Learner, Voice Master, etc.), level-up celebration animations
+- **Sub-Agent Hierarchies**: Agents can have sub-agents. Zoom-in navigation shows same lineup at every depth. Breadcrumb trail for navigation.
+- **Knowledge Base Browser**: Browse by category, search, view/edit entries. Memory panel tab on trading cards.
+- **Agent Marketplace**: Share/trade leveled trading cards. High-level agents with badges are visibly valuable.
+- **Always-On Agents**: Scheduled triggers, event-driven execution (Slack messages, emails, webhooks)
+- **CLI/Slack/iMessage Adapters**: Same modules, different entry points. Zero module changes.
+- **Multi-Provider LLM**: OpenAI, Gemini, local models alongside Claude
+- **MCP Tool Integrations**: Agents use external tools (search, databases, APIs)
+- **Multi-Tenancy + RBAC**: Teams, organizations, permissions
+- **Virtual Workspaces**: Agent sessions become workspaces — tools can be called, libraries imported, team lead manages context across agents (Kyle's long-term vision)
+
+---
+
+## Known Gaps
+
+Active issues and feature gaps, ordered by severity. These should be addressed in upcoming phases.
+
+### 1. Agents lack tool use (web search, APIs) — HIGH
+
+The product promises "research → write → review" but Riley can only research from Claude's training data. Users asking about current events or real-time information hit a dead end. The Anthropic SDK supports tool use natively. Architecture is ready — tool support would be contained to `src/lib/agent-execution/` (the only module touching the SDK). Orchestrator and prompt assembler wouldn't change. **Address alongside or before Phase 7b.**
+
+### 2. New user has no onboarding / Team Lead creation — HIGH
+
+New users currently get dropped into chat with an anonymous default Content Team. There's no moment where they create their Team Lead with a name and personality. This is the core product promise ("your AI team") and must be the first thing that happens. **Address in Phase 6b.**
+
+### 3. Orchestrator doesn't differentiate agents with the same role — MEDIUM-HIGH
+
+When a user creates a new agent via interview (e.g., "Dr. Riker", a Researcher specializing in colitis), the orchestrator routes research tasks to Riley (the original Researcher) instead. The router at `src/lib/orchestrator/router.ts` lists agents by `id (name): role` but doesn't include domain or specialization. **Fix:** Include agent `domain` and `personalitySummary` in the router's agent descriptions. **Address in Phase 7 alongside memory.**
+
+### 4. Orchestrator should be smarter about single vs. multi-agent routing — MEDIUM
+
+Current orchestrator runs all agents sequentially for every "team" intent. Reference: [Google DeepMind — Towards a Science of Scaling Agent Systems](https://research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/) — multi-agent workflows only help when tasks are genuinely decomposable. Should evaluate task complexity and decomposability before deciding. **Address post-Phase 7.**
+
+### 5. Conversation switcher dropdown UI polish — LOW
+
+Functional but rough. Kyle flagged as "could be better." Consider better spacing, transitions, or a sidebar approach in a future polish pass.
+
+---
+
+## Key Decisions Made
+
+- **Database**: Supabase PostgreSQL via `@supabase/supabase-js` (switched from Drizzle ORM due to connection issues; `schema.sql` kept as reference)
+- **Intent routing**: Claude Haiku for classification (fast, cheap, universal — not rule-based). Product must feel universal, not keyword-dependent.
+- **No adapter directory**: Next.js API routes ARE the adapter layer
+- **No React Flow yet**: Flexbox lineup is sufficient until genuine graph editing is needed
+- **Modules built incrementally**: Started with 5, now 7 active. Add modules as features ship.
+- **System prompts**: Template-based interpolation for MVP, LLM-generated prompts later
+- **Single team lead**: Users interact with ONE team lead who delegates to specialists. No multi-lead UI. One relationship = simple (Kyle's product instinct).
+- **Visible agent output**: Each agent's output gets its own chat bubble. Execution Theater in Phase 7b will enhance this.
+- **Interview architecture**: One LLM in two modes — conversational phase then prompt-generation phase. Structured extraction via `[EXTRACT: {...}]` markers. Dedicated `/interview` page with split-panel layout.
+- **User context capture**: Interview extracts user-level context (industry, role, preferences) alongside agent data. Stored in `users.user_context` jsonb field. Feeds future memory system.
+- **Trading card system**: 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative). Cards persist to Supabase.
+- **Testing**: Vitest for unit tests across templates, prompt assembler, router, orchestrator, user, team, conversation, interview extraction, and agent-management modules.
+- **Memory inline, not end-of-session**: Users don't reliably end sessions (close tabs, walk away). Context is freshest during conversation. Piggybacks on existing orchestrator review call.
+
+---
 
 ## File Structure Reference
 
@@ -223,12 +336,17 @@ src/
     team/                 → Team CRUD + Content Team seeding ✅
     conversation/         → Message persistence + conversation CRUD ✅
     agent-management/     → Agent CRUD + Interview ✅
+      interview-prompt.ts → Meta-prompt for interviewer LLM
+      extraction.ts       → Parse [EXTRACT: {...}] markers
+      archetypes.ts       → 6 archetype definitions
     memory/               → Lessons, Knowledge, cross-chat recall — Phase 7
-    realtime/             → SSE for Execution Theater — Phase 7
+    realtime/             → SSE for Execution Theater — Phase 7b
     db/                   → Supabase client connection + reference schema ✅
   app/                    → Next.js pages + API routes (routes ARE the adapter)
     api/chat/route.ts     → Chat endpoint — SSE adapter, user/team/conversation setup ✅
+    api/interview/        → Interview start, message, finalize endpoints ✅
     api/conversations/    → Conversation list, create, delete, messages ✅
+    api/team/             → Team endpoints ✅
     chat/page.tsx         → Chat page with conversation switcher ✅
     interview/page.tsx    → Interview page (split panel: chat + live card preview) ✅
     team/page.tsx         → Team roster (trading card grid + agent detail panel) ✅
@@ -239,8 +357,9 @@ src/
     chat/                 → ChatPanel, MessageInput, ConversationSwitcher ✅
     interview/            → InterviewChat, LiveCardPreview, ArchetypePicker ✅
     ui/                   → shadcn/ui components ✅
-  docs/
-    backlog.md            → Known issues + feature gaps
-    superpowers/specs/    → Design specs
-    superpowers/plans/    → Implementation plans
+docs/
+  backlog.md              → Known issues + feature gaps (also consolidated above)
+  superpowers/specs/      → Design specs (Phase 4, Phase 6)
+  superpowers/plans/      → Implementation plans (Phase 4, 5, 6)
+trellis-prototype-plan.md → Original vision document (reference)
 ```

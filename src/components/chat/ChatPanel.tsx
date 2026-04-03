@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import Markdown from "react-markdown";
 import { MessageInput } from "./MessageInput";
+import { uuid } from "@/lib/uuid";
 
 interface ApiMessage {
   id: string;
@@ -102,7 +103,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
   const handleSend = useCallback(
     async (content: string) => {
       const userMessage: Message = {
-        id: crypto.randomUUID(),
+        id: uuid(),
         role: "user",
         content,
       };
@@ -181,11 +182,11 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
               setHasStartedResponse(true);
               setMessages((prev) => [
                 ...prev,
-                { id: crypto.randomUUID(), role: "status", content: json.content },
+                { id: uuid(), role: "status", content: json.content },
               ]);
             } else if (json.type === "agent_start") {
               setHasStartedResponse(true);
-              const newId = crypto.randomUUID();
+              const newId = uuid();
               currentAgentId = newId;
               accumulated = "";
               setMessages((prev) => [
@@ -202,7 +203,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
               accumulated += json.content;
               scheduleFlush();
             } else if (json.type === "error") {
-              const errorId = currentAgentId ?? crypto.randomUUID();
+              const errorId = currentAgentId ?? uuid();
               if (!currentAgentId) {
                 setMessages((prev) => [
                   ...prev,
@@ -242,7 +243,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
           setMessages((prev) => [
             ...prev,
             {
-              id: crypto.randomUUID(),
+              id: uuid(),
               role: "assistant",
               content: friendlyError(error),
               agent: "System",

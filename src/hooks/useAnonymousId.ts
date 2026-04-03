@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { uuid } from "@/lib/uuid";
 
 const STORAGE_KEY = "trellis-anonymous-id";
 
@@ -16,11 +17,7 @@ export function useAnonymousId(): string {
     const stored = localStorage.getItem(STORAGE_KEY);
     if (stored) return stored;
 
-    const newId = typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : Array.from(crypto.getRandomValues(new Uint8Array(16)))
-          .map((b, i) => ([4, 6, 8, 10].includes(i) ? "-" : "") + b.toString(16).padStart(2, "0"))
-          .join("");
+    const newId = uuid();
     localStorage.setItem(STORAGE_KEY, newId);
     return newId;
   });

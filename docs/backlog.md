@@ -59,3 +59,15 @@ Capabilities that don't exist yet but will be needed.
 **What should happen:** Revisit the dropdown design in a future polish pass — consider better spacing, transitions, or a small sidebar approach.
 
 **Severity:** Low — functional, just not beautiful yet
+
+---
+
+### 6. Orchestrator doesn't differentiate agents with the same role
+
+**Found:** 2026-04-01 (Phase 6 testing)
+
+**Why it matters:** When a user creates a new agent via interview (e.g., "Dr. Riker", a Researcher specializing in colitis), the orchestrator routes research tasks to Riley (the original Researcher) instead of Dr. Riker. The router prompt at `src/lib/orchestrator/router.ts` lists agents by `id (name): role` but doesn't include domain or specialization info. When two agents share the same role, the LLM can't distinguish them and falls back to the first match.
+
+**What's needed:** Include agent `domain` and `personalitySummary` in the router's agent descriptions so the LLM can match tasks to the most relevant specialist. May also need smarter fallback logic (match by domain keywords instead of just agent ID).
+
+**Severity:** Medium-High — new agents created via interview are effectively invisible to the orchestrator until this is fixed

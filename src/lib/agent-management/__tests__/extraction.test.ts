@@ -41,4 +41,14 @@ describe("parseExtractions", () => {
       { field: "userContext", value: { industry: "consulting", role: "owner" } },
     ]);
   });
+
+  it("handles multiline system prompt values", () => {
+    const input = `[EXTRACT: {"field":"systemPrompt","value":"You are Sage.\n\nCapabilities:\n- Research\n- Analysis"}]`;
+    const result = parseExtractions(input);
+    expect(result.text).toBe("");
+    expect(result.extractions).toHaveLength(1);
+    expect(result.extractions[0].field).toBe("systemPrompt");
+    expect((result.extractions[0].value as string)).toContain("You are Sage.");
+    expect((result.extractions[0].value as string)).toContain("- Research");
+  });
 });

@@ -14,7 +14,12 @@ export function parseExtractions(input: string): ParseResult {
   const extractions: Extraction[] = [];
   const text = input.replace(EXTRACT_PATTERN, (_match, jsonStr: string) => {
     try {
-      const parsed = JSON.parse(jsonStr);
+      // Escape literal control characters inside JSON string values
+      // (LLM emits multiline text with real newlines, but JSON requires \n escapes)
+      const escaped = jsonStr.replace(/"(?:[^"\\]|\\.)*"/g, (match) =>
+        match.replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t"),
+      );
+      const parsed = JSON.parse(escaped);
       if (parsed.field !== undefined && parsed.value !== undefined) {
         extractions.push({ field: parsed.field, value: parsed.value });
       }

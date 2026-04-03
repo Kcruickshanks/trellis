@@ -46,6 +46,12 @@ export default function ChatPage() {
               onDelete={handleDelete}
             />
             <Link
+              href="/team"
+              className="rounded-lg border border-[var(--color-accent-primary)] px-3 py-1.5 text-xs font-medium text-[var(--color-accent-primary)] transition-opacity hover:opacity-70"
+            >
+              My Team
+            </Link>
+            <Link
               href="/interview"
               className="rounded-lg bg-[var(--color-accent-primary)] px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90"
             >

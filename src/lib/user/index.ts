@@ -12,14 +12,25 @@ export function createUserModule(db: Database): UserModule {
 
     if (existing) return { id: existing.id };
 
-    // Create new user
+    // Create new user — if a concurrent request already created it,
+    // re-check instead of throwing.
     const { data: created, error } = await db
       .from("users")
       .insert({ anonymous_id: anonymousId })
       .select("id")
       .single();
 
-    if (error) throw new Error(`Failed to create user: ${error.message}`);
+    if (error) {
+      // Race condition: another request inserted this anonymous_id first
+      const { data: raceWinner } = await db
+        .from("users")
+        .select("id")
+        .eq("anonymous_id", anonymousId)
+        .maybeSingle();
+      if (raceWinner) return { id: raceWinner.id };
+      throw new Error(`Failed to create user: ${error.message}`);
+    }
+
     return { id: created.id };
   }
 

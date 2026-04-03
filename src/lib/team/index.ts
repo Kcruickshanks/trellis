@@ -50,7 +50,9 @@ export function createTeamModule(db: Database): TeamModule {
       if (team) return team;
     }
 
-    // Seed the Content Team for this user
+    // Seed the Content Team for this user.
+    // Guard against race conditions: if a concurrent request already created
+    // the team between our check and this insert, re-check and return it.
     const { data: newTeam, error: teamError } = await db
       .from("teams")
       .insert({
@@ -61,7 +63,19 @@ export function createTeamModule(db: Database): TeamModule {
       .select("id")
       .single();
 
-    if (teamError) throw new Error(`Failed to create team: ${teamError.message}`);
+    if (teamError) {
+      // Another request may have created the team — re-check
+      const { data: raceWinner } = await db
+        .from("teams")
+        .select("id")
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (raceWinner) {
+        const team = await getTeamWithAgents(raceWinner.id);
+        if (team) return team;
+      }
+      throw new Error(`Failed to create team: ${teamError.message}`);
+    }
 
     const agentInserts = CONTENT_TEAM_SEED.agents.map((a) => ({
       team_id: newTeam.id,

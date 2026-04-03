@@ -43,3 +43,7 @@ next-env.d.ts
 
 # drizzle
 /drizzle
+
+# local claude code settings and brainstorm workspaces
+.claude/
+.superpowers/

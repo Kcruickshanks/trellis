@@ -136,7 +136,7 @@ A fusion of organic warmth, restrained elegance, and energetic trading card desi
 
 ## Phased Build Plan (Revised)
 
-The project is built in 7 incremental phases. Each phase ends with something Kyle can verify in the browser. See `trellis-prototype-plan.md` for the original vision document and the approved plan at `.claude/plans/synthetic-weaving-kay.md` for the refined build order.
+The project is built in 7 incremental phases. Each phase ends with something Kyle can verify in the browser. See `trellis-prototype-plan.md` for the original vision document and phase plans in `docs/superpowers/plans/`.
 
 ### Current Progress
 - **Phase 1: Skeleton + Design Tokens** — COMPLETE
@@ -144,7 +144,8 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 - **Phase 3: First LLM Integration** — COMPLETE
 - **Phase 4: Hardcoded Team + Orchestrator** — COMPLETE
 - **Phase 5: Database + Persistence** — COMPLETE
-- **Phase 6: The Interview + Trading Cards** — NEXT
+- **Phase 6: The Interview + Trading Cards** — COMPLETE
+- **Phase 7: Memory + Execution Theater** — NEXT
 
 ### Phase Summary
 1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
@@ -152,7 +153,7 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 3. **First LLM Integration** — Claude Sonnet streaming via SSE, markdown rendering ✅
 4. **Hardcoded Team + Orchestrator** — 3 agents, Haiku intent routing, rich handoffs, multi-bubble streaming ✅
 5. **Database + Persistence** — Supabase via JS client, teams/agents/conversations persist, anonymous identity, collapsible bubbles, conversation switcher ✅
-6. **The Interview + Trading Cards** — Conversational agent creation, archetype picker, card reveal
+6. **The Interview + Trading Cards** — Conversational agent creation, archetype picker, live card preview, team roster page ✅
 7. **Memory + Execution Theater** — Lesson memory, visual agent activity panel, cross-conversation memory for the team lead
 
 ### Key Decisions Made
@@ -164,7 +165,9 @@ The project is built in 7 incremental phases. Each phase ends with something Kyl
 - **System prompts**: Template-based interpolation for MVP, LLM-generated prompts later
 - **Single team lead**: Users interact with ONE team lead who delegates to specialists. No multi-lead UI.
 - **Visible agent output**: Each agent's output gets its own chat bubble (Option A). Execution Theater in Phase 7 will enhance this.
-- **Testing**: Vitest for unit tests. 31 tests across 7 files covering templates, prompt assembler, router, orchestrator, user, team, conversation modules.
+- **Testing**: Vitest for unit tests. Tests across files covering templates, prompt assembler, router, orchestrator, user, team, conversation, interview extraction, and agent-management modules.
+- **Interview architecture**: One LLM in two modes — conversational phase then prompt-generation phase. Structured extraction via `[EXTRACT: {...}]` markers. Dedicated `/interview` page with split-panel layout.
+- **Trading card system**: 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative). Cards persist to Supabase. Team roster page shows all agents as cards.
 
 ### Phase 7 Memory Design Direction
 
@@ -219,7 +222,7 @@ src/
     user/                 → Anonymous user identity (ensureUser) ✅
     team/                 → Team CRUD + Content Team seeding ✅
     conversation/         → Message persistence + conversation CRUD ✅
-    agent-management/     → Agent CRUD + Interview — Phase 6
+    agent-management/     → Agent CRUD + Interview ✅
     memory/               → Lessons, Knowledge, cross-chat recall — Phase 7
     realtime/             → SSE for Execution Theater — Phase 7
     db/                   → Supabase client connection + reference schema ✅
@@ -227,12 +230,14 @@ src/
     api/chat/route.ts     → Chat endpoint — SSE adapter, user/team/conversation setup ✅
     api/conversations/    → Conversation list, create, delete, messages ✅
     chat/page.tsx         → Chat page with conversation switcher ✅
+    interview/page.tsx    → Interview page (split panel: chat + live card preview) ✅
+    team/page.tsx         → Team roster (trading card grid + agent detail panel) ✅
     page.tsx              → Landing page ✅
   hooks/
     useAnonymousId.ts     → Browser-generated anonymous ID (localStorage) ✅
   components/
     chat/                 → ChatPanel, MessageInput, ConversationSwitcher ✅
-    builder/              → Trading cards, Interview, Lineup — Phase 6
+    interview/            → InterviewChat, LiveCardPreview, ArchetypePicker ✅
     ui/                   → shadcn/ui components ✅
   docs/
     backlog.md            → Known issues + feature gaps

@@ -1,4 +1,5 @@
 import type { AgentTemplate, TeamTemplate } from "../shared-types/team";
+import { ARCHETYPES } from "../agent-management/archetypes";
 
 const researcher: AgentTemplate = {
   id: "researcher",
@@ -77,7 +78,7 @@ export const contentTeam: TeamTemplate = {
   agents: [researcher, writer, reviewer],
 };
 
-export const directAnswerPrompt = `You are Trellis, a friendly and helpful AI assistant. You are the team lead for a group of AI specialists, but for simple questions you answer directly.
+const BASE_DIRECT_PROMPT = `You are Trellis, a friendly and helpful AI assistant. You are the team lead for a group of AI specialists, but for simple questions you answer directly.
 
 You speak in a warm, conversational tone. Keep responses concise but thorough.
 
@@ -88,3 +89,28 @@ Formatting rules:
 - Use lists when presenting multiple items
 - Bold key terms sparingly for emphasis
 - Do not use emoji unless the user does first.`;
+
+/** Static prompt (used as fallback or in tests) */
+export const directAnswerPrompt = BASE_DIRECT_PROMPT;
+
+/** Build a dynamic direct answer prompt that includes the current team roster. */
+export function buildDirectAnswerPrompt(team: TeamTemplate): string {
+  const roster = team.agents
+    .map((a) => {
+      const archetype = a.archetype ? ARCHETYPES[a.archetype] : null;
+      const emoji = a.avatarEmoji ?? archetype?.emoji ?? "•";
+      let line = `  ${emoji} **${a.name}** (${a.role})`;
+      if (a.domain) line += ` — specializes in ${a.domain}`;
+      if (a.personalitySummary) line += `. ${a.personalitySummary}`;
+      return line;
+    })
+    .join("\n");
+
+  return `${BASE_DIRECT_PROMPT}
+
+## Your Team
+You have a team of specialists. When users ask who's on the team or about capabilities, describe them:
+${roster}
+
+If a question clearly maps to a teammate's specialty, let the user know that teammate handles it.`;
+}

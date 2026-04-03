@@ -5,7 +5,12 @@ const ROUTER_MODEL = "claude-haiku-4-5-20251001" as const;
 
 export function createRouter(agentExecution: AgentExecutionModule, team: TeamTemplate) {
   const agentDescriptions = team.agents
-    .map((a) => `- ${a.id} (${a.name}): ${a.role}`)
+    .map((a) => {
+      let desc = `- ${a.id} (${a.name}): ${a.role}`;
+      if (a.domain) desc += ` [${a.domain}]`;
+      if (a.personalitySummary) desc += ` — ${a.personalitySummary}`;
+      return desc;
+    })
     .join("\n");
 
   const systemPrompt = `You are an intent classifier for a multi-agent AI team. Your job is to decide how to handle the user's message.

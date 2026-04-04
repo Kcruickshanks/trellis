@@ -6,8 +6,17 @@ import type {
 } from "./types";
 import type { TeamTemplate } from "../shared-types/team";
 import type { ConversationModule } from "../conversation/types";
+import type { ContextProfileModule, ContextSection } from "../context-profile/types";
 import { createRouter } from "./router";
-import { assembleAgentHandoff, assembleDirectHandoff } from "./prompt-assembler";
+import {
+  assembleAgentHandoff,
+  assembleDirectHandoff,
+  assembleReviewHandoff,
+  assembleRevisionHandoff,
+  assembleSynthesisHandoff,
+  parseReviewVerdict,
+  type ReviewResult,
+} from "./prompt-assembler";
 
 const ROLE_VERBS: Record<string, string> = {
   Researcher: "researching",
@@ -20,6 +29,7 @@ interface OrchestratorDeps {
   team: TeamTemplate;
   directAnswerPrompt: string;
   conversation: ConversationModule;
+  contextProfile: ContextProfileModule;
 }
 
 export function createOrchestrator({
@@ -27,17 +37,27 @@ export function createOrchestrator({
   team,
   directAnswerPrompt,
   conversation,
+  contextProfile,
 }: OrchestratorDeps): OrchestratorModule {
   const router = createRouter(agentExecution, team);
+
+  /** Shared state for tracking if the last stream was truncated */
+  let lastStreamTruncated = false;
 
   async function* handleMessage(
     message: string,
     conversationId: string,
+    userId: string,
   ): AsyncIterable<OrchestratorEvent> {
-    // Load conversation state from DB
-    const [conv, storedMessages] = await Promise.all([
+    // Load PCP sections up front:
+    // - baseSections: always injected into every agent (style + constraints)
+    // - allSections: injected into the team lead (direct answers)
+    // Phase 7 enhancement: filter allSections by agent.contextRequirements for specialists
+    const [conv, storedMessages, baseSections, allSections] = await Promise.all([
       conversation.get(conversationId),
       conversation.getMessages(conversationId),
+      contextProfile.getSections(userId, ['communication_style', 'preferences_and_constraints']),
+      contextProfile.getAllSections(userId),
     ]);
 
     const lastAgentId = conv?.lastAgentId ?? undefined;
@@ -67,11 +87,11 @@ export function createOrchestrator({
 
     try {
       if (decision.intent === "direct") {
-        yield* handleDirect(message, history, conversationId);
+        yield* handleDirect(message, history, conversationId, allSections);
       } else if (decision.intent === "single_agent") {
-        yield* handleSingleAgent(decision.agentId, message, history, conversationId);
+        yield* handleSingleAgent(decision.agentId, message, history, conversationId, baseSections, allSections);
       } else {
-        yield* handleTeam(message, history, conversationId);
+        yield* handleTeam(message, history, conversationId, baseSections, allSections);
       }
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : "Unknown error";
@@ -85,17 +105,27 @@ export function createOrchestrator({
     message: string,
     history: ChatMessage[],
     conversationId: string,
+    contextSections: ContextSection[],
   ): AsyncIterable<OrchestratorEvent> {
-    const envelope = assembleDirectHandoff(directAnswerPrompt, message, history);
-    yield { type: "agent_start", agent: "Trellis", role: "Assistant" };
+    // Use team lead name if available, fall back to "Trellis"
+    const teamLead = team.agents.find((a) => a.isTeamLead);
+    const leadName = teamLead?.name ?? "Trellis";
+
+    const envelope = assembleDirectHandoff(directAnswerPrompt, message, history, contextSections);
+    yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
     let fullContent = "";
+    lastStreamTruncated = false;
     for await (const chunk of agentExecution.streamAgent(
       { systemPrompt: envelope.systemPrompt },
       envelope.messages,
     )) {
-      yield { type: "text", content: chunk };
-      fullContent += chunk;
+      if (chunk.type === "text") {
+        yield { type: "text", content: chunk.content };
+        fullContent += chunk.content;
+      } else if (chunk.type === "truncated") {
+        lastStreamTruncated = true;
+      }
     }
 
     // Save the direct response to DB (no agent_id — it's the team lead)
@@ -104,7 +134,123 @@ export function createOrchestrator({
       content: fullContent,
     });
 
-    yield { type: "agent_done", agent: "Trellis" };
+    yield { type: "agent_done", agent: leadName };
+  }
+
+  /**
+   * After specialists complete, the team lead reviews their output, optionally
+   * requests one round of revision, then streams a synthesis to the user.
+   *
+   * Specialist bubbles (already visible) remain unchanged.
+   * This adds a non-collapsible Team Lead bubble at the end of every specialist workflow.
+   */
+  async function* reviewAndSynthesize(
+    userMessage: string,
+    history: ChatMessage[],
+    specialistOutputs: AgentOutput[],
+    conversationId: string,
+    baseSections: ContextSection[],
+    allSections: ContextSection[],
+  ): AsyncIterable<OrchestratorEvent> {
+    const teamLead = team.agents.find((a) => a.isTeamLead);
+    const leadName = teamLead?.name ?? "Trellis";
+
+    // ── Review phase (non-streaming, hidden from user) ─────────────────────
+    yield { type: "status", content: `${leadName} is reviewing...` };
+
+    let reviewResult: ReviewResult = { verdict: "approve" };
+    try {
+      const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, baseSections);
+      const reviewResponse = await agentExecution.executeAgent(
+        { systemPrompt: reviewEnvelope.systemPrompt },
+        reviewEnvelope.messages,
+      );
+      reviewResult = parseReviewVerdict(reviewResponse.content);
+    } catch {
+      // Review failed — default to approve so the workflow continues
+    }
+
+    // ── Revision phase (one round max, non-streaming) ──────────────────────
+    if (reviewResult.verdict === "revise" && reviewResult.feedback) {
+      const lastOutput = specialistOutputs[specialistOutputs.length - 1];
+      const lastAgent = team.agents.find((a) => a.id === lastOutput.agentId);
+
+      if (lastAgent) {
+        yield { type: "status", content: `${leadName} sent feedback to ${lastOutput.agentName}...` };
+        try {
+          const revisionEnvelope = assembleRevisionHandoff(
+            lastAgent,
+            userMessage,
+            lastOutput.content,
+            reviewResult.feedback,
+            baseSections,
+          );
+          const revised = await agentExecution.executeAgent(
+            { systemPrompt: revisionEnvelope.systemPrompt, model: lastAgent.model },
+            revisionEnvelope.messages,
+          );
+          // Update the output in the array and save to DB
+          specialistOutputs[specialistOutputs.length - 1] = {
+            ...lastOutput,
+            content: revised.content,
+          };
+          await conversation.addMessage(conversationId, {
+            role: "assistant",
+            agentId: lastAgent.id,
+            content: revised.content,
+          });
+        } catch {
+          // Revision failed — use original output
+        }
+      }
+    }
+
+    // ── Ask user phase (if more context needed) ────────────────────────────
+    if (reviewResult.verdict === "ask_user" && reviewResult.question) {
+      yield { type: "status", content: `${leadName} needs more information...` };
+      yield { type: "agent_start", agent: leadName, role: "Team Lead" };
+
+      const questionPrompt = `${directAnswerPrompt}\n\nAsk the user this specific question to proceed: ${reviewResult.question}`;
+      let fullContent = "";
+      for await (const chunk of agentExecution.streamAgent(
+        { systemPrompt: questionPrompt },
+        [...history, { role: "user" as const, content: userMessage }],
+      )) {
+        if (chunk.type === "text") {
+          yield { type: "text", content: chunk.content };
+          fullContent += chunk.content;
+        }
+      }
+      await conversation.addMessage(conversationId, { role: "assistant", content: fullContent });
+      yield { type: "agent_done", agent: leadName };
+      return; // No synthesis — wait for user to answer
+    }
+
+    // ── Synthesis phase (streaming, visible as Team Lead bubble) ──────────
+    yield { type: "status", content: `${leadName} is preparing your response...` };
+    yield { type: "agent_start", agent: leadName, role: "Team Lead" };
+
+    const synthesisEnvelope = assembleSynthesisHandoff(
+      directAnswerPrompt,
+      userMessage,
+      history,
+      specialistOutputs,
+      allSections,
+    );
+
+    let fullContent = "";
+    for await (const chunk of agentExecution.streamAgent(
+      { systemPrompt: synthesisEnvelope.systemPrompt },
+      synthesisEnvelope.messages,
+    )) {
+      if (chunk.type === "text") {
+        yield { type: "text", content: chunk.content };
+        fullContent += chunk.content;
+      }
+    }
+
+    await conversation.addMessage(conversationId, { role: "assistant", content: fullContent });
+    yield { type: "agent_done", agent: leadName };
   }
 
   async function* handleSingleAgent(
@@ -112,24 +258,45 @@ export function createOrchestrator({
     message: string,
     history: ChatMessage[],
     conversationId: string,
+    contextSections: ContextSection[],
+    allContextSections: ContextSection[] = [],
   ): AsyncIterable<OrchestratorEvent> {
-    const agent = team.agents.find((a) => a.id === agentId) ?? team.agents[0];
-    const envelope = assembleAgentHandoff(agent, message, history, []);
+    // Find the specialist. Fallback to first non-team-lead specialist, NOT the team lead.
+    const specialists = team.agents.filter((a) => !a.isTeamLead);
+    const agent = team.agents.find((a) => a.id === agentId && !a.isTeamLead)
+      ?? specialists[0];
+
+    // If no specialist found (all agents are team lead, or agentId was invalid), fall through to direct
+    if (!agent) {
+      yield* handleDirect(message, history, conversationId, allContextSections);
+      return;
+    }
+    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections);
     const verb = ROLE_VERBS[agent.role] ?? "working";
 
     yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
     yield { type: "agent_start", agent: agent.name, role: agent.role };
 
     let fullContent = "";
+    let wasTruncated = false;
     for await (const chunk of agentExecution.streamAgent(
       { systemPrompt: envelope.systemPrompt, model: agent.model },
       envelope.messages,
     )) {
-      yield { type: "text", content: chunk };
-      fullContent += chunk;
+      if (chunk.type === "text") {
+        yield { type: "text", content: chunk.content };
+        fullContent += chunk.content;
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      }
     }
 
-    // Save to DB
+    // If the specialist was truncated, append a note so the review step knows
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+    }
+
+    // Save specialist output to DB
     await conversation.addMessage(conversationId, {
       role: "assistant",
       agentId: agent.id,
@@ -138,30 +305,55 @@ export function createOrchestrator({
     await conversation.updateLastAgent(conversationId, agent.id);
 
     yield { type: "agent_done", agent: agent.name };
+
+    // Team lead reviews and synthesizes
+    const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent }];
+    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections);
   }
 
   async function* handleTeam(
     message: string,
     history: ChatMessage[],
     conversationId: string,
+    contextSections: ContextSection[],
+    allContextSections: ContextSection[] = [],
   ): AsyncIterable<OrchestratorEvent> {
-    const outputs: AgentOutput[] = [];
-    let lastAgent = team.agents[team.agents.length - 1];
+    // Only run specialist agents — the team lead is the orchestrator, not a worker
+    const specialists = team.agents.filter((a) => !a.isTeamLead);
 
-    for (const agent of team.agents) {
+    // If only 1 specialist, fall through to single agent instead of a "team" run
+    if (specialists.length <= 1 && specialists[0]) {
+      yield* handleSingleAgent(specialists[0].id, message, history, conversationId, contextSections, allContextSections);
+      return;
+    }
+
+    const outputs: AgentOutput[] = [];
+    let lastAgent = specialists[specialists.length - 1];
+
+    for (const agent of specialists) {
       const verb = ROLE_VERBS[agent.role] ?? "working";
       yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
       yield { type: "agent_start", agent: agent.name, role: agent.role };
 
-      const envelope = assembleAgentHandoff(agent, message, history, outputs);
+      // Phase 7 enhancement: filter contextSections by agent.contextRequirements
+      const envelope = assembleAgentHandoff(agent, message, history, outputs, contextSections);
       let fullContent = "";
+      let wasTruncated = false;
 
       for await (const chunk of agentExecution.streamAgent(
         { systemPrompt: envelope.systemPrompt, model: agent.model },
         envelope.messages,
       )) {
-        yield { type: "text", content: chunk };
-        fullContent += chunk;
+        if (chunk.type === "text") {
+          yield { type: "text", content: chunk.content };
+          fullContent += chunk.content;
+        } else if (chunk.type === "truncated") {
+          wasTruncated = true;
+        }
+      }
+
+      if (wasTruncated) {
+        fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
       }
 
       yield { type: "agent_done", agent: agent.name };
@@ -185,6 +377,9 @@ export function createOrchestrator({
 
     // Track the last agent for follow-up routing
     await conversation.updateLastAgent(conversationId, lastAgent.id);
+
+    // Team lead reviews and synthesizes all specialist outputs
+    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections);
   }
 
   return { handleMessage };

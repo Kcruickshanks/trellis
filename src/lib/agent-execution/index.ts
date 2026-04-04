@@ -4,6 +4,7 @@ import type {
   ChatMessage,
   AgentResult,
   AgentExecutionModule,
+  StreamChunk,
 } from "./types";
 
 const DEFAULT_MODEL = "claude-sonnet-4-20250514";
@@ -43,7 +44,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
   async function* streamAgent(
     config: AgentConfig,
     messages: ChatMessage[],
-  ): AsyncIterable<string> {
+  ): AsyncIterable<StreamChunk> {
     const stream = client.messages.stream({
       model: config.model ?? DEFAULT_MODEL,
       max_tokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
@@ -59,8 +60,14 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         event.type === "content_block_delta" &&
         event.delta.type === "text_delta"
       ) {
-        yield event.delta.text;
+        yield { type: "text", content: event.delta.text };
       }
+    }
+
+    // Check if the response was truncated (hit max_tokens)
+    const finalMessage = await stream.finalMessage();
+    if (finalMessage.stop_reason === "max_tokens") {
+      yield { type: "truncated" };
     }
   }
 

@@ -1,14 +1,48 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { ConversationSwitcher } from "@/components/chat/ConversationSwitcher";
 import { useAnonymousId } from "@/hooks/useAnonymousId";
 
 export default function ChatPage() {
   const anonymousId = useAnonymousId();
-  const [conversationId, setConversationId] = useState<string | null>(null);
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  // Restore conversation if returning from interview (e.g., after creating a new agent)
+  const initialConversationId = searchParams.get("conversation") ?? null;
+  const [conversationId, setConversationId] = useState<string | null>(initialConversationId);
+  const [onboardingResolved, setOnboardingResolved] = useState(false);
+  const onboardingCheckedRef = useRef(false);
+
+  // First-login detection: redirect to team lead interview if no team lead exists yet.
+  // Chat UI is hidden until this check completes to avoid a 3-5s flash before redirect.
+  useEffect(() => {
+    if (!anonymousId || onboardingCheckedRef.current) return;
+    onboardingCheckedRef.current = true;
+
+    fetch("/api/team/has-team-lead", {
+      headers: { "X-Anonymous-Id": anonymousId },
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          setOnboardingResolved(true);
+          return;
+        }
+        const data = (await res.json()) as { hasTeamLead?: boolean };
+        if (data.hasTeamLead === false) {
+          router.replace("/interview?type=team_lead");
+        } else {
+          setOnboardingResolved(true);
+        }
+      })
+      .catch(() => {
+        setOnboardingResolved(true);
+      });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anonymousId]);
 
   const handleNewChat = useCallback(() => {
     setConversationId(null);
@@ -23,6 +57,17 @@ export default function ChatPage() {
   const handleConversationCreated = useCallback((id: string) => {
     setConversationId(id);
   }, []);
+
+  // Show loading state until onboarding check completes (avoids flash before redirect)
+  if (!onboardingResolved) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[var(--color-bg-primary)]">
+        <p className="font-[family-name:var(--font-display)] text-2xl font-semibold text-accent-primary animate-pulse">
+          Trellis
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen flex flex-col">

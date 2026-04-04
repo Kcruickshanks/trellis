@@ -6,8 +6,9 @@ import type {
   InterviewEvent,
   AgentManagementModule,
 } from "./types";
-import { buildInterviewSystemPrompt } from "./interview-prompt";
-import { parseExtractions } from "./extraction";
+import { buildInterviewSystemPrompt, buildTeamLeadInterviewPrompt } from "./interview-prompt";
+import { parseExtractions, validateAgentStructure } from "./extraction";
+import type { AgentStructure } from "./extraction";
 
 const INTERVIEW_MODEL = "claude-sonnet-4-20250514";
 const INTERVIEW_MAX_TOKENS = 2048;
@@ -20,6 +21,7 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
   async function startInterview(
     userId: string,
     teamId: string,
+    sessionType: "agent" | "team_lead" = "agent",
   ): Promise<{ sessionId: string }> {
     const { data, error } = await db
       .from("interview_sessions")
@@ -28,7 +30,8 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
         team_id: teamId,
         status: "active",
         conversation_history: [],
-        extracted_data: {},
+        // Store sessionType inside extracted_data to avoid a schema migration
+        extracted_data: { sessionType },
       })
       .select("id")
       .single();
@@ -51,16 +54,20 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
 
     if (error || !data) return null;
 
+    const extractedData = (data.extracted_data ?? {}) as Record<string, unknown>;
+    const sessionType = extractedData.sessionType === "team_lead" ? "team_lead" : "agent";
+
     return {
       id: data.id,
       userId: data.user_id,
       teamId: data.team_id,
       status: data.status,
       conversationHistory: data.conversation_history ?? [],
-      extractedData: data.extracted_data ?? {},
+      extractedData,
       resultingAgentId: data.resulting_agent_id,
       createdAt: new Date(data.created_at),
       updatedAt: new Date(data.updated_at),
+      sessionType,
     };
   }
 
@@ -78,34 +85,43 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
       return;
     }
 
-    // Load team context for the meta-prompt
-    const { data: teamAgents } = await db
-      .from("agents")
-      .select("name, role, archetype")
-      .eq("team_id", session.teamId);
+    // Build the correct system prompt based on session type.
+    // For regular agent interviews, also load team/user context for the meta-prompt.
+    let systemPrompt: string;
+    let userContext: Record<string, unknown> = {};
 
-    // Load user context
-    const { data: userData } = await db
-      .from("users")
-      .select("context")
-      .eq("id", session.userId)
-      .single();
+    if (session.sessionType === "team_lead") {
+      systemPrompt = buildTeamLeadInterviewPrompt();
+    } else {
+      // Load team context for the regular agent creation meta-prompt
+      const { data: teamAgents } = await db
+        .from("agents")
+        .select("name, role, archetype, is_team_lead")
+        .eq("team_id", session.teamId);
 
-    const userContext = (userData?.context as Record<string, unknown>) ?? {};
+      // Load user context
+      const { data: userData } = await db
+        .from("users")
+        .select("context")
+        .eq("id", session.userId)
+        .single();
 
-    // Find team lead name (first agent, or default)
-    const teamLeadName = teamAgents?.[0]?.name ?? "Trellis";
+      userContext = (userData?.context as Record<string, unknown>) ?? {};
 
-    // Build the interview system prompt
-    const systemPrompt = buildInterviewSystemPrompt({
-      teamLeadName,
-      existingAgents: (teamAgents ?? []).map((a) => ({
-        name: a.name,
-        role: a.role,
-        archetype: a.archetype,
-      })),
-      userContext,
-    });
+      // Find team lead name by is_team_lead flag, not position
+      const teamLeadAgent = teamAgents?.find((a) => a.is_team_lead);
+      const teamLeadName = teamLeadAgent?.name ?? "Trellis";
+
+      systemPrompt = buildInterviewSystemPrompt({
+        teamLeadName,
+        existingAgents: (teamAgents ?? []).map((a) => ({
+          name: a.name,
+          role: a.role,
+          archetype: a.archetype,
+        })),
+        userContext,
+      });
+    }
 
     // Add user message to history
     const history = [
@@ -145,7 +161,17 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
     const cardUpdate: Record<string, unknown> = {};
 
     for (const extraction of extractions) {
-      if (extraction.field === "userContext") {
+      if (extraction.field === "contextSection") {
+        // PCP section update from team lead interview — yield event so API route can call contextProfile
+        const sectionData = extraction.value as { section: string; content: string };
+        if (typeof sectionData?.section === "string" && typeof sectionData.content === "string") {
+          yield {
+            type: "context_section_update",
+            section: sectionData.section,
+            content: sectionData.content,
+          };
+        }
+      } else if (extraction.field === "userContext") {
         const ctx = extraction.value as { key: string; detail: string };
         yield { type: "user_context", key: ctx.key, value: ctx.detail };
         // Merge into user context
@@ -158,6 +184,12 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
         yield { type: "phase_change", phase: extraction.value as string };
       } else if (extraction.field === "systemPrompt") {
         updatedExtractedData.systemPrompt = extraction.value;
+      } else if (extraction.field === "agentStructure") {
+        const structure = validateAgentStructure(extraction.value);
+        if (structure) {
+          updatedExtractedData.agentStructure = structure;
+          yield { type: "extraction", field: "agentStructure", value: structure };
+        }
       } else {
         updatedExtractedData[extraction.field] = extraction.value;
         cardUpdate[extraction.field] = extraction.value;
@@ -211,12 +243,12 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
     if (!session) throw new Error("Interview session not found");
     if (session.status !== "active") throw new Error("Interview session is not active");
 
-    const extracted = session.extractedData as Record<string, string>;
+    const extracted = session.extractedData as Record<string, unknown>;
 
     // Validate required fields
-    const name = extracted.name;
-    const archetype = extracted.archetype;
-    const systemPrompt = extracted.systemPrompt;
+    const name = extracted.name as string | undefined;
+    const archetype = extracted.archetype as string | undefined;
+    const systemPrompt = extracted.systemPrompt as string | undefined;
 
     if (!name || !archetype || !systemPrompt) {
       throw new Error(
@@ -228,6 +260,8 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
       );
     }
 
+    const agentStructure = extracted.agentStructure as AgentStructure | undefined;
+
     // Count existing agents for sort_order
     const { data: existingAgents } = await db
       .from("agents")
@@ -236,23 +270,33 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
 
     const sortOrder = existingAgents?.length ?? 0;
 
+    const isTeamLead = session.sessionType === "team_lead";
+
     // Insert the new agent
     const { data: agentRow, error } = await db
       .from("agents")
       .insert({
         team_id: session.teamId,
         name,
-        role: extracted.archetype ? capitalizeFirst(extracted.archetype) : "Specialist",
+        role: isTeamLead ? "Team Lead" : (archetype ? capitalizeFirst(archetype) : "Specialist"),
         system_prompt: systemPrompt,
         model: INTERVIEW_MODEL,
         sort_order: sortOrder,
         archetype,
-        avatar_emoji: extracted.avatarEmoji ?? null,
-        personality_summary: extracted.personalitySummary ?? null,
-        domain: extracted.domain ?? null,
+        avatar_emoji: (extracted.avatarEmoji as string) ?? null,
+        personality_summary: (extracted.personalitySummary as string) ?? null,
+        domain: (extracted.domain as string) ?? null,
         interview_origin: "interview",
+        is_team_lead: isTeamLead,
+        // Structured fields from Phase 6b
+        trigger_phrases: agentStructure?.triggerPhrases ?? [],
+        context_requirements: agentStructure?.contextRequirements ?? [],
+        steps: agentStructure?.steps ?? '',
+        output_example: agentStructure?.outputExample ?? '',
+        input_examples: agentStructure?.inputExamples ?? [],
+        gotchas: agentStructure?.gotchas ?? '',
       })
-      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, interview_origin, parent_agent_id, created_at, updated_at")
+      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, created_at, updated_at")
       .single();
 
     if (error || !agentRow) {
@@ -288,7 +332,7 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
   async function getAgent(agentId: string): Promise<Agent | null> {
     const { data, error } = await db
       .from("agents")
-      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, interview_origin, parent_agent_id, created_at, updated_at")
+      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, created_at, updated_at")
       .eq("id", agentId)
       .single();
 
@@ -298,7 +342,7 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
 
   async function updateAgent(
     agentId: string,
-    fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain">>,
+    fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain" | "triggerPhrases" | "contextRequirements" | "steps" | "outputExample" | "inputExamples" | "gotchas" | "isTeamLead">>,
   ): Promise<Agent> {
     const dbFields: Record<string, unknown> = { updated_at: new Date().toISOString() };
     if (fields.name !== undefined) dbFields.name = fields.name;
@@ -308,12 +352,19 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
     if (fields.avatarEmoji !== undefined) dbFields.avatar_emoji = fields.avatarEmoji;
     if (fields.personalitySummary !== undefined) dbFields.personality_summary = fields.personalitySummary;
     if (fields.domain !== undefined) dbFields.domain = fields.domain;
+    if (fields.triggerPhrases !== undefined) dbFields.trigger_phrases = fields.triggerPhrases;
+    if (fields.contextRequirements !== undefined) dbFields.context_requirements = fields.contextRequirements;
+    if (fields.steps !== undefined) dbFields.steps = fields.steps;
+    if (fields.outputExample !== undefined) dbFields.output_example = fields.outputExample;
+    if (fields.inputExamples !== undefined) dbFields.input_examples = fields.inputExamples;
+    if (fields.gotchas !== undefined) dbFields.gotchas = fields.gotchas;
+    if (fields.isTeamLead !== undefined) dbFields.is_team_lead = fields.isTeamLead;
 
     const { data, error } = await db
       .from("agents")
       .update(dbFields)
       .eq("id", agentId)
-      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, interview_origin, parent_agent_id, created_at, updated_at")
+      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, created_at, updated_at")
       .single();
 
     if (error || !data) throw new Error(`Failed to update agent: ${error?.message}`);
@@ -355,6 +406,13 @@ function mapAgentRow(row: Record<string, unknown>): Agent {
     parentAgentId: (row.parent_agent_id as string) ?? null,
     createdAt: new Date(row.created_at as string),
     updatedAt: new Date(row.updated_at as string),
+    triggerPhrases: (row.trigger_phrases as string[]) ?? [],
+    contextRequirements: (row.context_requirements as string[]) ?? [],
+    steps: (row.steps as string) ?? '',
+    outputExample: (row.output_example as string) ?? '',
+    inputExamples: (row.input_examples as string[]) ?? [],
+    gotchas: (row.gotchas as string) ?? '',
+    isTeamLead: (row.is_team_lead as boolean) ?? false,
   };
 }
 

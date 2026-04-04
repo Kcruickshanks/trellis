@@ -1,9 +1,22 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import Link from "next/link";
 import Markdown from "react-markdown";
 import { MessageInput } from "./MessageInput";
 import { uuid } from "@/lib/uuid";
+
+const CREATE_AGENT_MARKER = "[CREATE_AGENT]";
+
+/** Strip the [CREATE_AGENT] marker from message content for display */
+function stripCreateAgentMarker(content: string): string {
+  return content.replace(CREATE_AGENT_MARKER, "").trim();
+}
+
+/** Check if a message contains the [CREATE_AGENT] marker */
+function hasCreateAgentMarker(content: string): boolean {
+  return content.includes(CREATE_AGENT_MARKER);
+}
 
 interface ApiMessage {
   id: string;
@@ -52,6 +65,9 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
+  // Track conversation IDs created by the current send to skip the loadMessages effect
+  // (avoids wiping in-flight streaming data when the conversationId prop changes mid-stream)
+  const justCreatedConvRef = useRef<string | null>(null);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollAreaRef.current;
@@ -68,10 +84,17 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
     scrollToBottom();
   }, [messages, scrollToBottom]);
 
-  // Load existing messages when conversationId changes
+  // Load existing messages when conversationId changes.
+  // Skip when the conversation was just created by the current send (streaming is in-flight).
   useEffect(() => {
     if (!conversationId || !anonymousId) {
       setMessages([]);
+      return;
+    }
+
+    // If this conversation was just created by handleSend, don't reload — we're streaming it
+    if (justCreatedConvRef.current === conversationId) {
+      justCreatedConvRef.current = null;
       return;
     }
 
@@ -177,6 +200,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
             }
 
             if (json.type === "conversation_id") {
+              justCreatedConvRef.current = json.id as string;
               onConversationCreated(json.id as string);
             } else if (json.type === "status" && json.agent) {
               setHasStartedResponse(true);
@@ -189,6 +213,8 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
               const newId = uuid();
               currentAgentId = newId;
               accumulated = "";
+              // Specialist bubbles start collapsed; team lead bubbles start expanded
+              const isSpecialist = json.role !== "Team Lead" && json.role !== "Assistant";
               setMessages((prev) => [
                 ...prev,
                 {
@@ -197,6 +223,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                   content: "",
                   agent: json.agent,
                   agentRole: json.role,
+                  collapsed: isSpecialist,
                 },
               ]);
             } else if (json.type === "text") {
@@ -265,7 +292,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
           {messages.length === 0 && !isLoading && (
             <div className="flex flex-col items-center justify-center h-full min-h-[50vh] text-center space-y-3">
               <p className="font-[family-name:var(--font-display)] text-2xl font-semibold text-accent-primary">
-                Trellis
+                What can I help with?
               </p>
               <p className="text-text-secondary text-base">
                 Send a message to get started.
@@ -279,7 +306,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                 <p className="text-sm italic text-text-secondary py-1 pl-1">
                   {msg.content}
                 </p>
-              ) : msg.role === "assistant" && msg.agent && msg.agent !== "Trellis" ? (
+              ) : msg.role === "assistant" && msg.agentRole && msg.agentRole !== "Team Lead" && msg.agentRole !== "Assistant" ? (
                 // Collapsible specialist agent bubble
                 <div className="space-y-1">
                   <button
@@ -305,7 +332,10 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                     </span>
                     {msg.agent}
                     {msg.agentRole ? ` · ${msg.agentRole}` : ""}
-                    {msg.collapsed && (
+                    {msg.collapsed && isLoading && !msg.content && (
+                      <span className="inline-block w-3 h-3 ml-2 rounded-full border-2 border-text-secondary/30 border-t-accent-primary animate-spin" />
+                    )}
+                    {msg.collapsed && (msg.content || !isLoading) && (
                       <span className="text-text-secondary/60 font-normal ml-1">(click to expand)</span>
                     )}
                   </button>
@@ -330,12 +360,12 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                   )}
                 </div>
               ) : msg.role === "assistant" ? (
-                // Trellis and non-agent assistant messages — non-collapsible
+                // Team lead and non-agent assistant messages — non-collapsible
                 <div className="space-y-1">
                   {msg.agent && (
                     <p className="text-xs font-medium text-text-secondary pl-1">
                       {msg.agent}
-                      {msg.agentRole && msg.agent !== "Trellis" ? ` · ${msg.agentRole}` : ""}
+                      {msg.agentRole && msg.agentRole !== "Team Lead" && msg.agentRole !== "Assistant" ? ` · ${msg.agentRole}` : ""}
                     </p>
                   )}
                   <div className="max-w-[80%] rounded-2xl rounded-bl-md bg-bg-surface px-4 py-3 text-text-primary">
@@ -346,12 +376,33 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                         <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:300ms]" />
                       </div>
                     ) : (
-                      <div className="prose prose-sm max-w-none text-[15px] leading-relaxed
-                                      prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
-                                      prose-strong:text-text-primary prose-headings:text-text-primary
-                                      prose-a:text-accent-primary">
-                        <Markdown>{msg.content}</Markdown>
-                      </div>
+                      <>
+                        <div className="prose prose-sm max-w-none text-[15px] leading-relaxed
+                                        prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
+                                        prose-strong:text-text-primary prose-headings:text-text-primary
+                                        prose-a:text-accent-primary">
+                          <Markdown>{stripCreateAgentMarker(msg.content)}</Markdown>
+                        </div>
+                        {hasCreateAgentMarker(msg.content) && !isLoading && (() => {
+                          // Find the last user message before this assistant message as context
+                          const msgIndex = messages.indexOf(msg);
+                          const lastUserMsg = messages.slice(0, msgIndex).reverse().find((m) => m.role === "user");
+                          const contextParam = lastUserMsg
+                            ? `&context=${encodeURIComponent(lastUserMsg.content.slice(0, 200))}`
+                            : "";
+                          return (
+                            <div className="mt-3 pt-3 border-t border-border-subtle">
+                              <Link
+                                href={`/interview?from=chat${conversationId ? `&returnTo=${conversationId}` : ""}${contextParam}`}
+                                className="inline-flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+                                style={{ transitionDuration: "var(--duration-micro)" }}
+                              >
+                                + Create a new teammate
+                              </Link>
+                            </div>
+                          );
+                        })()}
+                      </>
                     )}
                   </div>
                 </div>

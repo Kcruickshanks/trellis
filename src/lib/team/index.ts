@@ -1,7 +1,6 @@
 import type { Database } from "../db";
 import type { TeamModule } from "./types";
 import type { TeamTemplate } from "../shared-types/team";
-import { CONTENT_TEAM_SEED } from "./seed";
 
 export function createTeamModule(db: Database): TeamModule {
   async function getTeamWithAgents(teamId: string): Promise<TeamTemplate | null> {
@@ -15,7 +14,7 @@ export function createTeamModule(db: Database): TeamModule {
 
     const { data: agentRows } = await db
       .from("agents")
-      .select("id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain")
+      .select("id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead")
       .eq("team_id", teamId)
       .order("sort_order");
 
@@ -33,6 +32,13 @@ export function createTeamModule(db: Database): TeamModule {
         avatarEmoji: a.avatar_emoji ?? undefined,
         personalitySummary: a.personality_summary ?? undefined,
         domain: a.domain ?? undefined,
+        triggerPhrases: a.trigger_phrases ?? undefined,
+        contextRequirements: a.context_requirements ?? undefined,
+        steps: a.steps ?? undefined,
+        outputExample: a.output_example ?? undefined,
+        inputExamples: a.input_examples ?? undefined,
+        gotchas: a.gotchas ?? undefined,
+        isTeamLead: a.is_team_lead ?? undefined,
       })),
     };
   }
@@ -50,15 +56,16 @@ export function createTeamModule(db: Database): TeamModule {
       if (team) return team;
     }
 
-    // Seed the Content Team for this user.
+    // Create an empty team for this user. No pre-seeded agents.
+    // Users build their team through the interview/onboarding flow.
     // Guard against race conditions: if a concurrent request already created
     // the team between our check and this insert, re-check and return it.
     const { data: newTeam, error: teamError } = await db
       .from("teams")
       .insert({
         user_id: userId,
-        name: CONTENT_TEAM_SEED.name,
-        description: CONTENT_TEAM_SEED.description,
+        name: "My Team",
+        description: "Your AI team",
       })
       .select("id")
       .single();
@@ -76,22 +83,6 @@ export function createTeamModule(db: Database): TeamModule {
       }
       throw new Error(`Failed to create team: ${teamError.message}`);
     }
-
-    const agentInserts = CONTENT_TEAM_SEED.agents.map((a) => ({
-      team_id: newTeam.id,
-      name: a.name,
-      role: a.role,
-      system_prompt: a.systemPrompt,
-      model: a.model,
-      sort_order: a.sortOrder,
-      archetype: a.archetype,
-      avatar_emoji: a.avatarEmoji,
-      personality_summary: a.personalitySummary,
-      interview_origin: "template",
-    }));
-
-    const { error: agentsError } = await db.from("agents").insert(agentInserts);
-    if (agentsError) throw new Error(`Failed to seed agents: ${agentsError.message}`);
 
     const team = await getTeamWithAgents(newTeam.id);
     return team!;

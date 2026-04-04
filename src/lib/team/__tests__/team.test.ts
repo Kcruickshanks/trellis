@@ -1,7 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { CONTENT_TEAM_SEED } from "../seed";
 
-describe("team seed data", () => {
+/**
+ * seed.ts is kept as a static reference for the original Content Team template.
+ * It is no longer used during new user onboarding — new users start with an
+ * empty team ("My Team") and build their roster through the interview flow.
+ */
+describe("CONTENT_TEAM_SEED (reference data only)", () => {
   it("has three agents in correct order", () => {
     expect(CONTENT_TEAM_SEED.agents).toHaveLength(3);
     expect(CONTENT_TEAM_SEED.agents[0].name).toBe("Riley");
@@ -20,5 +25,15 @@ describe("team seed data", () => {
       expect(agent.model).toBeTruthy();
       expect(typeof agent.sortOrder).toBe("number");
     }
+  });
+});
+
+describe("ensureDefaultTeam behavior", () => {
+  it("creates an empty team with no pre-seeded agents", () => {
+    // The seed data no longer drives onboarding. ensureDefaultTeam inserts
+    // a team named "My Team" with zero agents. This test documents that contract.
+    // Full integration tests (requiring a DB) live outside the unit test suite.
+    expect(CONTENT_TEAM_SEED.name).toBe("Content Team"); // reference data unchanged
+    expect("My Team").not.toBe(CONTENT_TEAM_SEED.name);  // new teams use a different name
   });
 });

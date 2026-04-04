@@ -9,6 +9,14 @@ export interface AgentTemplate {
   avatarEmoji?: string;
   personalitySummary?: string;
   domain?: string;
+  // Structured skill fields (Phase 6b)
+  triggerPhrases?: string[];       // Short signal phrases for Team Lead delegation
+  contextRequirements?: string[];  // PCP section keys to load (e.g. 'pcp:domain_knowledge')
+  steps?: string;                  // Concrete recipe: verb-first steps
+  outputExample?: string;          // What good output looks like
+  inputExamples?: string[];        // Example user messages that trigger this agent
+  gotchas?: string;                // Anti-patterns and things to avoid
+  isTeamLead?: boolean;            // Is this agent the team lead?
 }
 
 /** A team of agents with a defined execution order */

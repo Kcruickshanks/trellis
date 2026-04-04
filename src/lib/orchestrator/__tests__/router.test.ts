@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { createRouter } from "../router";
 import { contentTeam } from "../../templates/content-team";
 import { createMockAgentExecution } from "./helpers";
+import type { TeamTemplate } from "../types";
 
 function mockRouterResponse(intent: string, agentId?: string) {
   return createMockAgentExecution({
@@ -96,5 +97,94 @@ describe("router", () => {
     const router = createRouter(mock, contentTeam);
     await router.classifyIntent("Hello", []);
     expect(capturedModel).toBe("claude-haiku-4-5-20251001");
+  });
+});
+
+describe("router agent descriptions", () => {
+  it("includes trigger phrases in system prompt when agent has triggerPhrases", async () => {
+    const teamWithTriggers: TeamTemplate = {
+      ...contentTeam,
+      agents: [
+        {
+          ...contentTeam.agents[0],
+          triggerPhrases: ["competitive analysis", "research competitors"],
+        },
+        contentTeam.agents[1],
+        contentTeam.agents[2],
+      ],
+    };
+
+    let capturedSystemPrompt: string | undefined;
+    const mock = createMockAgentExecution({
+      executeAgent: async (config) => {
+        capturedSystemPrompt = config.systemPrompt;
+        return {
+          content: JSON.stringify({ intent: "direct", reasoning: "test" }),
+          inputTokens: 10,
+          outputTokens: 10,
+        };
+      },
+    });
+
+    const router = createRouter(mock, teamWithTriggers);
+    await router.classifyIntent("Hello", []);
+
+    expect(capturedSystemPrompt).toContain('Triggers: "competitive analysis", "research competitors"');
+  });
+
+  it("does NOT include Triggers line when agent has no triggerPhrases", async () => {
+    // Build a team explicitly without any trigger phrases to test the negative case
+    const teamWithNoTriggers: TeamTemplate = {
+      ...contentTeam,
+      agents: contentTeam.agents.map((a) => {
+        const { triggerPhrases: _dropped, ...rest } = a;
+        return rest;
+      }),
+    };
+
+    let capturedSystemPrompt: string | undefined;
+    const mock = createMockAgentExecution({
+      executeAgent: async (config) => {
+        capturedSystemPrompt = config.systemPrompt;
+        return {
+          content: JSON.stringify({ intent: "direct", reasoning: "test" }),
+          inputTokens: 10,
+          outputTokens: 10,
+        };
+      },
+    });
+
+    const router = createRouter(mock, teamWithNoTriggers);
+    await router.classifyIntent("Hello", []);
+
+    expect(capturedSystemPrompt).not.toContain("Triggers:");
+  });
+
+  it("does NOT include Triggers line when triggerPhrases is an empty array", async () => {
+    const teamWithEmptyTriggers: TeamTemplate = {
+      ...contentTeam,
+      agents: [
+        { ...contentTeam.agents[0], triggerPhrases: [] },
+        { ...contentTeam.agents[1], triggerPhrases: [] },
+        { ...contentTeam.agents[2], triggerPhrases: [] },
+      ],
+    };
+
+    let capturedSystemPrompt: string | undefined;
+    const mock = createMockAgentExecution({
+      executeAgent: async (config) => {
+        capturedSystemPrompt = config.systemPrompt;
+        return {
+          content: JSON.stringify({ intent: "direct", reasoning: "test" }),
+          inputTokens: 10,
+          outputTokens: 10,
+        };
+      },
+    });
+
+    const router = createRouter(mock, teamWithEmptyTriggers);
+    await router.classifyIntent("Hello", []);
+
+    expect(capturedSystemPrompt).not.toContain("Triggers:");
   });
 });

@@ -14,6 +14,7 @@ interface InterviewChatProps {
   sessionId: string;
   anonymousId: string;
   teamLeadName: string;
+  chatContext?: string;
   onCardUpdate: (data: Partial<CardUpdateData>) => void;
   onPhaseChange: (phase: string) => void;
   onFinalized: () => void;
@@ -24,6 +25,7 @@ export function InterviewChat({
   sessionId,
   anonymousId,
   teamLeadName,
+  chatContext,
   onCardUpdate,
   onPhaseChange,
   onFinalized,
@@ -45,17 +47,22 @@ export function InterviewChat({
     scrollToBottom();
   }, [messages, scrollToBottom]);
 
-  // Send initial greeting once when session starts — ref guard prevents React Strict Mode double-fire
+  // Send initial greeting once when session starts — ref guard prevents React Strict Mode double-fire.
+  // If chatContext is provided (from the "Create a new teammate" button in chat), include it
+  // so the interview LLM knows what the user needs without asking again.
   useEffect(() => {
     if (!sessionId || greetingSentRef.current) return;
     greetingSentRef.current = true;
-    sendMessage("Hello, I'd like to create a new teammate.");
+    const greeting = chatContext
+      ? `Hello, I'd like to create a new teammate. Context from my chat: ${chatContext}`
+      : "Hello, I'd like to create a new teammate.";
+    sendMessage(greeting);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   async function sendMessage(text: string) {
-    // Don't show the automatic greeting in the UI
-    if (text !== "Hello, I'd like to create a new teammate.") {
+    // Don't show the automatic greeting in the UI (with or without chat context)
+    if (!text.startsWith("Hello, I'd like to create a new teammate.")) {
       setMessages((prev) => [
         ...prev,
         { id: `user-${Date.now()}`, role: "user", content: text },

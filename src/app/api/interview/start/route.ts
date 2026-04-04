@@ -4,6 +4,7 @@ import { userModule, teamModule, agentManagementModule } from "@/lib/modules";
 
 const BodySchema = z.object({
   teamId: z.string().uuid().optional(),
+  type: z.enum(["agent", "team_lead"]).optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -20,8 +21,9 @@ export async function POST(req: NextRequest) {
   const user = await userModule.ensureUser(anonymousId);
   const team = await teamModule.ensureDefaultTeam(user.id);
   const teamId = parsed.data.teamId ?? team.id;
+  const sessionType = parsed.data.type ?? "agent";
 
-  const { sessionId } = await agentManagementModule.startInterview(user.id, teamId);
+  const { sessionId } = await agentManagementModule.startInterview(user.id, teamId, sessionType);
 
   return NextResponse.json({ sessionId });
 }

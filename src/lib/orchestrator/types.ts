@@ -39,5 +39,6 @@ export interface OrchestratorModule {
   handleMessage: (
     message: string,
     conversationId: string,
+    userId: string,
   ) => AsyncIterable<OrchestratorEvent>;
 }

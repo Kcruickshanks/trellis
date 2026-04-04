@@ -21,6 +21,11 @@ export interface AgentResult {
   outputTokens: number;
 }
 
+/** A chunk from a streaming agent call — either text or a truncation signal */
+export type StreamChunk =
+  | { type: "text"; content: string }
+  | { type: "truncated" };
+
 /** The module interface — what the factory returns */
 export interface AgentExecutionModule {
   /** Run an agent and get the full response */
@@ -29,9 +34,9 @@ export interface AgentExecutionModule {
     messages: ChatMessage[],
   ) => Promise<AgentResult>;
 
-  /** Run an agent and get a streaming response */
+  /** Run an agent and get a streaming response (text chunks + truncation signal) */
   streamAgent: (
     config: AgentConfig,
     messages: ChatMessage[],
-  ) => AsyncIterable<string>;
+  ) => AsyncIterable<StreamChunk>;
 }

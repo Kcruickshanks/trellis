@@ -8,6 +8,14 @@ export interface ArchetypeDefinition {
 }
 
 export const ARCHETYPES: Record<string, ArchetypeDefinition> = {
+  team_lead: {
+    id: "team_lead",
+    name: "Team Lead",
+    description: "Your primary AI contact — orchestrates your team and handles most requests directly",
+    workPattern: "Understands context deeply, routes tasks to the right specialist, and keeps work moving",
+    color: "#B8860B",  // Deep gold — distinct from all other archetypes
+    emoji: "⭐",
+  },
   researcher: {
     id: "researcher",
     name: "Researcher",

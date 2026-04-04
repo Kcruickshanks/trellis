@@ -14,6 +14,14 @@ export interface Agent {
   parentAgentId: string | null;
   createdAt: Date;
   updatedAt: Date;
+  // Structured skill fields (Phase 6b)
+  triggerPhrases: string[];        // TEXT[] DEFAULT '{}'
+  contextRequirements: string[];   // TEXT[] DEFAULT '{}'
+  steps: string;                   // TEXT DEFAULT ''
+  outputExample: string;           // TEXT DEFAULT ''
+  inputExamples: string[];         // TEXT[] DEFAULT '{}'
+  gotchas: string;                 // TEXT DEFAULT ''
+  isTeamLead: boolean;             // BOOLEAN DEFAULT FALSE
 }
 
 export interface InterviewSession {
@@ -26,6 +34,8 @@ export interface InterviewSession {
   resultingAgentId: string | null;
   createdAt: Date;
   updatedAt: Date;
+  /** Whether this is a team lead setup interview or a regular agent creation interview. */
+  sessionType: "agent" | "team_lead";
 }
 
 export type InterviewEvent =
@@ -35,6 +45,7 @@ export type InterviewEvent =
   | { type: "card_update"; data: Partial<CardUpdateData> }
   | { type: "phase_change"; phase: string }
   | { type: "user_context"; key: string; value: unknown }
+  | { type: "context_section_update"; section: string; content: string }
   | { type: "done" }
   | { type: "finalized"; agent: Agent }
   | { type: "error"; content: string };
@@ -48,12 +59,12 @@ export interface CardUpdateData {
 }
 
 export interface AgentManagementModule {
-  startInterview(userId: string, teamId: string): Promise<{ sessionId: string }>;
+  startInterview(userId: string, teamId: string, sessionType?: "agent" | "team_lead"): Promise<{ sessionId: string }>;
   sendInterviewMessage(sessionId: string, message: string): AsyncIterable<InterviewEvent>;
   finalizeInterview(sessionId: string): Promise<{ agent: Agent }>;
   abandonInterview(sessionId: string): Promise<void>;
   getInterviewSession(sessionId: string): Promise<InterviewSession | null>;
   getAgent(agentId: string): Promise<Agent | null>;
-  updateAgent(agentId: string, fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain">>): Promise<Agent>;
+  updateAgent(agentId: string, fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain" | "triggerPhrases" | "contextRequirements" | "steps" | "outputExample" | "inputExamples" | "gotchas" | "isTeamLead">>): Promise<Agent>;
   deleteAgent(agentId: string): Promise<void>;
 }

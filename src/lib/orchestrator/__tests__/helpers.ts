@@ -3,8 +3,10 @@ import type {
   AgentConfig,
   ChatMessage,
   AgentResult,
+  StreamChunk,
 } from "../../agent-execution/types";
 import type { ConversationModule } from "../../conversation/types";
+import type { ContextProfileModule, ContextSection, SectionKey, UpdateSource } from "../../context-profile/types";
 
 /**
  * Creates a mock AgentExecutionModule for testing.
@@ -12,7 +14,7 @@ import type { ConversationModule } from "../../conversation/types";
  */
 export function createMockAgentExecution(options?: {
   executeAgent?: (config: AgentConfig, messages: ChatMessage[]) => Promise<AgentResult>;
-  streamAgent?: (config: AgentConfig, messages: ChatMessage[]) => AsyncIterable<string>;
+  streamAgent?: (config: AgentConfig, messages: ChatMessage[]) => AsyncIterable<StreamChunk>;
 }): AgentExecutionModule {
   return {
     executeAgent: options?.executeAgent ?? (async () => ({
@@ -72,5 +74,35 @@ export function createMockConversation(): ConversationModule {
       title = t;
     },
     deleteConversation: async () => {},
+  };
+}
+
+/**
+ * Creates a mock ContextProfileModule for testing.
+ * Returns empty sections by default (no PCP content injected).
+ */
+export function createMockContextProfile(): ContextProfileModule {
+  const makeSection = (userId: string, key: SectionKey): ContextSection => ({
+    id: `section-${key}`,
+    userId,
+    sectionKey: key,
+    content: '',
+    version: 1,
+    confidence: 'low',
+    lastSource: 'system' as UpdateSource,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  return {
+    getSection: async (userId, key) => makeSection(userId, key),
+    getSections: async (userId, keys) => keys.map((k) => makeSection(userId, k)),
+    getAllSections: async (userId) => (
+      (['identity', 'communication_style', 'goals_and_priorities', 'preferences_and_constraints',
+        'current_projects', 'domain_knowledge', 'decision_log'] as SectionKey[]).map((k) => makeSection(userId, k))
+    ),
+    updateSection: async (userId, key) => makeSection(userId, key),
+    proposeUpdate: async (userId, key) => ({ accepted: false, section: makeSection(userId, key) }),
+    initializeSections: async () => {},
   };
 }

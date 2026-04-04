@@ -239,6 +239,51 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 
 **Cost model:** ~$0.0005 extra per review call (200 tokens added to existing call). At 1,000 DAU x 20 interactions/day = ~$10/month. No separate LLM calls needed.
 
+#### Session System (Agentic Durability)
+
+**Problem Phase 7 must solve:** Today each page (chat, interview, team roster) operates in isolation. There's no shared runtime state — no way for one part of the app to know what happened in another, no usage tracking, no crash recovery. Every navigation feels like a context reset. This must change before memory can work properly, because memory needs to understand what happened across an entire user sitting, not just within one conversation.
+
+**Concept:** A **Session** is the universal persistence layer for everything happening during a user's interaction with Trellis. It's not tied to any specific flow or page — it's the container that every feature writes to and reads from. Any action in Trellis (sending a chat message, running an interview, browsing the team roster, future tool use, future MCP integrations) happens within a session.
+
+**New `sessions` table:**
+```sql
+CREATE TABLE sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'active', -- active, paused, completed, crashed
+  context JSONB DEFAULT '{}', -- accumulated context from all interactions in this session
+  token_usage JSONB DEFAULT '{"input": 0, "output": 0}',
+  budget JSONB DEFAULT '{}', -- budget limits and warnings
+  tool_usage JSONB DEFAULT '[]', -- log of tool/agent invocations
+  navigation_state JSONB DEFAULT '{}', -- current page, active conversation/interview, scroll position
+  crash_state JSONB DEFAULT '{}', -- state snapshot for seamless resume
+  started_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+  last_activity_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+  ended_at TIMESTAMPTZ
+);
+```
+
+**New `session/` module:** `createSessionModule(db)` with startSession, getActiveSession, updateActivity, logTokenUsage, logToolUsage, addContext, getContext, setNavigationState, setCrashState, resumeSession, endSession.
+
+**What the session tracks (everything, not just specific flows):**
+- **Navigation state:** Which page the user is on, which conversation/interview is active, scroll position. Enables seamless resume on refresh or crash.
+- **Accumulated context:** As the user moves through the app — chatting, creating agents, browsing their team — the session accumulates context that any part of the app can read. An interview knows what was discussed in chat. A chat knows an agent was just created. The team roster knows a conversation is in progress.
+- **Token usage:** Every LLM call (chat, interview, routing) logs input/output tokens to the active session. Budget limits and warnings surface in the UI before hitting cost ceilings.
+- **Tool/agent usage:** Which agents ran, what they produced, what tools were invoked. Foundation for the Execution Theater (Phase 7b) and future analytics.
+- **Crash recovery:** On disconnect, refresh, or error — the session stores enough state to resume exactly where the user left off. No lost work, no repeated context.
+
+**How sessions connect to Memory:**
+Memory extraction happens at session end, not conversation end. A session captures the full arc of what the user did — across every page and interaction — so memory gets the complete picture. The session's accumulated `context` is the input to memory extraction.
+
+**Frontend implications (to explore during Phase 7 design):**
+The frontend doesn't have a strong information architecture yet — it's mostly chat + interview + team roster as separate pages. Sessions may motivate a rethink: something like project folders, a session sidebar, or a workspace concept where the user can see everything happening in their current session in one place. This is an open design question to explore during Phase 7 planning — the backend session system should be built to support whatever frontend shape emerges.
+
+**Orchestrator integration:**
+- Every API route receives (or creates) the active session ID
+- Every agent execution call logs tokens and context to the session
+- Session context is available to the prompt assembler for richer personalization
+- Post-session memory extraction gets the full session context
+
 ### Phase 7b: Smart Agent Suggestions + Execution Theater
 
 **Goal:** The team lead detects capability gaps and suggests new agents mid-chat. The Execution Theater makes agent coordination visible and satisfying.

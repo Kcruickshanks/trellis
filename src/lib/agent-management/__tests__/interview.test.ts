@@ -1,9 +1,12 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { ARCHETYPES, ARCHETYPE_IDS, getArchetype } from "../archetypes";
+import { validateAgentStructure } from "../extraction";
+import type { Database } from "../../db";
 
 describe("archetypes", () => {
-  it("has exactly 6 archetypes", () => {
-    expect(ARCHETYPE_IDS).toHaveLength(6);
+  it("has exactly 7 archetypes (6 specialist + 1 team_lead)", () => {
+    expect(ARCHETYPE_IDS).toHaveLength(7);
+    expect(ARCHETYPE_IDS).toContain("team_lead");
   });
 
   it("each archetype has required fields", () => {
@@ -66,5 +69,621 @@ describe("interview meta-prompt", () => {
 
     expect(prompt).toContain("No agents yet");
     expect(prompt).not.toContain("You already know this about the user");
+  });
+
+  it("includes Structured Field Generation section", async () => {
+    const { buildInterviewSystemPrompt } = await import("../interview-prompt");
+
+    const prompt = buildInterviewSystemPrompt({
+      teamLeadName: "Trellis",
+      existingAgents: [],
+      userContext: {},
+    });
+
+    expect(prompt).toContain("Structured Field Generation");
+    expect(prompt).toContain("agentStructure");
+    expect(prompt).toContain("triggerPhrases");
+    expect(prompt).toContain("contextRequirements");
+  });
+});
+
+describe("finalizeInterview — structured fields", () => {
+  function buildMockDbWithSession(sessionData: Record<string, unknown>): Database {
+    const sessionId = "session-1";
+    const sessions: Record<string, Record<string, unknown>> = {
+      [sessionId]: sessionData,
+    };
+
+    return {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: sessions[sessionId] ?? null, error: null }),
+              }),
+            }),
+            update: (data: Record<string, unknown>) => ({
+              eq: (_col: string, _val: string) =>
+                Promise.resolve(
+                  (() => {
+                    Object.assign(sessions[sessionId], data);
+                    return { data: null, error: null };
+                  })(),
+                ),
+            }),
+          };
+        }
+        if (table === "agents") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({ data: [], error: null }),
+            }),
+            insert: (data: Record<string, unknown>) => ({
+              select: (_cols?: string) => ({
+                single: async () => {
+                  const row = { ...data, id: "agent-1" };
+                  return { data: row, error: null };
+                },
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+  }
+
+  it("saves structured fields when agentStructure is present", async () => {
+    const { createAgentManagementModule } = await import("../index");
+
+    const agentStructure = {
+      triggerPhrases: ["competitive analysis", "market research"],
+      steps: "1. Identify key players\n2. Analyze positioning",
+      outputExample: "Comparison matrix with recommendations",
+      inputExamples: ["Who are our competitors?"],
+      gotchas: "Don't just list facts",
+      contextRequirements: ["pcp:domain_knowledge"],
+    };
+
+    const db = buildMockDbWithSession({
+      id: "session-1",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: {
+        name: "Scout",
+        archetype: "researcher",
+        systemPrompt: "You are Scout, a Researcher.",
+        agentStructure,
+      },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+
+    const module = createAgentManagementModule(db);
+    const { agent } = await module.finalizeInterview("session-1");
+
+    // The agent should have structured fields populated
+    expect(agent.triggerPhrases).toEqual(["competitive analysis", "market research"]);
+    expect(agent.steps).toBe("1. Identify key players\n2. Analyze positioning");
+    expect(agent.outputExample).toBe("Comparison matrix with recommendations");
+    expect(agent.inputExamples).toEqual(["Who are our competitors?"]);
+    expect(agent.gotchas).toBe("Don't just list facts");
+    expect(agent.contextRequirements).toEqual(["pcp:domain_knowledge"]);
+  });
+
+  it("saves empty structured fields when agentStructure is absent", async () => {
+    const { createAgentManagementModule } = await import("../index");
+
+    const db = buildMockDbWithSession({
+      id: "session-1",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: {
+        name: "Scout",
+        archetype: "researcher",
+        systemPrompt: "You are Scout, a Researcher.",
+        // No agentStructure
+      },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+
+    const module = createAgentManagementModule(db);
+    const { agent } = await module.finalizeInterview("session-1");
+
+    // Falls back to empty defaults for all structured fields
+    expect(agent.triggerPhrases).toEqual([]);
+    expect(agent.steps).toBe('');
+    expect(agent.outputExample).toBe('');
+    expect(agent.inputExamples).toEqual([]);
+    expect(agent.gotchas).toBe('');
+    expect(agent.contextRequirements).toEqual([]);
+  });
+});
+
+// vi.mock is hoisted — use vi.hoisted to share values between mock factory and tests
+const { mockLlmResponse } = vi.hoisted(() => {
+  return { mockLlmResponse: { current: "" } };
+});
+
+vi.mock("@anthropic-ai/sdk", () => ({
+  default: class MockAnthropic {
+    messages = {
+      stream: () => ({
+        async *[Symbol.asyncIterator]() {
+          yield {
+            type: "content_block_delta",
+            delta: { type: "text_delta", text: mockLlmResponse.current },
+          };
+        },
+      }),
+    };
+  },
+}));
+
+describe("sendInterviewMessage — agentStructure extraction", () => {
+  it("parses agentStructure from LLM response and yields extraction event", async () => {
+    const agentStructureValue = {
+      triggerPhrases: ["market analysis"],
+      steps: "1. Research\n2. Synthesize",
+      outputExample: "A brief summary",
+      inputExamples: ["Analyze the market"],
+      gotchas: "Don't fabricate data",
+      contextRequirements: [],
+    };
+
+    mockLlmResponse.current = `Great, let me finalize! [EXTRACT: {"field": "agentStructure", "value": ${JSON.stringify(agentStructureValue)}}] Your agent is ready.`;
+
+    // Build a minimal db mock for sendInterviewMessage
+    const session = {
+      id: "session-abc",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: {},
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: session, error: null }),
+              }),
+            }),
+            update: (_data: Record<string, unknown>) => ({
+              eq: (_col: string, _val: string) => Promise.resolve({ data: null, error: null }),
+            }),
+          };
+        }
+        if (table === "agents") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({ data: [], error: null }),
+            }),
+          };
+        }
+        if (table === "users") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: { context: {} }, error: null }),
+              }),
+            }),
+            update: (_data: Record<string, unknown>) => ({
+              eq: (_col: string, _val: string) => Promise.resolve({ data: null, error: null }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+
+    const events: Array<{ type: string; field?: string; value?: unknown }> = [];
+    for await (const event of module.sendInterviewMessage("session-abc", "finalize it")) {
+      events.push(event as { type: string; field?: string; value?: unknown });
+    }
+
+    const extractionEvent = events.find(
+      (e) => e.type === "extraction" && e.field === "agentStructure",
+    );
+    expect(extractionEvent).toBeDefined();
+    const structure = validateAgentStructure(extractionEvent?.value);
+    expect(structure?.triggerPhrases).toEqual(["market analysis"]);
+    expect(structure?.steps).toBe("1. Research\n2. Synthesize");
+    expect(structure?.gotchas).toBe("Don't fabricate data");
+  });
+});
+
+// ── Team Lead Interview Tests ──────────────────────────────────────────────
+
+describe("buildTeamLeadInterviewPrompt", () => {
+  it("returns a non-empty string", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+    expect(typeof prompt).toBe("string");
+    expect(prompt.length).toBeGreaterThan(100);
+  });
+
+  it("contains extraction markers for all PCP sections", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+
+    expect(prompt).toContain("identity");
+    expect(prompt).toContain("communication_style");
+    // goals_and_priorities intentionally removed — too broad for cold-start, populated via Phase 7 memory
+    expect(prompt).toContain("preferences_and_constraints");
+  });
+
+  it("instructs the LLM to extract name and systemPrompt", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+
+    expect(prompt).toContain('"field": "name"');
+    expect(prompt).toContain('"field": "systemPrompt"');
+    expect(prompt).toContain('"field": "archetype"');
+  });
+
+  it("uses contextSection extraction format (not userContext)", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+
+    expect(prompt).toContain('"field": "contextSection"');
+    // Should NOT use userContext for PCP data
+    expect(prompt).not.toContain('"field": "userContext"');
+  });
+
+  it("describes 3 phases", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+
+    expect(prompt).toContain("Phase 1");
+    expect(prompt).toContain("Phase 2");
+    expect(prompt).toContain("Phase 3");
+  });
+
+  it("instructs auto-finalize after phase 3", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+
+    expect(prompt).toContain("finalizing");
+    expect(prompt).toContain("systemPrompt");
+  });
+});
+
+describe("startInterview — sessionType stored in extracted_data", () => {
+  it("stores sessionType: team_lead in extracted_data", async () => {
+    let insertedData: Record<string, unknown> | null = null;
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            insert: (data: Record<string, unknown>) => {
+              insertedData = data;
+              return {
+                select: (_cols?: string) => ({
+                  single: async () => ({ data: { id: "session-tl-1" }, error: null }),
+                }),
+              };
+            },
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+    const { sessionId } = await module.startInterview("user-1", "team-1", "team_lead");
+
+    expect(sessionId).toBe("session-tl-1");
+    expect(insertedData).not.toBeNull();
+    const extracted = insertedData!.extracted_data as Record<string, unknown>;
+    expect(extracted.sessionType).toBe("team_lead");
+  });
+
+  it("defaults sessionType to agent when not specified", async () => {
+    let insertedData: Record<string, unknown> | null = null;
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            insert: (data: Record<string, unknown>) => {
+              insertedData = data;
+              return {
+                select: (_cols?: string) => ({
+                  single: async () => ({ data: { id: "session-agent-1" }, error: null }),
+                }),
+              };
+            },
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+    await module.startInterview("user-1", "team-1");
+
+    const extracted = insertedData!.extracted_data as Record<string, unknown>;
+    expect(extracted.sessionType).toBe("agent");
+  });
+});
+
+describe("getInterviewSession — sessionType mapped from extracted_data", () => {
+  it("returns sessionType: team_lead when stored in extracted_data", async () => {
+    const sessionRow = {
+      id: "session-1",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: { sessionType: "team_lead" },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: sessionRow, error: null }),
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+    const session = await module.getInterviewSession("session-1");
+
+    expect(session?.sessionType).toBe("team_lead");
+  });
+
+  it("defaults sessionType to agent when not in extracted_data", async () => {
+    const sessionRow = {
+      id: "session-1",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: {},
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: sessionRow, error: null }),
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+    const session = await module.getInterviewSession("session-1");
+
+    expect(session?.sessionType).toBe("agent");
+  });
+});
+
+describe("finalizeInterview — is_team_lead set for team_lead sessions", () => {
+  it("sets is_team_lead: true when sessionType is team_lead", async () => {
+    let insertedAgentData: Record<string, unknown> | null = null;
+
+    const sessionRow = {
+      id: "session-1",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: {
+        sessionType: "team_lead",
+        name: "Alex",
+        archetype: "strategist",
+        systemPrompt: "You are Alex, the team lead.",
+      },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: sessionRow, error: null }),
+              }),
+            }),
+            update: (_data: Record<string, unknown>) => ({
+              eq: (_col: string, _val: string) => Promise.resolve({ data: null, error: null }),
+            }),
+          };
+        }
+        if (table === "agents") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({ data: [], error: null }),
+            }),
+            insert: (data: Record<string, unknown>) => {
+              insertedAgentData = data;
+              return {
+                select: (_cols?: string) => ({
+                  single: async () => ({ data: { ...data, id: "agent-tl-1" }, error: null }),
+                }),
+              };
+            },
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+    const { agent } = await module.finalizeInterview("session-1");
+
+    expect(agent.isTeamLead).toBe(true);
+    expect(agent.name).toBe("Alex");
+    expect(insertedAgentData).not.toBeNull();
+    expect(insertedAgentData!.is_team_lead).toBe(true);
+    expect(insertedAgentData!.role).toBe("Team Lead");
+  });
+
+  it("does not set is_team_lead for regular agent sessions", async () => {
+    let insertedAgentData: Record<string, unknown> | null = null;
+
+    const sessionRow = {
+      id: "session-1",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: {
+        // No sessionType → defaults to "agent"
+        name: "Scout",
+        archetype: "researcher",
+        systemPrompt: "You are Scout, a Researcher.",
+      },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: sessionRow, error: null }),
+              }),
+            }),
+            update: (_data: Record<string, unknown>) => ({
+              eq: (_col: string, _val: string) => Promise.resolve({ data: null, error: null }),
+            }),
+          };
+        }
+        if (table === "agents") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({ data: [], error: null }),
+            }),
+            insert: (data: Record<string, unknown>) => {
+              insertedAgentData = data;
+              return {
+                select: (_cols?: string) => ({
+                  single: async () => ({ data: { ...data, id: "agent-1" }, error: null }),
+                }),
+              };
+            },
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+    const { agent } = await module.finalizeInterview("session-1");
+
+    expect(agent.isTeamLead).toBe(false);
+    expect(insertedAgentData!.is_team_lead).toBe(false);
+  });
+});
+
+describe("sendInterviewMessage — team_lead session uses buildTeamLeadInterviewPrompt", () => {
+  it("yields context_section_update events for contextSection extractions", async () => {
+    mockLlmResponse.current = `Great to meet you! [EXTRACT: {"field": "name", "value": "Alex"}] [EXTRACT: {"field": "contextSection", "value": {"section": "identity", "content": "Works in marketing consulting."}}] Let me get to know you better.`;
+
+    const session = {
+      id: "session-tl",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: { sessionType: "team_lead" },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = {
+      from: (table: string) => {
+        if (table === "interview_sessions") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({
+                single: async () => ({ data: session, error: null }),
+              }),
+            }),
+            update: (_data: Record<string, unknown>) => ({
+              eq: (_col: string, _val: string) => Promise.resolve({ data: null, error: null }),
+            }),
+          };
+        }
+        if (table === "agents") {
+          return {
+            select: (_cols?: string) => ({
+              eq: (_col: string, _val: string) => ({ data: [], error: null }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table: ${table}`);
+      },
+    } as unknown as Database;
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db);
+
+    const events: Array<Record<string, unknown>> = [];
+    for await (const event of module.sendInterviewMessage("session-tl", "Hi there")) {
+      events.push(event as Record<string, unknown>);
+    }
+
+    const sectionEvent = events.find((e) => e.type === "context_section_update");
+    expect(sectionEvent).toBeDefined();
+    expect(sectionEvent?.section).toBe("identity");
+    expect(sectionEvent?.content).toBe("Works in marketing consulting.");
+
+    // The name extraction should still come through as a regular extraction
+    const nameEvent = events.find((e) => e.type === "extraction" && e.field === "name");
+    expect(nameEvent).toBeDefined();
+    expect(nameEvent?.value).toBe("Alex");
   });
 });

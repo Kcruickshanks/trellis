@@ -53,7 +53,7 @@ export async function POST(req: NextRequest) {
         const convPayload = JSON.stringify({ type: "conversation_id", id: conversationId });
         controller.enqueue(encoder.encode(`data: ${convPayload}\n\n`));
 
-        for await (const event of orchestrator.handleMessage(message, conversationId)) {
+        for await (const event of orchestrator.handleMessage(message, conversationId, user.id)) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

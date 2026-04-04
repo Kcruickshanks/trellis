@@ -162,8 +162,8 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Phase 4: Hardcoded Team + Orchestrator** — COMPLETE
 - **Phase 5: Database + Persistence** — COMPLETE
 - **Phase 6: The Interview + Trading Cards** — COMPLETE
-- **Phase 6b: Onboarding + Team Lead Creation** — NEXT
-- **Phase 7: Memory + Cross-Conversation Intelligence** — upcoming
+- **Phase 6b: Onboarding + Team Lead Creation + Review System** — COMPLETE
+- **Phase 7: Memory + Cross-Conversation Intelligence + Session System** — NEXT
 - **Phase 7b: Smart Agent Suggestions + Execution Theater** — upcoming
 
 ### What Phases 1-6 Delivered
@@ -174,6 +174,7 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 4. **Hardcoded Team + Orchestrator** — 3 agents (Riley/Researcher, Morgan/Writer, Casey/Editor), Haiku intent routing (direct/single_agent/team), rich handoff envelopes, multi-bubble streaming ✅
 5. **Database + Persistence** — Supabase via JS client, teams/agents/conversations persist, anonymous identity, collapsible agent bubbles, conversation switcher ✅
 6. **The Interview + Trading Cards** — `agent-management` module with interview sessions, structured extraction via `[EXTRACT: {...}]` markers, 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative), live card preview during interview, team roster page (`/team`) with trading card grid + agent detail panel ✅
+7. **Onboarding + Team Lead + Review System** — First-login detection → team lead interview (3 questions), Personal Context Profile (PCP) with 7 sections, team lead review + synthesis after every specialist workflow (approve/revise/ask_user), proactive gap detection with [CREATE_AGENT] button, structured agent fields (triggers, steps, gotchas), task-type-vs-domain routing, truncation detection, chat↔interview context passing ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -326,19 +327,17 @@ Active issues and feature gaps, ordered by severity. These should be addressed i
 
 The product promises "research → write → review" but Riley can only research from Claude's training data. Users asking about current events or real-time information hit a dead end. The Anthropic SDK supports tool use natively. Architecture is ready — tool support would be contained to `src/lib/agent-execution/` (the only module touching the SDK). Orchestrator and prompt assembler wouldn't change. **Address alongside or before Phase 7b.**
 
-### 2. New user has no onboarding / Team Lead creation — HIGH
+### ~~2. New user has no onboarding / Team Lead creation~~ — RESOLVED in Phase 6b
 
-New users currently get dropped into chat with an anonymous default Content Team. There's no moment where they create their Team Lead with a name and personality. This is the core product promise ("your AI team") and must be the first thing that happens. **Address in Phase 6b.**
+### ~~3. Orchestrator doesn't differentiate agents with the same role~~ — RESOLVED in Phase 6b
 
-### 3. Orchestrator doesn't differentiate agents with the same role — MEDIUM-HIGH
+Router now includes domain, personality summary, and trigger phrases in agent descriptions. Task-type-vs-topic matching prevents routing writing tasks to researchers.
 
-When a user creates a new agent via interview (e.g., "Dr. Riker", a Researcher specializing in colitis), the orchestrator routes research tasks to Riley (the original Researcher) instead. The router at `src/lib/orchestrator/router.ts` lists agents by `id (name): role` but doesn't include domain or specialization. **Fix:** Include agent `domain` and `personalitySummary` in the router's agent descriptions. **Address in Phase 7 alongside memory.**
-
-### 4. Orchestrator should be smarter about single vs. multi-agent routing — MEDIUM
+### 2. Orchestrator should be smarter about single vs. multi-agent routing — MEDIUM
 
 Current orchestrator runs all agents sequentially for every "team" intent. Reference: [Google DeepMind — Towards a Science of Scaling Agent Systems](https://research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/) — multi-agent workflows only help when tasks are genuinely decomposable. Should evaluate task complexity and decomposability before deciding. **Address post-Phase 7.**
 
-### 5. Conversation switcher dropdown UI polish — LOW
+### 3. Conversation switcher dropdown UI polish — LOW
 
 Functional but rough. Kyle flagged as "could be better." Consider better spacing, transitions, or a sidebar approach in a future polish pass.
 
@@ -359,6 +358,11 @@ Functional but rough. Kyle flagged as "could be better." Consider better spacing
 - **Trading card system**: 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative). Cards persist to Supabase.
 - **Testing**: Vitest for unit tests across templates, prompt assembler, router, orchestrator, user, team, conversation, interview extraction, and agent-management modules.
 - **Memory inline, not end-of-session**: Users don't reliably end sessions (close tabs, walk away). Context is freshest during conversation. Piggybacks on existing orchestrator review call.
+- **Personal Context Profile (PCP)**: 7 active sections (identity, communication_style, goals_and_priorities, preferences_and_constraints, current_projects, domain_knowledge, decision_log). Stored in `context_sections` table. PCP is the structured storage layer for the memory system.
+- **Agent = Skill**: Each agent IS a skill. No sub-skills layer. Structured fields (trigger_phrases, steps, output_example, gotchas) live on the `agents` table. `system_prompt` is compiled from structured fields.
+- **Team Lead review + synthesis**: Every specialist workflow ends with team lead reviewing output, optionally requesting one revision, then streaming a synthesis. Specialist bubbles stay visible (collapsible) — visible orchestration is the magic. Team lead bubble is non-collapsible final word.
+- **Proactive gap detection**: Team lead identifies when a task needs a specialist that doesn't exist and suggests creating one with `[CREATE_AGENT]` marker rendered as a button.
+- **Task-type routing**: Router matches on what the user ASKS TO DO (write, research, code), not just topic domain. Structural guard requires 2+ specialists for "team" intent.
 
 ---
 
@@ -369,11 +373,12 @@ src/
   lib/                    → Backend modules (modular monolith)
     modules.ts            → Composition root (wires everything) ✅
     agent-execution/      → LLM calls via Anthropic SDK (ONLY module touching SDK) ✅
-    orchestrator/         → Layer 1: intent routing + handoffs ✅
+    orchestrator/         → Layer 1: intent routing + handoffs + review ✅
       types.ts            → OrchestratorEvent, HandoffEnvelope, RouteDecision, etc.
       router.ts           → Haiku intent classification (direct/single_agent/team)
-      prompt-assembler.ts → Rich handoff envelope construction
-      index.ts            → createOrchestrator() factory
+      prompt-assembler.ts → Handoff envelopes + review/revision/synthesis assembly
+      utils.ts            → Shared utilities (extractJson)
+      index.ts            → createOrchestrator() factory + reviewAndSynthesize
     templates/            → Hardcoded team/agent configs ✅
       content-team.ts     → Riley, Morgan, Casey + directAnswerPrompt
     shared-types/         → Types shared across modules (TeamTemplate, AgentTemplate) ✅
@@ -381,17 +386,21 @@ src/
     team/                 → Team CRUD + Content Team seeding ✅
     conversation/         → Message persistence + conversation CRUD ✅
     agent-management/     → Agent CRUD + Interview ✅
-      interview-prompt.ts → Meta-prompt for interviewer LLM
-      extraction.ts       → Parse [EXTRACT: {...}] markers
-      archetypes.ts       → 6 archetype definitions
-    memory/               → Lessons, Knowledge, cross-chat recall — Phase 7
+      interview-prompt.ts → Meta-prompts for team lead + specialist interviews
+      extraction.ts       → Parse [EXTRACT: {...}] markers (incl. contextSection, agentStructure)
+      archetypes.ts       → 7 archetype definitions (incl. team_lead)
+    context-profile/      → Personal Context Profile (PCP) — 7 sections ✅
+      index.ts            → createContextProfileModule() factory
+      types.ts            → ContextSection, SectionKey, module interface
+      sections.ts         → Section definitions (display name, description, frequency)
+    memory/               → Lessons, Knowledge, cross-chat recall + sessions — Phase 7
     realtime/             → SSE for Execution Theater — Phase 7b
     db/                   → Supabase client connection + reference schema ✅
   app/                    → Next.js pages + API routes (routes ARE the adapter)
     api/chat/route.ts     → Chat endpoint — SSE adapter, user/team/conversation setup ✅
     api/interview/        → Interview start, message, finalize endpoints ✅
     api/conversations/    → Conversation list, create, delete, messages ✅
-    api/team/             → Team endpoints ✅
+    api/team/             → Team endpoints + has-team-lead check ✅
     chat/page.tsx         → Chat page with conversation switcher ✅
     interview/page.tsx    → Interview page (split panel: chat + live card preview) ✅
     team/page.tsx         → Team roster (trading card grid + agent detail panel) ✅
@@ -402,9 +411,5 @@ src/
     chat/                 → ChatPanel, MessageInput, ConversationSwitcher ✅
     interview/            → InterviewChat, LiveCardPreview, ArchetypePicker ✅
     ui/                   → shadcn/ui components ✅
-docs/
-  backlog.md              → Known issues + feature gaps (also consolidated above)
-  superpowers/specs/      → Design specs (Phase 4, Phase 6)
-  superpowers/plans/      → Implementation plans (Phase 4, 5, 6)
-trellis-prototype-plan.md → Original vision document (reference)
+docs/                     → Historical only (all active docs consolidated in this CLAUDE.md)
 ```

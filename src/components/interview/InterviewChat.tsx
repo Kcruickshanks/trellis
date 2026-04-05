@@ -15,6 +15,7 @@ interface InterviewChatProps {
   anonymousId: string;
   teamLeadName: string;
   chatContext?: string;
+  chatHistory?: string;
   onCardUpdate: (data: Partial<CardUpdateData>) => void;
   onPhaseChange: (phase: string) => void;
   onFinalized: () => void;
@@ -26,6 +27,7 @@ export function InterviewChat({
   anonymousId,
   teamLeadName,
   chatContext,
+  chatHistory,
   onCardUpdate,
   onPhaseChange,
   onFinalized,
@@ -35,6 +37,8 @@ export function InterviewChat({
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [isFinalized, setIsFinalized] = useState(false);
+  const [generatingPhase, setGeneratingPhase] = useState(false);
+  const [agentName, setAgentName] = useState<string | null>(null);
   const greetingSentRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -53,9 +57,11 @@ export function InterviewChat({
   useEffect(() => {
     if (!sessionId || greetingSentRef.current) return;
     greetingSentRef.current = true;
-    const greeting = chatContext
-      ? `Hello, I'd like to create a new teammate. Context from my chat: ${chatContext}`
-      : "Hello, I'd like to create a new teammate.";
+    const greeting = chatHistory
+      ? `Hello, I'd like to create a new teammate. Here is the context from my recent conversation:\n\n${chatHistory}`
+      : chatContext
+        ? `Hello, I'd like to create a new teammate. Context from my chat: ${chatContext}`
+        : "Hello, I'd like to create a new teammate.";
     sendMessage(greeting);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
@@ -140,10 +146,16 @@ export function InterviewChat({
 
             case "card_update":
               onCardUpdate(event.data);
+              if (event.data.name) {
+                setAgentName(event.data.name);
+              }
               break;
 
             case "phase_change":
               onPhaseChange(event.phase);
+              if (event.phase === "finalizing") {
+                setGeneratingPhase(true);
+              }
               break;
 
             case "extraction":
@@ -236,6 +248,18 @@ export function InterviewChat({
             </div>
             <div className="rounded-xl bg-[var(--color-bg-surface)] px-4 py-3 text-sm text-[var(--color-text-secondary)]">
               <span className="animate-pulse">Thinking...</span>
+            </div>
+          </div>
+        )}
+        {generatingPhase && !isFinalized && (
+          <div className="mb-5 flex gap-3">
+            <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-primary)] text-sm text-white">
+              🌿
+            </div>
+            <div className="rounded-xl bg-[var(--color-bg-surface)] px-4 py-3 text-sm text-[var(--color-text-secondary)]">
+              <span className="animate-pulse">
+                {agentName ? <>Building {agentName}&apos;s abilities...</> : "Building your new teammate..."}
+              </span>
             </div>
           </div>
         )}

@@ -1,5 +1,5 @@
-import Anthropic from "@anthropic-ai/sdk";
 import type { Database } from "../db";
+import type { AgentExecutionModule, Tool } from "../agent-execution/types";
 import type {
   Agent,
   InterviewSession,
@@ -7,14 +7,34 @@ import type {
   AgentManagementModule,
 } from "./types";
 import { buildInterviewSystemPrompt, buildTeamLeadInterviewPrompt } from "./interview-prompt";
-import { parseExtractions, validateAgentStructure } from "./extraction";
+import { validateAgentStructure } from "./extraction";
 import type { AgentStructure } from "./extraction";
 
 const INTERVIEW_MODEL = "claude-sonnet-4-20250514";
 const INTERVIEW_MAX_TOKENS = 2048;
 
-export function createAgentManagementModule(db: Database): AgentManagementModule {
-  const client = new Anthropic();
+/** Tool that replaces [EXTRACT] markers — API guarantees valid JSON */
+const EXTRACT_TOOL: Tool = {
+  name: "extract_data",
+  description: "Extract structured data during the interview. Call this tool multiple times as you identify fields — you can call it alongside your conversational text.",
+  input_schema: {
+    type: "object",
+    properties: {
+      field: {
+        type: "string",
+        enum: ["name", "archetype", "avatarEmoji", "personalitySummary", "domain",
+               "systemPrompt", "agentStructure", "contextSection", "userContext", "phase"],
+        description: "The type of data being extracted.",
+      },
+      value: {
+        description: "The extracted value. String for simple fields. Object for contextSection ({section, content}), userContext ({key, detail}), and agentStructure.",
+      },
+    },
+    required: ["field", "value"],
+  },
+};
+
+export function createAgentManagementModule(db: Database, agentExecution: AgentExecutionModule): AgentManagementModule {
 
   // ── Interview Flow ──────────────────────────────────────────────
 
@@ -129,72 +149,64 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
       { role: "user" as const, content: message },
     ];
 
-    // Stream the LLM response
-    const stream = client.messages.stream({
-      model: INTERVIEW_MODEL,
-      max_tokens: INTERVIEW_MAX_TOKENS,
-      system: systemPrompt,
-      messages: history.map((m) => ({ role: m.role, content: m.content })),
-    });
+    // Stream the LLM response via agentExecution (the only module touching the SDK)
+    const stream = agentExecution.streamAgent(
+      {
+        systemPrompt,
+        model: INTERVIEW_MODEL,
+        maxTokens: INTERVIEW_MAX_TOKENS,
+        tools: [EXTRACT_TOOL],
+      },
+      history.map((m) => ({ role: m.role, content: m.content })),
+    );
 
-    let fullResponse = "";
-
-    for await (const event of stream) {
-      if (
-        event.type === "content_block_delta" &&
-        event.delta.type === "text_delta"
-      ) {
-        const chunk = event.delta.text;
-        fullResponse += chunk;
-
-        // Check for complete extraction markers in the accumulated text
-        // We yield text as-is during streaming — extraction happens on the full response
-        yield { type: "text", content: chunk };
-      }
-    }
-
-    // Parse extractions from the full response
-    const { text: cleanText, extractions } = parseExtractions(fullResponse);
-
-    // Process extractions
+    let fullText = "";
     const updatedExtractedData = { ...session.extractedData };
     const cardUpdate: Record<string, unknown> = {};
 
-    for (const extraction of extractions) {
-      if (extraction.field === "contextSection") {
-        // PCP section update from team lead interview — yield event so API route can call contextProfile
-        const sectionData = extraction.value as { section: string; content: string };
-        if (typeof sectionData?.section === "string" && typeof sectionData.content === "string") {
-          yield {
-            type: "context_section_update",
-            section: sectionData.section,
-            content: sectionData.content,
-          };
+    for await (const chunk of stream) {
+      if (chunk.type === "text") {
+        // Stream text to frontend — clean (no markers since extractions are tool calls)
+        fullText += chunk.content;
+        yield { type: "text", content: chunk.content };
+      } else if (chunk.type === "tool_call" && chunk.name === "extract_data") {
+        // Process tool call extraction — guaranteed valid JSON from the API
+        const { field, value } = chunk.input as { field: string; value: unknown };
+
+        if (field === "contextSection") {
+          const sectionData = value as { section: string; content: string };
+          if (typeof sectionData?.section === "string" && typeof sectionData.content === "string") {
+            yield {
+              type: "context_section_update",
+              section: sectionData.section,
+              content: sectionData.content,
+            };
+          }
+        } else if (field === "userContext") {
+          const ctx = value as { key: string; detail: string };
+          yield { type: "user_context", key: ctx.key, value: ctx.detail };
+          const mergedContext = { ...userContext, [ctx.key]: ctx.detail };
+          await db
+            .from("users")
+            .update({ context: mergedContext })
+            .eq("id", session.userId);
+        } else if (field === "phase") {
+          yield { type: "phase_change", phase: value as string };
+        } else if (field === "systemPrompt") {
+          updatedExtractedData.systemPrompt = value;
+        } else if (field === "agentStructure") {
+          const structure = validateAgentStructure(value);
+          if (structure) {
+            updatedExtractedData.agentStructure = structure;
+            yield { type: "extraction", field: "agentStructure", value: structure };
+          }
+        } else {
+          updatedExtractedData[field] = value;
+          cardUpdate[field] = value;
+          yield { type: "extraction", field, value };
         }
-      } else if (extraction.field === "userContext") {
-        const ctx = extraction.value as { key: string; detail: string };
-        yield { type: "user_context", key: ctx.key, value: ctx.detail };
-        // Merge into user context
-        const mergedContext = { ...userContext, [ctx.key]: ctx.detail };
-        await db
-          .from("users")
-          .update({ context: mergedContext })
-          .eq("id", session.userId);
-      } else if (extraction.field === "phase") {
-        yield { type: "phase_change", phase: extraction.value as string };
-      } else if (extraction.field === "systemPrompt") {
-        updatedExtractedData.systemPrompt = extraction.value;
-      } else if (extraction.field === "agentStructure") {
-        const structure = validateAgentStructure(extraction.value);
-        if (structure) {
-          updatedExtractedData.agentStructure = structure;
-          yield { type: "extraction", field: "agentStructure", value: structure };
-        }
-      } else {
-        updatedExtractedData[extraction.field] = extraction.value;
-        cardUpdate[extraction.field] = extraction.value;
-        yield { type: "extraction", field: extraction.field, value: extraction.value };
       }
+      // usage chunks are silently consumed — no action needed here
     }
 
     // Emit card update if any fields changed
@@ -202,15 +214,10 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
       yield { type: "card_update", data: cardUpdate };
     }
 
-    // Send clean text (markers stripped) so frontend can replace the raw streamed content
-    if (cleanText !== fullResponse) {
-      yield { type: "text_complete", content: cleanText.trim() };
-    }
-
     // Update session with new history and extracted data
     const updatedHistory = [
       ...history,
-      { role: "assistant" as const, content: cleanText },
+      { role: "assistant" as const, content: fullText },
     ];
 
     await db
@@ -288,6 +295,7 @@ export function createAgentManagementModule(db: Database): AgentManagementModule
         domain: (extracted.domain as string) ?? null,
         interview_origin: "interview",
         is_team_lead: isTeamLead,
+        introduced: isTeamLead,
         // Structured fields from Phase 6b
         trigger_phrases: agentStructure?.triggerPhrases ?? [],
         context_requirements: agentStructure?.contextRequirements ?? [],

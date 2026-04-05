@@ -3,14 +3,17 @@ import {
   assembleDirectHandoff,
   assembleAgentHandoff,
   compileSystemPrompt,
-  parseReviewVerdict,
+  parseReviewToolCall,
   assembleReviewHandoff,
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
+  buildMemoryBlock,
 } from "../prompt-assembler";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
 import type { AgentTemplate, AgentOutput, ChatMessage } from "../types";
 import type { ContextSection } from "../../context-profile/types";
+import type { ScoredMemory } from "../../memory/types";
+import type { ToolCall } from "../../agent-execution/types";
 
 const history: ChatMessage[] = [
   { role: "user", content: "Earlier question" },
@@ -73,7 +76,9 @@ describe("assembleAgentHandoff", () => {
 
   it("first agent gets history + user message directly", () => {
     const envelope = assembleAgentHandoff(riley, "Write a blog post about AI", history, []);
-    expect(envelope.systemPrompt).toBe(riley.systemPrompt);
+    expect(envelope.systemPrompt).toContain(riley.systemPrompt);
+    // Specialist guardrail must be present
+    expect(envelope.systemPrompt).toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
     expect(envelope.messages).toHaveLength(3);
     expect(envelope.messages[2]).toEqual({ role: "user", content: "Write a blog post about AI" });
   });
@@ -89,7 +94,9 @@ describe("assembleAgentHandoff", () => {
     ];
 
     const envelope = assembleAgentHandoff(morgan, "Write a blog post about AI", history, priorOutputs);
-    expect(envelope.systemPrompt).toBe(morgan.systemPrompt);
+    expect(envelope.systemPrompt).toContain(morgan.systemPrompt);
+    // Specialist guardrail must be present
+    expect(envelope.systemPrompt).toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
     // Subsequent agents get a single constructed message (no history)
     expect(envelope.messages).toHaveLength(1);
     expect(envelope.messages[0].role).toBe("user");
@@ -168,13 +175,25 @@ describe("compileSystemPrompt", () => {
 
   it("falls back to systemPrompt when steps field is absent or empty", () => {
     const prompt = compileSystemPrompt(unstructuredAgent);
-    expect(prompt).toBe("You are Sam, a writer.");
+    expect(prompt).toContain("You are Sam, a writer.");
+    // Guardrail is NOT in compileSystemPrompt — it's appended by handoff functions
+    expect(prompt).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
   });
 
   it("falls back to systemPrompt when steps field is an empty string", () => {
     const agentWithEmptySteps: AgentTemplate = { ...structuredAgent, steps: "   " };
     const prompt = compileSystemPrompt(agentWithEmptySteps);
-    expect(prompt).toBe("Fallback system prompt");
+    expect(prompt).toContain("Fallback system prompt");
+    // Guardrail is NOT in compileSystemPrompt — it's appended by handoff functions
+    expect(prompt).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+  });
+
+  it("does NOT contain specialist guardrail (guardrail is appended by handoff functions, not compileSystemPrompt)", () => {
+    const teamLeadAgent: AgentTemplate = { ...unstructuredAgent, isTeamLead: true };
+    const promptLead = compileSystemPrompt(teamLeadAgent);
+    const promptSpec = compileSystemPrompt(unstructuredAgent);
+    expect(promptLead).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+    expect(promptSpec).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
   });
 
   it("appends PCP block when contextSections with content are provided", () => {
@@ -221,33 +240,39 @@ const sampleOutputs = [
   { agentId: "researcher", agentName: "Riley", role: "Researcher", content: "Research findings here." },
 ];
 
-describe("parseReviewVerdict", () => {
+describe("parseReviewToolCall", () => {
+  const makeToolCall = (input: Record<string, unknown>): ToolCall => ({
+    name: "submit_review",
+    input,
+  });
+
   it("parses approve verdict", () => {
-    expect(parseReviewVerdict('{"verdict":"approve"}')).toEqual({ verdict: "approve" });
+    const result = parseReviewToolCall(makeToolCall({ verdict: "approve" }));
+    expect(result.verdict).toBe("approve");
   });
 
   it("parses revise verdict with feedback", () => {
-    const result = parseReviewVerdict('{"verdict":"revise","feedback":"needs more depth"}');
+    const result = parseReviewToolCall(makeToolCall({ verdict: "revise", feedback: "needs more depth" }));
     expect(result.verdict).toBe("revise");
     expect(result.feedback).toBe("needs more depth");
   });
 
   it("parses ask_user verdict with question", () => {
-    const result = parseReviewVerdict('{"verdict":"ask_user","question":"What is the target audience?"}');
+    const result = parseReviewToolCall(makeToolCall({ verdict: "ask_user", question: "What is the target audience?" }));
     expect(result.verdict).toBe("ask_user");
     expect(result.question).toBe("What is the target audience?");
   });
 
+  it("defaults to approve on undefined tool call", () => {
+    expect(parseReviewToolCall(undefined)).toEqual({ verdict: "approve" });
+  });
+
+  it("defaults to approve on wrong tool name", () => {
+    expect(parseReviewToolCall({ name: "wrong_tool", input: { verdict: "approve" } })).toEqual({ verdict: "approve" });
+  });
+
   it("defaults to approve on invalid verdict", () => {
-    expect(parseReviewVerdict('{"verdict":"unknown"}')).toEqual({ verdict: "approve" });
-  });
-
-  it("defaults to approve on malformed JSON", () => {
-    expect(parseReviewVerdict("not json at all")).toEqual({ verdict: "approve" });
-  });
-
-  it("extracts JSON from markdown fences", () => {
-    const result = parseReviewVerdict('```json\n{"verdict":"approve"}\n```');
+    const result = parseReviewToolCall(makeToolCall({ verdict: "unknown" }));
     expect(result.verdict).toBe("approve");
   });
 });
@@ -258,11 +283,10 @@ describe("assembleReviewHandoff", () => {
     expect(envelope.systemPrompt).toContain("Indy");
   });
 
-  it("includes verdict instructions in system prompt", () => {
+  it("includes submit_review tool definition", () => {
     const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
-    expect(envelope.systemPrompt).toContain("approve");
-    expect(envelope.systemPrompt).toContain("revise");
-    expect(envelope.systemPrompt).toContain("ask_user");
+    expect(envelope.tool.name).toBe("submit_review");
+    expect(envelope.toolChoice).toEqual({ type: "tool", name: "submit_review" });
   });
 
   it("includes user request and specialist outputs in message", () => {
@@ -286,7 +310,9 @@ describe("assembleRevisionHandoff", () => {
 
   it("uses the agent system prompt", () => {
     const envelope = assembleRevisionHandoff(riley, "Explain AI", "Initial output", "Add more examples");
-    expect(envelope.systemPrompt).toBe(riley.systemPrompt);
+    expect(envelope.systemPrompt).toContain(riley.systemPrompt);
+    // Specialist guardrail must be present
+    expect(envelope.systemPrompt).toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
   });
 });
 
@@ -307,5 +333,142 @@ describe("assembleSynthesisHandoff", () => {
     const envelope = assembleSynthesisHandoff(directAnswerPrompt, "Help me", history, sampleOutputs);
     expect(envelope.messages[0]).toEqual({ role: "user", content: "Earlier question" });
     expect(envelope.messages[1]).toEqual({ role: "assistant", content: "Earlier answer" });
+  });
+});
+
+// ─── buildMemoryBlock ──────────────────────────────────────────────────────
+
+function makeScoredMemory(overrides: Partial<ScoredMemory> = {}): ScoredMemory {
+  return {
+    id: "mem-1",
+    userId: "user-1",
+    agentId: null,
+    sessionId: null,
+    conversationId: null,
+    projectId: null,
+    type: "lesson",
+    content: "Always use formal tone",
+    contextQualifier: null,
+    source: "user_explicit",
+    sourceMessage: null,
+    confidence: "high",
+    status: "confirmed",
+    supersededBy: null,
+    pinned: false,
+    accessCount: 0,
+    lastAccessedAt: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    semanticRank: 1,
+    keywordRank: 1,
+    rrfScore: 0.9,
+    finalScore: 0.9,
+    ...overrides,
+  };
+}
+
+describe("buildMemoryBlock", () => {
+  it("returns empty string when memories array is empty", () => {
+    expect(buildMemoryBlock([])).toBe("");
+  });
+
+  it("returns a block with ## What You Remember heading when memories exist", () => {
+    const mem = makeScoredMemory({ finalScore: 0.9 });
+    const block = buildMemoryBlock([mem]);
+    expect(block).toContain("## What You Remember");
+    expect(block).toContain("Always use formal tone");
+  });
+
+  it("groups high-confidence memories by type heading", () => {
+    const lesson = makeScoredMemory({ type: "lesson", content: "No bullet points", finalScore: 0.9 });
+    const knowledge = makeScoredMemory({ type: "knowledge", content: "Client X is in healthcare", finalScore: 0.9 });
+    const block = buildMemoryBlock([lesson, knowledge]);
+    expect(block).toContain("Lessons");
+    expect(block).toContain("No bullet points");
+    expect(block).toContain("Knowledge");
+    expect(block).toContain("Client X is in healthcare");
+  });
+
+  it("puts low-confidence memories under 'less sure' heading", () => {
+    const highMem = makeScoredMemory({ content: "High confidence fact", finalScore: 0.9 });
+    const lowMem = makeScoredMemory({ content: "Uncertain pattern", finalScore: 0.5 });
+    const block = buildMemoryBlock([highMem, lowMem]);
+    expect(block).toContain("less sure");
+    expect(block).toContain("Uncertain pattern");
+  });
+
+  it("caps low-confidence memories at 5", () => {
+    const lowMems = Array.from({ length: 8 }, (_, i) =>
+      makeScoredMemory({ id: `mem-${i}`, content: `Low fact ${i}`, finalScore: 0.3 })
+    );
+    const block = buildMemoryBlock(lowMems);
+    // Should show at most 5 low-confidence items
+    const matches = (block.match(/Low fact/g) ?? []).length;
+    expect(matches).toBeLessThanOrEqual(5);
+  });
+
+  it("includes context qualifier when present", () => {
+    const mem = makeScoredMemory({ contextQualifier: "for client emails", finalScore: 0.9 });
+    const block = buildMemoryBlock([mem]);
+    expect(block).toContain("for client emails");
+  });
+});
+
+describe("parseReviewToolCall — memory extraction", () => {
+  const makeToolCall = (input: Record<string, unknown>): ToolCall => ({
+    name: "submit_review",
+    input,
+  });
+
+  it("extracts valid memory candidates from memories array", () => {
+    const result = parseReviewToolCall(makeToolCall({
+      verdict: "approve",
+      memories: [
+        { type: "lesson", content: "Always cite sources", confidence: "high", source: "user_explicit" },
+      ],
+    }));
+    expect(result.memories).toHaveLength(1);
+    expect(result.memories?.[0].content).toBe("Always cite sources");
+    expect(result.memories?.[0].type).toBe("lesson");
+  });
+
+  it("filters out memories with invalid type", () => {
+    const result = parseReviewToolCall(makeToolCall({
+      verdict: "approve",
+      memories: [{ type: "invalid_type", content: "something", confidence: "high", source: "user_explicit" }],
+    }));
+    expect(result.memories).toBeUndefined();
+  });
+
+  it("filters out memories with invalid confidence", () => {
+    const result = parseReviewToolCall(makeToolCall({
+      verdict: "approve",
+      memories: [{ type: "lesson", content: "test", confidence: "very_high", source: "user_explicit" }],
+    }));
+    expect(result.memories).toBeUndefined();
+  });
+
+  it("filters out memories with empty content", () => {
+    const result = parseReviewToolCall(makeToolCall({
+      verdict: "approve",
+      memories: [{ type: "lesson", content: "  ", confidence: "high", source: "user_explicit" }],
+    }));
+    expect(result.memories).toBeUndefined();
+  });
+
+  it("returns undefined memories when array is empty", () => {
+    const result = parseReviewToolCall(makeToolCall({ verdict: "approve", memories: [] }));
+    expect(result.memories).toBeUndefined();
+  });
+
+  it("still parses verdict correctly when memories are present", () => {
+    const result = parseReviewToolCall(makeToolCall({
+      verdict: "revise",
+      feedback: "needs more depth",
+      memories: [{ type: "lesson", content: "user prefers detail", confidence: "medium", source: "system_detected" }],
+    }));
+    expect(result.verdict).toBe("revise");
+    expect(result.feedback).toBe("needs more depth");
+    expect(result.memories).toHaveLength(1);
   });
 });

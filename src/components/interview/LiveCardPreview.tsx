@@ -26,7 +26,7 @@ export function LiveCardPreview({
   const color = archetype?.color ?? "#D4CBC0";
   const emoji = data.avatarEmoji ?? archetype?.emoji ?? "?";
 
-  const phases = ["purpose", "identity", "personality", "confirm"];
+  const phases = ["purpose", "identity", "personality", "confirm", "finalizing"];
   const currentPhaseIndex = phases.indexOf(phase);
 
   return (
@@ -39,8 +39,16 @@ export function LiveCardPreview({
           boxShadow: finalized
             ? `0 8px 32px ${color}40, 0 2px 8px rgba(0,0,0,0.06)`
             : `0 4px 16px ${color}20, 0 2px 8px rgba(0,0,0,0.04)`,
+          scale: phase === "finalizing" && !finalized ? [1, 1.02, 1] : 1,
         }}
-        transition={{ duration: 0.6, ease: "easeOut" }}
+        transition={{
+          boxShadow: { duration: 0.6, ease: "easeOut" },
+          scale: {
+            duration: 2,
+            repeat: phase === "finalizing" && !finalized ? Infinity : 0,
+            ease: "easeInOut",
+          },
+        }}
       >
         {/* Card Header */}
         <motion.div

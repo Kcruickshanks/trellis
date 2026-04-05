@@ -4,6 +4,7 @@ import {
   userModule,
   teamModule,
   conversationModule,
+  sessionModule,
   createOrchestratorForTeam,
 } from "@/lib/modules";
 
@@ -43,6 +44,9 @@ export async function POST(req: NextRequest) {
     conversationId = newConv.id;
   }
 
+  // Get or create session for this user
+  const activeSession = await sessionModule.getOrCreateSession(user.id);
+
   const orchestrator = createOrchestratorForTeam(team, conversationModule);
 
   const encoder = new TextEncoder();
@@ -53,7 +57,11 @@ export async function POST(req: NextRequest) {
         const convPayload = JSON.stringify({ type: "conversation_id", id: conversationId });
         controller.enqueue(encoder.encode(`data: ${convPayload}\n\n`));
 
-        for await (const event of orchestrator.handleMessage(message, conversationId, user.id)) {
+        // Send session_id so frontend can fire sendBeacon on tab close
+        const sessionPayload = JSON.stringify({ type: "session_id", id: activeSession.id });
+        controller.enqueue(encoder.encode(`data: ${sessionPayload}\n\n`));
+
+        for await (const event of orchestrator.handleMessage(message, conversationId, user.id, activeSession.id)) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

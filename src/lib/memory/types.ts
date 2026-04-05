@@ -1,0 +1,76 @@
+export type MemoryType = 'lesson' | 'knowledge' | 'habit' | 'decision';
+export type MemorySource = 'user_explicit' | 'user_approved' | 'system_detected';
+export type MemoryConfidence = 'high' | 'medium';
+export type MemoryStatus = 'confirmed' | 'pending' | 'dismissed' | 'superseded';
+
+export interface Memory {
+  id: string;
+  userId: string;
+  agentId: string | null;
+  sessionId: string | null;
+  conversationId: string | null;
+  projectId: string | null;
+  type: MemoryType;
+  content: string;
+  contextQualifier: string | null;
+  source: MemorySource;
+  sourceMessage: string | null;
+  confidence: MemoryConfidence;
+  status: MemoryStatus;
+  supersededBy: string | null;
+  pinned: boolean;
+  accessCount: number;
+  lastAccessedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** A memory returned from hybrid search — includes retrieval scores */
+export interface ScoredMemory extends Memory {
+  semanticRank: number | null;
+  keywordRank: number | null;
+  rrfScore: number;
+  /** Final score after multi-factor ranking (R4): rrf*0.5 + recency*0.25 + importance*0.25 */
+  finalScore: number;
+}
+
+export interface NewMemory {
+  userId: string;
+  agentId?: string;
+  sessionId?: string;
+  conversationId?: string;
+  projectId?: string;
+  type: MemoryType;
+  content: string;
+  contextQualifier?: string;
+  source: MemorySource;
+  sourceMessage?: string;
+  confidence: MemoryConfidence;
+  status?: MemoryStatus;
+}
+
+export interface RetrievalOptions {
+  agentId?: string;
+  types?: MemoryType[];
+  limit?: number;
+}
+
+export interface ListOptions {
+  type?: MemoryType;
+  status?: MemoryStatus;
+  agentId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MemoryModule {
+  saveMemory(memory: NewMemory): Promise<Memory>;
+  getRelevantMemories(userId: string, query: string, opts?: RetrievalOptions): Promise<ScoredMemory[]>;
+  confirmMemory(id: string): Promise<void>;
+  dismissMemory(id: string): Promise<void>;
+  supersedeMemory(id: string, newContent: string): Promise<Memory>;
+  listMemories(userId: string, opts?: ListOptions): Promise<Memory[]>;
+  updateMemory(id: string, content: string): Promise<Memory>;
+  deleteMemory(id: string): Promise<void>;
+  pinMemory(id: string, pinned: boolean): Promise<void>;
+}

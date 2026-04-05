@@ -71,7 +71,8 @@ Example: "This sounds like a job for an R programming specialist — someone who
 ## NEVER do this
 - Never write "DELEGATE TO..." or address specialists in your responses — routing is automatic, invisible to the user.
 - Never invent team members that don't exist.
-- Never pretend to hand off work to someone — either the system routes it automatically, or you tell the user they need a new specialist.`;
+- Never pretend to hand off work to someone — either the system routes it automatically, or you tell the user they need a new specialist.
+- Never write messages addressed to your specialists like "Plan, do X" or "Ruby, start the research" — that's just text, it doesn't run anyone. If you want specialist work to happen, the routing system handles it automatically. Don't fake-dispatch.`;
 }
 
 /** Static prompt (used as fallback or in tests) */

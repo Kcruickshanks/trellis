@@ -7,14 +7,18 @@ import type {
 import type { TeamTemplate } from "../shared-types/team";
 import type { ConversationModule } from "../conversation/types";
 import type { ContextProfileModule, ContextSection } from "../context-profile/types";
+import type { SessionModule } from "../session/types";
+import type { MemoryModule, ScoredMemory, MemoryType, MemorySource, MemoryConfidence } from "../memory/types";
 import { createRouter } from "./router";
 import {
   assembleAgentHandoff,
   assembleDirectHandoff,
+  assembleDirectIntentCheck,
   assembleReviewHandoff,
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
-  parseReviewVerdict,
+  parseReviewToolCall,
+  buildMemoryBlock,
   type ReviewResult,
 } from "./prompt-assembler";
 
@@ -30,6 +34,8 @@ interface OrchestratorDeps {
   directAnswerPrompt: string;
   conversation: ConversationModule;
   contextProfile: ContextProfileModule;
+  session: SessionModule;
+  memory: MemoryModule;
 }
 
 export function createOrchestrator({
@@ -38,6 +44,8 @@ export function createOrchestrator({
   directAnswerPrompt,
   conversation,
   contextProfile,
+  session,
+  memory,
 }: OrchestratorDeps): OrchestratorModule {
   const router = createRouter(agentExecution, team);
 
@@ -48,6 +56,7 @@ export function createOrchestrator({
     message: string,
     conversationId: string,
     userId: string,
+    sessionId: string,
   ): AsyncIterable<OrchestratorEvent> {
     // Load PCP sections up front:
     // - baseSections: always injected into every agent (style + constraints)
@@ -59,6 +68,23 @@ export function createOrchestrator({
       contextProfile.getSections(userId, ['communication_style', 'preferences_and_constraints']),
       contextProfile.getAllSections(userId),
     ]);
+
+    // Touch session to keep it alive
+    session.touchSession(sessionId).catch(() => {});
+
+    // Retrieve relevant memories for this message
+    const teamLead = team.agents.find((a) => a.isTeamLead);
+    const teamLeadId = teamLead?.id;
+    let relevantMemories: ScoredMemory[] = [];
+    try {
+      relevantMemories = await memory.getRelevantMemories(userId, message, {
+        agentId: teamLeadId,
+        limit: 15,
+      });
+    } catch {
+      // Memory retrieval is non-critical
+    }
+    const memoryBlock = buildMemoryBlock(relevantMemories);
 
     const lastAgentId = conv?.lastAgentId ?? undefined;
 
@@ -84,14 +110,18 @@ export function createOrchestrator({
       : undefined;
 
     const decision = await router.classifyIntent(message, history, lastAgentTemplateId);
+    // Log router token usage
+    if (decision.inputTokens !== undefined) {
+      session.logTokens(sessionId, decision.inputTokens, decision.outputTokens ?? 0).catch(() => {});
+    }
 
     try {
       if (decision.intent === "direct") {
-        yield* handleDirect(message, history, conversationId, allSections);
+        yield* handleDirect(message, history, conversationId, allSections, memoryBlock, sessionId, userId);
       } else if (decision.intent === "single_agent") {
-        yield* handleSingleAgent(decision.agentId, message, history, conversationId, baseSections, allSections);
+        yield* handleSingleAgent(decision.agentId, message, history, conversationId, baseSections, allSections, memoryBlock, userId, sessionId);
       } else {
-        yield* handleTeam(message, history, conversationId, baseSections, allSections);
+        yield* handleTeam(message, history, conversationId, baseSections, allSections, memoryBlock, userId, sessionId);
       }
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : "Unknown error";
@@ -106,12 +136,53 @@ export function createOrchestrator({
     history: ChatMessage[],
     conversationId: string,
     contextSections: ContextSection[],
+    memoryBlock: string,
+    sessionId: string,
+    userId: string,
   ): AsyncIterable<OrchestratorEvent> {
-    // Use team lead name if available, fall back to "Trellis"
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
 
-    const envelope = assembleDirectHandoff(directAnswerPrompt, message, history, contextSections);
+    // ── Team lead pre-check: confirm or override the router's "direct" decision ──
+    // The team lead has full context and can dispatch to a specialist if the router
+    // got it wrong (e.g., contextual follow-ups like "Ya lets do it" or "What?").
+    try {
+      const intentEnvelope = assembleDirectIntentCheck(
+        directAnswerPrompt, message, history, contextSections, memoryBlock,
+      );
+      const intentResult = await agentExecution.executeAgent(
+        {
+          systemPrompt: intentEnvelope.systemPrompt,
+          tools: [intentEnvelope.tool],
+          toolChoice: intentEnvelope.toolChoice,
+          maxTokens: 256,
+        },
+        intentEnvelope.messages,
+      );
+      session.logTokens(sessionId, intentResult.inputTokens, intentResult.outputTokens).catch(() => {});
+
+      const toolCall = intentResult.toolCalls?.[0];
+      if (toolCall?.name === "resolve_direct_intent") {
+        const input = toolCall.input as { action: string; agentName?: string; task?: string };
+        if (input.action === "dispatch" && input.agentName && input.task) {
+          const targetAgent = team.agents.find(
+            (a) => a.name.toLowerCase() === input.agentName!.toLowerCase() && !a.isTeamLead,
+          );
+          if (targetAgent) {
+            yield* handleSingleAgent(
+              targetAgent.id, input.task, history, conversationId,
+              contextSections, contextSections, memoryBlock, userId, sessionId,
+            );
+            return;
+          }
+        }
+      }
+    } catch {
+      // Pre-check failed — fall through to normal direct response
+    }
+
+    // ── Normal direct response (team lead answers) ──────────────────────────────
+    const envelope = assembleDirectHandoff(directAnswerPrompt, message, history, contextSections, memoryBlock);
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
     let fullContent = "";
@@ -125,6 +196,8 @@ export function createOrchestrator({
         fullContent += chunk.content;
       } else if (chunk.type === "truncated") {
         lastStreamTruncated = true;
+      } else if (chunk.type === "usage") {
+        session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
       }
     }
 
@@ -151,6 +224,9 @@ export function createOrchestrator({
     conversationId: string,
     baseSections: ContextSection[],
     allSections: ContextSection[],
+    memoryBlock: string,
+    userId: string,
+    sessionId: string,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
@@ -160,14 +236,57 @@ export function createOrchestrator({
 
     let reviewResult: ReviewResult = { verdict: "approve" };
     try {
-      const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, baseSections);
+      const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history);
       const reviewResponse = await agentExecution.executeAgent(
-        { systemPrompt: reviewEnvelope.systemPrompt },
+        {
+          systemPrompt: reviewEnvelope.systemPrompt,
+          tools: [reviewEnvelope.tool],
+          toolChoice: reviewEnvelope.toolChoice,
+        },
         reviewEnvelope.messages,
       );
-      reviewResult = parseReviewVerdict(reviewResponse.content);
+      // Log review token usage
+      session.logTokens(sessionId, reviewResponse.inputTokens, reviewResponse.outputTokens).catch(() => {});
+      reviewResult = parseReviewToolCall(reviewResponse.toolCalls?.[0]);
     } catch {
       // Review failed — default to approve so the workflow continues
+    }
+
+    // ── Process extracted memories (R1+R2) ────────────────────────────────
+    if (reviewResult.memories?.length) {
+      for (const extracted of reviewResult.memories) {
+        try {
+          // R1: only user_explicit and user_approved auto-save at high confidence
+          const isAutoSave =
+            extracted.confidence === "high" &&
+            (extracted.source === "user_explicit" || extracted.source === "user_approved");
+
+          const saved = await memory.saveMemory({
+            userId,
+            sessionId,
+            conversationId,
+            type: extracted.type as MemoryType,
+            content: extracted.content,
+            contextQualifier: extracted.contextQualifier,
+            source: extracted.source as MemorySource,
+            confidence: extracted.confidence as MemoryConfidence,
+            status: isAutoSave ? "confirmed" : "pending",
+          });
+
+          if (isAutoSave) {
+            yield { type: "memory_saved", content: extracted.content, memoryType: extracted.type };
+          } else {
+            yield {
+              type: "memory_suggestion",
+              memoryId: saved.id,
+              content: extracted.content,
+              memoryType: extracted.type,
+            };
+          }
+        } catch {
+          // Memory save is non-critical — continue
+        }
+      }
     }
 
     // ── Revision phase (one round max, non-streaming) ──────────────────────
@@ -189,6 +308,7 @@ export function createOrchestrator({
             { systemPrompt: revisionEnvelope.systemPrompt, model: lastAgent.model },
             revisionEnvelope.messages,
           );
+          session.logTokens(sessionId, revised.inputTokens, revised.outputTokens).catch(() => {});
           // Update the output in the array and save to DB
           specialistOutputs[specialistOutputs.length - 1] = {
             ...lastOutput,
@@ -219,6 +339,8 @@ export function createOrchestrator({
         if (chunk.type === "text") {
           yield { type: "text", content: chunk.content };
           fullContent += chunk.content;
+        } else if (chunk.type === "usage") {
+          session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
         }
       }
       await conversation.addMessage(conversationId, { role: "assistant", content: fullContent });
@@ -236,6 +358,7 @@ export function createOrchestrator({
       history,
       specialistOutputs,
       allSections,
+      memoryBlock,
     );
 
     let fullContent = "";
@@ -246,6 +369,8 @@ export function createOrchestrator({
       if (chunk.type === "text") {
         yield { type: "text", content: chunk.content };
         fullContent += chunk.content;
+      } else if (chunk.type === "usage") {
+        session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
       }
     }
 
@@ -260,6 +385,9 @@ export function createOrchestrator({
     conversationId: string,
     contextSections: ContextSection[],
     allContextSections: ContextSection[] = [],
+    memoryBlock: string,
+    userId: string,
+    sessionId: string,
   ): AsyncIterable<OrchestratorEvent> {
     // Find the specialist. Fallback to first non-team-lead specialist, NOT the team lead.
     const specialists = team.agents.filter((a) => !a.isTeamLead);
@@ -268,10 +396,10 @@ export function createOrchestrator({
 
     // If no specialist found (all agents are team lead, or agentId was invalid), fall through to direct
     if (!agent) {
-      yield* handleDirect(message, history, conversationId, allContextSections);
+      yield* handleDirect(message, history, conversationId, allContextSections, memoryBlock, sessionId, userId);
       return;
     }
-    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections);
+    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock);
     const verb = ROLE_VERBS[agent.role] ?? "working";
 
     yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
@@ -288,6 +416,8 @@ export function createOrchestrator({
         fullContent += chunk.content;
       } else if (chunk.type === "truncated") {
         wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
       }
     }
 
@@ -308,7 +438,7 @@ export function createOrchestrator({
 
     // Team lead reviews and synthesizes
     const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent }];
-    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections);
+    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
   }
 
   async function* handleTeam(
@@ -317,13 +447,16 @@ export function createOrchestrator({
     conversationId: string,
     contextSections: ContextSection[],
     allContextSections: ContextSection[] = [],
+    memoryBlock: string,
+    userId: string,
+    sessionId: string,
   ): AsyncIterable<OrchestratorEvent> {
     // Only run specialist agents — the team lead is the orchestrator, not a worker
     const specialists = team.agents.filter((a) => !a.isTeamLead);
 
     // If only 1 specialist, fall through to single agent instead of a "team" run
     if (specialists.length <= 1 && specialists[0]) {
-      yield* handleSingleAgent(specialists[0].id, message, history, conversationId, contextSections, allContextSections);
+      yield* handleSingleAgent(specialists[0].id, message, history, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
       return;
     }
 
@@ -336,7 +469,7 @@ export function createOrchestrator({
       yield { type: "agent_start", agent: agent.name, role: agent.role };
 
       // Phase 7 enhancement: filter contextSections by agent.contextRequirements
-      const envelope = assembleAgentHandoff(agent, message, history, outputs, contextSections);
+      const envelope = assembleAgentHandoff(agent, message, history, outputs, contextSections, memoryBlock);
       let fullContent = "";
       let wasTruncated = false;
 
@@ -349,6 +482,8 @@ export function createOrchestrator({
           fullContent += chunk.content;
         } else if (chunk.type === "truncated") {
           wasTruncated = true;
+        } else if (chunk.type === "usage") {
+          session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
         }
       }
 
@@ -379,7 +514,7 @@ export function createOrchestrator({
     await conversation.updateLastAgent(conversationId, lastAgent.id);
 
     // Team lead reviews and synthesizes all specialist outputs
-    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections);
+    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
   }
 
   return { handleMessage };

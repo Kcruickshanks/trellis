@@ -1,10 +1,37 @@
 import { describe, it, expect } from "vitest";
 import { createOrchestrator } from "../index";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
-import { createMockAgentExecution, createMockConversation, createMockContextProfile } from "./helpers";
+import {
+  createMockAgentExecution,
+  createMockConversation,
+  createMockContextProfile,
+  createMockSession,
+  createMockMemory,
+} from "./helpers";
 import type { OrchestratorEvent } from "../types";
 
 const TEST_USER_ID = "user-test";
+const TEST_SESSION_ID = "session-test";
+
+/** Build a tool call result for the router (classify_intent tool) */
+function routerResult(intent: "direct" | "single_agent" | "team", agentId?: string) {
+  return {
+    content: "",
+    inputTokens: 10,
+    outputTokens: 10,
+    toolCalls: [{ name: "classify_intent", input: { intent, agentId, reasoning: "test" } }],
+  };
+}
+
+/** Build a tool call result for the review step (submit_review tool) */
+function reviewResult(verdict: "approve" | "revise" | "ask_user" = "approve", extras: Record<string, unknown> = {}) {
+  return {
+    content: "",
+    inputTokens: 10,
+    outputTokens: 10,
+    toolCalls: [{ name: "submit_review", input: { verdict, ...extras } }],
+  };
+}
 
 /** Collect all events from the orchestrator into an array */
 async function collectEvents(
@@ -17,14 +44,22 @@ async function collectEvents(
   return events;
 }
 
+function makeOrchestrator(options?: Parameters<typeof createMockAgentExecution>[0]) {
+  return createOrchestrator({
+    agentExecution: createMockAgentExecution(options),
+    team: contentTeam,
+    directAnswerPrompt,
+    conversation: createMockConversation(),
+    contextProfile: createMockContextProfile(),
+    session: createMockSession(),
+    memory: createMockMemory(),
+  });
+}
+
 describe("orchestrator — direct intent", () => {
   it("streams a direct answer with team lead attribution", async () => {
     const mock = createMockAgentExecution({
-      executeAgent: async () => ({
-        content: JSON.stringify({ intent: "direct", reasoning: "simple question" }),
-        inputTokens: 10,
-        outputTokens: 10,
-      }),
+      executeAgent: async () => routerResult("direct"),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Hello " };
         yield { type: "text" as const, content: "there!" };
@@ -37,8 +72,10 @@ describe("orchestrator — direct intent", () => {
       directAnswerPrompt,
       conversation: createMockConversation(),
       contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
     });
-    const events = await collectEvents(orchestrator.handleMessage("Hi!", "conv-1", TEST_USER_ID));
+    const events = await collectEvents(orchestrator.handleMessage("Hi!", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     expect(events[0]).toEqual({ type: "status", content: "Thinking..." });
     expect(events[1]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
@@ -52,14 +89,15 @@ describe("orchestrator — direct intent", () => {
 describe("orchestrator — single_agent intent", () => {
   it("routes to the specified agent, reviews, then synthesizes via team lead", async () => {
     let streamCallCount = 0;
+    let executeCallCount = 0;
     const mock = createMockAgentExecution({
-      // executeAgent handles both: intent routing AND review verdict
-      executeAgent: async () => ({
-        // Intent routing returns single_agent; review returns approve (parseReviewVerdict defaults to approve on non-verdict JSON)
-        content: JSON.stringify({ intent: "single_agent", agentId: "reviewer", reasoning: "proofreading" }),
-        inputTokens: 10,
-        outputTokens: 10,
-      }),
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router, call 2 = review
+        return executeCallCount === 1
+          ? routerResult("single_agent", "reviewer")
+          : reviewResult("approve");
+      },
       streamAgent: async function* () {
         streamCallCount++;
         if (streamCallCount === 1) yield { type: "text" as const, content: "Reviewed!" };        // specialist output
@@ -73,8 +111,10 @@ describe("orchestrator — single_agent intent", () => {
       directAnswerPrompt,
       conversation: createMockConversation(),
       contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
     });
-    const events = await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID));
+    const events = await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     // Specialist (Casey) runs first
     const agentStarts = events.filter((e) => e.type === "agent_start");
@@ -94,13 +134,12 @@ describe("orchestrator — single_agent intent", () => {
 describe("orchestrator — team intent", () => {
   it("executes all three agents sequentially, then team lead reviews and synthesizes", async () => {
     let streamCallCount = 0;
+    let executeCallCount = 0;
     const mock = createMockAgentExecution({
-      executeAgent: async () => ({
-        // Intent routing + review verdict (defaults to approve)
-        content: JSON.stringify({ intent: "team", reasoning: "complex" }),
-        inputTokens: 10,
-        outputTokens: 10,
-      }),
+      executeAgent: async () => {
+        executeCallCount++;
+        return executeCallCount === 1 ? routerResult("team") : reviewResult("approve");
+      },
       streamAgent: async function* () {
         streamCallCount++;
         if (streamCallCount === 1) yield { type: "text" as const, content: "Research output" };
@@ -116,8 +155,10 @@ describe("orchestrator — team intent", () => {
       directAnswerPrompt,
       conversation: createMockConversation(),
       contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
     });
-    const events = await collectEvents(orchestrator.handleMessage("Write a blog post", "conv-1", TEST_USER_ID));
+    const events = await collectEvents(orchestrator.handleMessage("Write a blog post", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     const agentStarts = events.filter((e) => e.type === "agent_start");
     // 3 specialists + 1 team lead synthesis = 4
@@ -137,12 +178,12 @@ describe("orchestrator — team intent", () => {
     const capturedMessages: Array<{ model?: string; userContent: string }> = [];
     let streamCallCount = 0;
 
+    let executeCallCount2 = 0;
     const mock = createMockAgentExecution({
-      executeAgent: async () => ({
-        content: JSON.stringify({ intent: "team", reasoning: "complex" }),
-        inputTokens: 10,
-        outputTokens: 10,
-      }),
+      executeAgent: async () => {
+        executeCallCount2++;
+        return executeCallCount2 === 1 ? routerResult("team") : reviewResult("approve");
+      },
       streamAgent: async function* (config, messages) {
         streamCallCount++;
         capturedMessages.push({
@@ -161,8 +202,10 @@ describe("orchestrator — team intent", () => {
       directAnswerPrompt,
       conversation: createMockConversation(),
       contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
     });
-    await collectEvents(orchestrator.handleMessage("Write about dogs", "conv-1", TEST_USER_ID));
+    await collectEvents(orchestrator.handleMessage("Write about dogs", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     expect(capturedMessages[0].userContent).toBe("Write about dogs");
     expect(capturedMessages[1].userContent).toContain("Write about dogs");
@@ -177,11 +220,7 @@ describe("orchestrator — message persistence", () => {
   it("saves user and agent messages to the conversation module", async () => {
     const mockConversation = createMockConversation();
     const mock = createMockAgentExecution({
-      executeAgent: async () => ({
-        content: JSON.stringify({ intent: "direct", reasoning: "simple" }),
-        inputTokens: 10,
-        outputTokens: 10,
-      }),
+      executeAgent: async () => routerResult("direct"),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Response text" };
       },
@@ -193,8 +232,10 @@ describe("orchestrator — message persistence", () => {
       directAnswerPrompt,
       conversation: mockConversation,
       contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
     });
-    await collectEvents(orchestrator.handleMessage("Hello", "conv-1", TEST_USER_ID));
+    await collectEvents(orchestrator.handleMessage("Hello", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     const messages = await mockConversation.getMessages("conv-1");
     expect(messages).toHaveLength(2); // user + assistant
@@ -207,11 +248,7 @@ describe("orchestrator — message persistence", () => {
   it("sets conversation title from first message", async () => {
     const mockConversation = createMockConversation();
     const mock = createMockAgentExecution({
-      executeAgent: async () => ({
-        content: JSON.stringify({ intent: "direct", reasoning: "simple" }),
-        inputTokens: 10,
-        outputTokens: 10,
-      }),
+      executeAgent: async () => routerResult("direct"),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Ok" };
       },
@@ -223,8 +260,10 @@ describe("orchestrator — message persistence", () => {
       directAnswerPrompt,
       conversation: mockConversation,
       contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
     });
-    await collectEvents(orchestrator.handleMessage("Hello world", "conv-1", TEST_USER_ID));
+    await collectEvents(orchestrator.handleMessage("Hello world", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     const conv = await mockConversation.get("conv-1");
     expect(conv?.title).toBe("Hello world");
@@ -234,11 +273,7 @@ describe("orchestrator — message persistence", () => {
 describe("orchestrator — error handling", () => {
   it("emits error event if an agent stream fails", async () => {
     const mock = createMockAgentExecution({
-      executeAgent: async () => ({
-        content: JSON.stringify({ intent: "direct", reasoning: "test" }),
-        inputTokens: 10,
-        outputTokens: 10,
-      }),
+      executeAgent: async () => routerResult("direct"),
       streamAgent: async function* () {
         throw new Error("Stream exploded");
       },
@@ -250,11 +285,91 @@ describe("orchestrator — error handling", () => {
       directAnswerPrompt,
       conversation: createMockConversation(),
       contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
     });
-    const events = await collectEvents(orchestrator.handleMessage("Hello", "conv-1", TEST_USER_ID));
+    const events = await collectEvents(orchestrator.handleMessage("Hello", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     const errorEvent = events.find((e) => e.type === "error");
     expect(errorEvent).toBeDefined();
     expect(events[events.length - 1]).toEqual({ type: "done" });
+  });
+});
+
+describe("orchestrator — memory events", () => {
+  it("emits memory_saved event for high confidence user_explicit memories", async () => {
+    const mockMemory = createMockMemory();
+    const savedMemories: string[] = [];
+    const originalSave = mockMemory.saveMemory;
+    mockMemory.saveMemory = async (input) => {
+      savedMemories.push(input.content);
+      return originalSave(input);
+    };
+
+    let callCount = 0;
+    const mockWithMemory = createMockAgentExecution({
+      executeAgent: async () => {
+        callCount++;
+        return callCount === 1
+          ? routerResult("single_agent", "reviewer")
+          : reviewResult("approve", {
+              memories: [{ type: "lesson", content: "Always use formal tone", confidence: "high", source: "user_explicit" }],
+            });
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Done!" };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mockWithMemory,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: mockMemory,
+    });
+    const events = await collectEvents(
+      orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID)
+    );
+
+    const memorySavedEvent = events.find((e) => e.type === "memory_saved");
+    expect(memorySavedEvent).toBeDefined();
+    expect(memorySavedEvent).toMatchObject({ type: "memory_saved", memoryType: "lesson" });
+  });
+
+  it("emits memory_suggestion event for system_detected memories", async () => {
+    let callCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        callCount++;
+        return callCount === 1
+          ? routerResult("single_agent", "reviewer")
+          : reviewResult("approve", {
+              memories: [{ type: "habit", content: "User prefers shorter responses", confidence: "medium", source: "system_detected" }],
+            });
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Done!" };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+    });
+    const events = await collectEvents(
+      orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID)
+    );
+
+    const suggestionEvent = events.find((e) => e.type === "memory_suggestion");
+    expect(suggestionEvent).toBeDefined();
+    expect(suggestionEvent).toMatchObject({ type: "memory_suggestion", memoryType: "habit" });
   });
 });

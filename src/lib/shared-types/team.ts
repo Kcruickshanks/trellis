@@ -17,6 +17,7 @@ export interface AgentTemplate {
   inputExamples?: string[];        // Example user messages that trigger this agent
   gotchas?: string;                // Anti-patterns and things to avoid
   isTeamLead?: boolean;            // Is this agent the team lead?
+  introduced?: boolean;            // true once the team lead has introduced this agent to the user
 }
 
 /** A team of agents with a defined execution order */

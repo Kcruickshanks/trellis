@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS agents (
   gotchas TEXT DEFAULT '',                   -- anti-patterns; Memory Lessons feed into this over time
   -- Phase 6b: team lead flag
   is_team_lead BOOLEAN DEFAULT FALSE,        -- true for the user's designated Team Lead agent
+  introduced BOOLEAN DEFAULT FALSE,          -- true once the team lead has introduced this agent to the user
   created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
   updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
 );

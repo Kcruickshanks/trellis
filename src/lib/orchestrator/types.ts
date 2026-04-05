@@ -9,6 +9,9 @@ export interface RouteDecision {
   intent: "direct" | "single_agent" | "team";
   agentId?: string;
   reasoning: string;
+  /** Token usage from the routing LLM call, if available */
+  inputTokens?: number;
+  outputTokens?: number;
 }
 
 /** What the prompt assembler builds for each agent call */
@@ -32,7 +35,9 @@ export type OrchestratorEvent =
   | { type: "text"; content: string }
   | { type: "agent_done"; agent: string }
   | { type: "done" }
-  | { type: "error"; content: string };
+  | { type: "error"; content: string }
+  | { type: "memory_saved"; content: string; memoryType: string }
+  | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string };
 
 /** The orchestrator module interface */
 export interface OrchestratorModule {
@@ -40,5 +45,6 @@ export interface OrchestratorModule {
     message: string,
     conversationId: string,
     userId: string,
+    sessionId: string,
   ) => AsyncIterable<OrchestratorEvent>;
 }

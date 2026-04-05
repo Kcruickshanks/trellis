@@ -1,0 +1,256 @@
+import type { Database } from "../../db";
+import type { EmbeddingModule } from "../../embedding/types";
+import type { MemoryModule } from "../types";
+
+export const MOCK_VECTOR = new Array(1024).fill(0.1);
+
+/** A mock EmbeddingModule that returns a fixed vector */
+export function createMockEmbedding(): EmbeddingModule & { callCount: number } {
+  let callCount = 0;
+  return {
+    get callCount() { return callCount; },
+    embed: async () => {
+      callCount++;
+      return [...MOCK_VECTOR];
+    },
+    embedBatch: async (texts) => {
+      callCount += texts.length;
+      return texts.map(() => [...MOCK_VECTOR]);
+    },
+  };
+}
+
+interface MemoryRow {
+  id: string;
+  user_id: string;
+  agent_id: string | null;
+  session_id: string | null;
+  conversation_id: string | null;
+  project_id: string | null;
+  type: string;
+  content: string;
+  context_qualifier: string | null;
+  source: string;
+  source_message: string | null;
+  confidence: string;
+  status: string;
+  superseded_by: string | null;
+  pinned: boolean;
+  access_count: number;
+  last_accessed_at: string | null;
+  embedding: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+let idCounter = 0;
+
+export function makeMemoryRow(overrides: Partial<MemoryRow> = {}): MemoryRow {
+  return {
+    id: `mem-${++idCounter}`,
+    user_id: "user-1",
+    agent_id: null,
+    session_id: null,
+    conversation_id: null,
+    project_id: null,
+    type: "lesson",
+    content: "test memory content",
+    context_qualifier: null,
+    source: "user_explicit",
+    source_message: null,
+    confidence: "high",
+    status: "confirmed",
+    superseded_by: null,
+    pinned: false,
+    access_count: 0,
+    last_accessed_at: null,
+    embedding: JSON.stringify(new Array(1024).fill(0.1)),
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
+  db: Database;
+  memories: MemoryRow[];
+  rpcCalls: Array<{ fn: string; args: Record<string, unknown> }>;
+} {
+  const memories = [...initialMemories];
+  const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+
+  const db = {
+    from: (table: string) => {
+      if (table !== "memories") throw new Error(`Unexpected table: ${table}`);
+
+      return {
+        select: (_cols?: string) => ({
+          eq: (_col: string, val: string) => ({
+            maybeSingle: async () => {
+              const found = memories.find((m) => m.id === val);
+              return { data: found ?? null, error: null };
+            },
+            order: (_col2: string, _opts?: unknown) => ({
+              range: async (from: number, to: number) => {
+                const filtered = memories.filter((m) => m.user_id === val);
+                return { data: filtered.slice(from, to + 1), error: null };
+              },
+              // Also support direct then for non-range queries
+              then: (cb: (r: { data: MemoryRow[]; error: null }) => void) => {
+                return Promise.resolve({ data: memories.filter((m) => m.user_id === val), error: null }).then(cb);
+              },
+            }),
+          }),
+        }),
+        insert: (data: Partial<MemoryRow>) => ({
+          select: (_cols?: string) => ({
+            single: async () => {
+              const row = makeMemoryRow({ ...data, id: `mem-${++idCounter}` });
+              memories.push(row);
+              return { data: row, error: null };
+            },
+          }),
+        }),
+        update: (data: Partial<MemoryRow>) => ({
+          eq: (_col: string, val: string) => {
+            const idx = memories.findIndex((m) => m.id === val);
+            if (idx !== -1) memories[idx] = { ...memories[idx], ...data };
+            return {
+              select: (_cols?: string) => ({
+                single: async () => ({
+                  data: memories.find((m) => m.id === val) ?? null,
+                  error: null,
+                }),
+              }),
+              then: (cb: (r: { data: null; error: null }) => void) =>
+                Promise.resolve({ data: null, error: null }).then(cb),
+            };
+          },
+        }),
+        delete: () => ({
+          eq: (_col: string, val: string) => {
+            const idx = memories.findIndex((m) => m.id === val);
+            if (idx !== -1) memories.splice(idx, 1);
+            return Promise.resolve({ data: null, error: null });
+          },
+        }),
+      };
+    },
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      rpcCalls.push({ fn, args });
+      if (fn === "hybrid_memory_search") {
+        // Return matching memories with mock scores
+        const results = memories
+          .filter((m) => m.user_id === args.p_user_id && m.status !== 'dismissed' && m.status !== 'superseded')
+          .slice(0, (args.p_limit as number) ?? 20)
+          .map((m, i) => ({
+            ...m,
+            semantic_rank: i + 1,
+            keyword_rank: i + 1,
+            rrf_score: 1.0 / (60 + i + 1),
+          }));
+        return { data: results, error: null };
+      }
+      if (fn === "increment_memory_access") {
+        const ids = args.p_ids as string[];
+        ids.forEach((id) => {
+          const m = memories.find((m) => m.id === id);
+          if (m) {
+            m.access_count++;
+            m.last_accessed_at = new Date().toISOString();
+          }
+        });
+      }
+      return { data: null, error: null };
+    },
+  } as unknown as Database;
+
+  return { db, memories, rpcCalls };
+}
+
+/** A minimal mock MemoryModule for use in orchestrator tests */
+export function createMockMemoryModule(): MemoryModule {
+  const stored: ReturnType<typeof makeMemoryRow>[] = [];
+  return {
+    saveMemory: async (input) => {
+      const row = makeMemoryRow({
+        user_id: input.userId,
+        type: input.type,
+        content: input.content,
+        source: input.source,
+        confidence: input.confidence,
+        status: input.status ?? 'confirmed',
+      });
+      stored.push(row);
+      return {
+        id: row.id,
+        userId: row.user_id,
+        agentId: null,
+        sessionId: null,
+        conversationId: null,
+        projectId: null,
+        type: row.type as 'lesson',
+        content: row.content,
+        contextQualifier: null,
+        source: row.source as 'user_explicit',
+        sourceMessage: null,
+        confidence: row.confidence as 'high',
+        status: row.status as 'confirmed',
+        supersededBy: null,
+        pinned: false,
+        accessCount: 0,
+        lastAccessedAt: null,
+        createdAt: new Date(row.created_at),
+        updatedAt: new Date(row.updated_at),
+      };
+    },
+    getRelevantMemories: async () => [],
+    confirmMemory: async () => {},
+    dismissMemory: async () => {},
+    supersedeMemory: async (_id, content) => ({
+      id: `mem-new`,
+      userId: "user-1",
+      agentId: null,
+      sessionId: null,
+      conversationId: null,
+      projectId: null,
+      type: "lesson" as const,
+      content,
+      contextQualifier: null,
+      source: "user_explicit" as const,
+      sourceMessage: null,
+      confidence: "high" as const,
+      status: "confirmed" as const,
+      supersededBy: null,
+      pinned: false,
+      accessCount: 0,
+      lastAccessedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }),
+    listMemories: async () => [],
+    updateMemory: async (_id, content) => ({
+      id: "mem-1",
+      userId: "user-1",
+      agentId: null,
+      sessionId: null,
+      conversationId: null,
+      projectId: null,
+      type: "lesson" as const,
+      content,
+      contextQualifier: null,
+      source: "user_explicit" as const,
+      sourceMessage: null,
+      confidence: "high" as const,
+      status: "confirmed" as const,
+      supersededBy: null,
+      pinned: false,
+      accessCount: 0,
+      lastAccessedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }),
+    deleteMemory: async () => {},
+    pinMemory: async () => {},
+  };
+}

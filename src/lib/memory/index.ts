@@ -1,0 +1,275 @@
+import type { Database } from "../db";
+import type { EmbeddingModule } from "../embedding/types";
+import type {
+  Memory,
+  MemoryModule,
+  MemorySource,
+  MemoryStatus,
+  MemoryType,
+  NewMemory,
+  ScoredMemory,
+  ListOptions,
+  RetrievalOptions,
+} from "./types";
+
+interface MemoryRow {
+  id: string;
+  user_id: string;
+  agent_id: string | null;
+  session_id: string | null;
+  conversation_id: string | null;
+  project_id: string | null;
+  type: string;
+  content: string;
+  context_qualifier: string | null;
+  source: string;
+  source_message: string | null;
+  confidence: string;
+  status: string;
+  superseded_by: string | null;
+  pinned: boolean;
+  access_count: number;
+  last_accessed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface SearchRow extends MemoryRow {
+  semantic_rank: number | null;
+  keyword_rank: number | null;
+  rrf_score: number;
+}
+
+function rowToMemory(row: MemoryRow): Memory {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    agentId: row.agent_id,
+    sessionId: row.session_id,
+    conversationId: row.conversation_id,
+    projectId: row.project_id,
+    type: row.type as MemoryType,
+    content: row.content,
+    contextQualifier: row.context_qualifier,
+    source: row.source as MemorySource,
+    sourceMessage: row.source_message,
+    confidence: row.confidence as 'high' | 'medium',
+    status: row.status as MemoryStatus,
+    supersededBy: row.superseded_by,
+    pinned: row.pinned,
+    accessCount: row.access_count,
+    lastAccessedAt: row.last_accessed_at ? new Date(row.last_accessed_at) : null,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
+}
+
+/**
+ * R4: Multi-factor relevance ranking
+ * finalScore = rrfScore * 0.5 + recencyWeight * 0.25 + importanceWeight * 0.25
+ */
+function computeFinalScore(
+  rrfScore: number,
+  lastAccessedAt: Date | null,
+  accessCount: number,
+  pinned: boolean,
+  maxAccessCount: number,
+): number {
+  const now = Date.now();
+  const lastAccess = lastAccessedAt?.getTime() ?? now;
+  const daysSince = (now - lastAccess) / (1000 * 60 * 60 * 24);
+  const recencyWeight = Math.max(0, 1.0 - daysSince / 180);
+  const importanceWeight = pinned ? 1.0 : (maxAccessCount > 0 ? accessCount / maxAccessCount : 0);
+  return rrfScore * 0.5 + recencyWeight * 0.25 + importanceWeight * 0.25;
+}
+
+export function createMemoryModule(db: Database, embedding: EmbeddingModule): MemoryModule {
+  async function saveMemory(input: NewMemory): Promise<Memory> {
+    const vector = await embedding.embed(input.content);
+
+    const { data, error } = await db
+      .from('memories')
+      .insert({
+        user_id: input.userId,
+        agent_id: input.agentId ?? null,
+        session_id: input.sessionId ?? null,
+        conversation_id: input.conversationId ?? null,
+        project_id: input.projectId ?? null,
+        type: input.type,
+        content: input.content,
+        context_qualifier: input.contextQualifier ?? null,
+        source: input.source,
+        source_message: input.sourceMessage ?? null,
+        confidence: input.confidence,
+        status: input.status ?? 'confirmed',
+        embedding: JSON.stringify(vector),
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Failed to save memory: ${error?.message}`);
+    }
+
+    return rowToMemory(data as MemoryRow);
+  }
+
+  async function getRelevantMemories(
+    userId: string,
+    query: string,
+    opts: RetrievalOptions = {},
+  ): Promise<ScoredMemory[]> {
+    const { agentId, types, limit = 15 } = opts;
+
+    const queryVector = await embedding.embed(query);
+
+    const { data, error } = await db.rpc('hybrid_memory_search', {
+      p_user_id: userId,
+      p_query_embedding: JSON.stringify(queryVector),
+      p_query_text: query,
+      p_limit: limit,
+      p_agent_id: agentId ?? null,
+      p_types: types ?? null,
+    });
+
+    if (error) {
+      console.warn("Memory search error:", error.message);
+      return [];
+    }
+
+    const rows = (data ?? []) as SearchRow[];
+    const maxAccessCount = Math.max(...rows.map((r) => r.access_count), 1);
+
+    const scored: ScoredMemory[] = rows.map((row) => {
+      const memory = rowToMemory(row);
+      const finalScore = computeFinalScore(
+        row.rrf_score,
+        memory.lastAccessedAt,
+        memory.accessCount,
+        memory.pinned,
+        maxAccessCount,
+      );
+      return {
+        ...memory,
+        semanticRank: row.semantic_rank,
+        keywordRank: row.keyword_rank,
+        rrfScore: row.rrf_score,
+        finalScore,
+      };
+    });
+
+    // Sort by finalScore descending
+    scored.sort((a, b) => b.finalScore - a.finalScore);
+
+    // Fire-and-forget: increment access counts
+    if (scored.length > 0) {
+      void db.rpc('increment_memory_access', { p_ids: scored.map((m) => m.id) });
+    }
+
+    return scored;
+  }
+
+  async function confirmMemory(id: string): Promise<void> {
+    await db.from('memories').update({ status: 'confirmed' }).eq('id', id);
+  }
+
+  async function dismissMemory(id: string): Promise<void> {
+    await db.from('memories').update({ status: 'dismissed' }).eq('id', id);
+  }
+
+  async function supersedeMemory(id: string, newContent: string): Promise<Memory> {
+    // Load existing memory to copy its metadata
+    const { data: existing } = await db
+      .from('memories')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (!existing) {
+      throw new Error(`Memory ${id} not found`);
+    }
+
+    const old = rowToMemory(existing as MemoryRow);
+
+    // Create new memory with same metadata but new content
+    const newMemory = await saveMemory({
+      userId: old.userId,
+      agentId: old.agentId ?? undefined,
+      sessionId: old.sessionId ?? undefined,
+      conversationId: old.conversationId ?? undefined,
+      type: old.type,
+      content: newContent,
+      contextQualifier: old.contextQualifier ?? undefined,
+      source: old.source,
+      confidence: old.confidence,
+      status: 'confirmed',
+    });
+
+    // Mark old as superseded
+    await db
+      .from('memories')
+      .update({ status: 'superseded', superseded_by: newMemory.id })
+      .eq('id', id);
+
+    return newMemory;
+  }
+
+  async function listMemories(userId: string, opts: ListOptions = {}): Promise<Memory[]> {
+    const { type, status, agentId, limit = 50, offset = 0 } = opts;
+
+    let query = db
+      .from('memories')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (type) query = (query as unknown as { eq: (...args: unknown[]) => typeof query }).eq('type', type) as typeof query;
+    if (status) query = (query as unknown as { eq: (...args: unknown[]) => typeof query }).eq('status', status) as typeof query;
+    if (agentId) query = (query as unknown as { eq: (...args: unknown[]) => typeof query }).eq('agent_id', agentId) as typeof query;
+
+    const { data } = await (query as unknown as { range: (a: number, b: number) => Promise<{ data: MemoryRow[] | null }> }).range(offset, offset + limit - 1);
+
+    return (data ?? []).map(rowToMemory);
+  }
+
+  async function updateMemory(id: string, content: string): Promise<Memory> {
+    const vector = await embedding.embed(content);
+
+    const { data, error } = await db
+      .from('memories')
+      .update({
+        content,
+        embedding: JSON.stringify(vector),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Failed to update memory: ${error?.message}`);
+    }
+
+    return rowToMemory(data as MemoryRow);
+  }
+
+  async function deleteMemory(id: string): Promise<void> {
+    await db.from('memories').delete().eq('id', id);
+  }
+
+  async function pinMemory(id: string, pinned: boolean): Promise<void> {
+    await db.from('memories').update({ pinned }).eq('id', id);
+  }
+
+  return {
+    saveMemory,
+    getRelevantMemories,
+    confirmMemory,
+    dismissMemory,
+    supersedeMemory,
+    listMemories,
+    updateMemory,
+    deleteMemory,
+    pinMemory,
+  };
+}

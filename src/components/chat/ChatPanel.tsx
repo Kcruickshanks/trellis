@@ -34,6 +34,10 @@ interface Message {
   agent?: string;
   agentRole?: string;
   collapsed?: boolean;
+  isMemoryBadge?: boolean;
+  isMemorySuggestion?: boolean;
+  memoryType?: string;
+  memoryId?: string;
 }
 
 interface ChatPanelProps {
@@ -64,10 +68,15 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   // Track conversation IDs created by the current send to skip the loadMessages effect
   // (avoids wiping in-flight streaming data when the conversationId prop changes mid-stream)
   const justCreatedConvRef = useRef<string | null>(null);
+  // Ref guard prevents the intro message from firing more than once (React Strict Mode double-invoke)
+  const introSentRef = useRef(false);
+  // Stable ref to handleSend — avoids stale closure in the intro useEffect
+  const handleSendRef = useRef<((content: string) => Promise<void>) | null>(null);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollAreaRef.current;
@@ -83,6 +92,19 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
   useEffect(() => {
     scrollToBottom();
   }, [messages, scrollToBottom]);
+
+  // Fire sendBeacon on tab close to mark session as completed
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (!activeSessionId) return;
+      navigator.sendBeacon(
+        "/api/session/end",
+        JSON.stringify({ sessionId: activeSessionId }),
+      );
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [activeSessionId]);
 
   // Load existing messages when conversationId changes.
   // Skip when the conversation was just created by the current send (streaming is in-flight).
@@ -106,13 +128,15 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
         if (res.ok) {
           const data = await res.json();
           setMessages(
-            data.messages.map((m: ApiMessage) => ({
-              id: m.id,
-              role: m.role as "user" | "assistant",
-              content: m.content,
-              agent: m.agentName ?? undefined,
-              agentRole: m.agentRole ?? undefined,
-            })),
+            data.messages
+              .filter((m: ApiMessage) => !(m.role === "user" && m.content.startsWith("[SYSTEM:")))
+              .map((m: ApiMessage) => ({
+                id: m.id,
+                role: m.role as "user" | "assistant",
+                content: m.content,
+                agent: m.agentName ?? undefined,
+                agentRole: m.agentRole ?? undefined,
+              })),
           );
         }
       } catch {
@@ -131,7 +155,9 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
         content,
       };
 
-      setMessages((prev) => [...prev, userMessage]);
+      if (!content.startsWith("[SYSTEM:")) {
+        setMessages((prev) => [...prev, userMessage]);
+      }
       setIsLoading(true);
       setHasStartedResponse(false);
 
@@ -202,7 +228,32 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
             if (json.type === "conversation_id") {
               justCreatedConvRef.current = json.id as string;
               onConversationCreated(json.id as string);
-            } else if (json.type === "status" && json.agent) {
+            } else if (json.type === "session_id") {
+              setActiveSessionId(json.id as string);
+            } else if (json.type === "memory_saved") {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: uuid(),
+                  role: "status",
+                  content: json.content as string,
+                  isMemoryBadge: true,
+                  memoryType: json.memoryType as string,
+                },
+              ]);
+            } else if (json.type === "memory_suggestion") {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: uuid(),
+                  role: "status",
+                  content: json.content as string,
+                  isMemorySuggestion: true,
+                  memoryType: json.memoryType as string,
+                  memoryId: json.memoryId as string,
+                },
+              ]);
+            } else if (json.type === "status") {
               setHasStartedResponse(true);
               setMessages((prev) => [
                 ...prev,
@@ -285,6 +336,48 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
     [conversationId, anonymousId, onConversationCreated],
   );
 
+  // Keep the ref in sync so the intro effect always calls the latest handleSend
+  handleSendRef.current = handleSend;
+
+  // DB-driven intro: check for un-introduced agents once on mount.
+  // Immune to URL params, back navigation, and React Strict Mode — the DB flag
+  // ensures the intro fires exactly once per agent.
+  useEffect(() => {
+    if (!anonymousId || introSentRef.current) return;
+
+    async function checkForNewAgents() {
+      try {
+        const res = await fetch("/api/team", {
+          headers: { "X-Anonymous-Id": anonymousId },
+        });
+        if (!res.ok) return;
+        const data = await res.json() as { team?: { agents?: Array<{ id: string; introduced: boolean; isTeamLead: boolean }> } };
+        const unintroduced = data.team?.agents?.find(
+          (a) => !a.introduced && !a.isTeamLead,
+        );
+        if (!unintroduced) return;
+
+        introSentRef.current = true;
+        handleSendRef.current?.(
+          `[SYSTEM: A new teammate was just added to the team (agent ID: ${unintroduced.id}). Introduce them to the user — mention their name, role, and what they can help with. Keep it warm and brief, 2-3 sentences max.]`,
+        );
+        // Mark as introduced so this doesn't fire again
+        await fetch(`/api/team/introduce/${unintroduced.id}`, {
+          method: "POST",
+          headers: { "X-Anonymous-Id": anonymousId },
+        });
+      } catch {
+        // Non-critical — skip intro silently
+      }
+    }
+
+    const timer = setTimeout(checkForNewAgents, 500);
+    return () => {
+      clearTimeout(timer);
+      introSentRef.current = false;
+    };
+  }, [anonymousId]);
+
   return (
     <div className="flex flex-col h-full">
       <div ref={scrollAreaRef} className="flex-1 overflow-y-auto px-4 py-6">
@@ -302,7 +395,79 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
 
           {messages.map((msg) => (
             <div key={msg.id}>
-              {msg.role === "status" ? (
+              {msg.role === "status" && msg.isMemoryBadge ? (
+                // Memory saved badge — sage pill with undo button
+                <div className="flex items-center gap-2 py-1 pl-1">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#A3B18A]/20 text-[#1B4332] text-xs font-medium">
+                    <span>✓</span>
+                    <span>Remembered: &ldquo;{msg.content}&rdquo;</span>
+                    {msg.memoryId && (
+                      <button
+                        onClick={() => {
+                          fetch("/api/memories", {
+                            method: "DELETE",
+                            headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+                            body: JSON.stringify({ memoryId: msg.memoryId }),
+                          }).catch(() => {});
+                          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+                        }}
+                        className="ml-1 text-[#7D7168] hover:text-text-primary underline font-normal"
+                      >
+                        Undo
+                      </button>
+                    )}
+                  </span>
+                </div>
+              ) : msg.role === "status" && msg.isMemorySuggestion ? (
+                // Memory suggestion prompt — inline accept/dismiss
+                <div className="flex items-start gap-2 py-1 pl-1">
+                  <div className="flex-1 bg-[#F5F0E8] border border-[#E8E4DF] rounded-xl px-3 py-2 text-sm">
+                    <span className="text-text-secondary text-xs font-medium uppercase tracking-wide mr-2">
+                      {msg.memoryType}
+                    </span>
+                    <span className="text-text-primary">&ldquo;{msg.content}&rdquo;</span>
+                    <div className="mt-2 flex gap-2">
+                      <button
+                        onClick={() => {
+                          if (!msg.memoryId) return;
+                          fetch("/api/memories", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+                            body: JSON.stringify({ memoryId: msg.memoryId, action: "confirm" }),
+                          }).catch(() => {});
+                          setMessages((prev) =>
+                            prev.map((m) =>
+                              m.id === msg.id
+                                ? { ...m, isMemorySuggestion: false, isMemoryBadge: true }
+                                : m,
+                            ),
+                          );
+                        }}
+                        className="text-xs px-2.5 py-1 rounded-lg bg-[#1B4332] text-white font-medium hover:bg-[#1B4332]/90 transition-colors"
+                        style={{ transitionDuration: "var(--duration-micro)" }}
+                      >
+                        Yes, remember this
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (msg.memoryId) {
+                            fetch("/api/memories", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+                              body: JSON.stringify({ memoryId: msg.memoryId, action: "dismiss" }),
+                            }).catch(() => {});
+                          }
+                          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+                        }}
+                        className="text-xs px-2.5 py-1 rounded-lg text-text-secondary hover:text-text-primary transition-colors"
+                        style={{ transitionDuration: "var(--duration-micro)" }}
+                      >
+                        Not really
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : msg.role === "status" ? (
                 <p className="text-sm italic text-text-secondary py-1 pl-1">
                   {msg.content}
                 </p>
@@ -390,10 +555,11 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                           const contextParam = lastUserMsg
                             ? `&context=${encodeURIComponent(lastUserMsg.content.slice(0, 200))}`
                             : "";
+                          const sourceParam = conversationId ? `&sourceConversation=${conversationId}` : "";
                           return (
                             <div className="mt-3 pt-3 border-t border-border-subtle">
                               <Link
-                                href={`/interview?from=chat${conversationId ? `&returnTo=${conversationId}` : ""}${contextParam}`}
+                                href={`/interview?from=chat${conversationId ? `&returnTo=${conversationId}` : ""}${sourceParam}${contextParam}`}
                                 className="inline-flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
                                 style={{ transitionDuration: "var(--duration-micro)" }}
                               >

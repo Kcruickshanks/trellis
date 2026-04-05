@@ -18,10 +18,13 @@ export default function InterviewPage() {
   const isTeamLeadInterview = interviewType === "team_lead";
   // Context from chat (when user clicked "Create a new teammate" button) — pre-fills the interview
   const chatContext = searchParams.get("context") ?? "";
+  // Full conversation ID to load complete history from
+  const sourceConversationId = searchParams.get("sourceConversation") ?? "";
   // If the user came from a specific conversation, return them to it after agent creation
   const returnToConversation = searchParams.get("returnTo") ?? "";
 
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [chatHistory, setChatHistory] = useState("");
   const [isStarting, setIsStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [cardData, setCardData] = useState<Partial<CardUpdateData>>({});
@@ -43,18 +46,21 @@ export default function InterviewPage() {
         "Content-Type": "application/json",
         "X-Anonymous-Id": anonymousId,
       },
-      body: JSON.stringify({ type: interviewType }),
+      body: JSON.stringify({ type: interviewType, sourceConversationId: sourceConversationId || undefined }),
     })
       .then(async (res) => {
         if (!res.ok) {
           const text = await res.text();
           throw new Error(`Server error ${res.status}: ${text.slice(0, 100)}`);
         }
-        return res.json() as Promise<{ sessionId?: string }>;
+        return res.json() as Promise<{ sessionId?: string; chatHistory?: string }>;
       })
       .then((data) => {
         if (data.sessionId) {
           setSessionId(data.sessionId);
+        }
+        if (data.chatHistory) {
+          setChatHistory(data.chatHistory);
         }
       })
       .catch((error) => {
@@ -146,6 +152,7 @@ export default function InterviewPage() {
               anonymousId={anonymousId}
               teamLeadName={teamLeadName}
               chatContext={chatContext}
+              chatHistory={chatHistory}
               onCardUpdate={handleCardUpdate}
               onPhaseChange={handlePhaseChange}
               onFinalized={handleFinalized}

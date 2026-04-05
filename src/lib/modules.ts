@@ -5,6 +5,9 @@ import { createTeamModule } from "./team";
 import { createConversationModule } from "./conversation";
 import { createAgentManagementModule } from "./agent-management";
 import { createContextProfileModule } from "./context-profile";
+import { createEmbeddingModule } from "./embedding";
+import { createSessionModule } from "./session";
+import { createMemoryModule } from "./memory";
 import { createOrchestrator } from "./orchestrator";
 import { buildDirectAnswerPrompt } from "./templates/content-team";
 import type { TeamTemplate } from "./shared-types/team";
@@ -15,16 +18,27 @@ const agentExecution = createAgentExecutionModule();
 const userModule = createUserModule(db);
 const teamModule = createTeamModule(db);
 const conversationModule = createConversationModule(db);
-const agentManagementModule = createAgentManagementModule(db);
+const agentManagementModule = createAgentManagementModule(db, agentExecution);
 const contextProfileModule = createContextProfileModule(db);
+const embeddingModule = createEmbeddingModule();
+const sessionModule = createSessionModule(db);
+const memoryModule = createMemoryModule(db, embeddingModule);
 
 /**
  * Create an orchestrator for a specific team.
- * Called per-request since teams differ per user (and will differ more in Phase 6).
+ * Called per-request since teams differ per user.
  */
 function createOrchestratorForTeam(team: TeamTemplate, conversation: ConversationModule) {
   const directAnswerPrompt = buildDirectAnswerPrompt(team);
-  return createOrchestrator({ agentExecution, team, directAnswerPrompt, conversation, contextProfile: contextProfileModule });
+  return createOrchestrator({
+    agentExecution,
+    team,
+    directAnswerPrompt,
+    conversation,
+    contextProfile: contextProfileModule,
+    session: sessionModule,
+    memory: memoryModule,
+  });
 }
 
 export {
@@ -34,5 +48,7 @@ export {
   conversationModule,
   agentManagementModule,
   contextProfileModule,
+  sessionModule,
+  memoryModule,
   createOrchestratorForTeam,
 };

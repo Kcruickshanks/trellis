@@ -7,6 +7,8 @@ import type {
 } from "../../agent-execution/types";
 import type { ConversationModule } from "../../conversation/types";
 import type { ContextProfileModule, ContextSection, SectionKey, UpdateSource } from "../../context-profile/types";
+import type { SessionModule } from "../../session/types";
+import type { MemoryModule } from "../../memory/types";
 
 /**
  * Creates a mock AgentExecutionModule for testing.
@@ -74,6 +76,104 @@ export function createMockConversation(): ConversationModule {
       title = t;
     },
     deleteConversation: async () => {},
+  };
+}
+
+/** Creates a minimal mock SessionModule for orchestrator tests */
+export function createMockSession(): SessionModule {
+  return {
+    getOrCreateSession: async (userId) => ({
+      id: "session-test",
+      userId,
+      projectId: null,
+      status: "active" as const,
+      tokenInput: 0,
+      tokenOutput: 0,
+      summary: null,
+      startedAt: new Date(),
+      lastActivityAt: new Date(),
+      endedAt: null,
+    }),
+    touchSession: async () => {},
+    logTokens: async () => {},
+    endSession: async () => {},
+    getExpiredSessions: async () => [],
+    getSession: async () => null,
+  };
+}
+
+/** Creates a minimal mock MemoryModule for orchestrator tests */
+export function createMockMemory(): MemoryModule {
+  return {
+    saveMemory: async (input) => ({
+      id: "mem-test",
+      userId: input.userId,
+      agentId: null,
+      sessionId: null,
+      conversationId: null,
+      projectId: null,
+      type: input.type,
+      content: input.content,
+      contextQualifier: null,
+      source: input.source,
+      sourceMessage: null,
+      confidence: input.confidence,
+      status: input.status ?? "confirmed",
+      supersededBy: null,
+      pinned: false,
+      accessCount: 0,
+      lastAccessedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }),
+    getRelevantMemories: async () => [],
+    confirmMemory: async () => {},
+    dismissMemory: async () => {},
+    supersedeMemory: async (_id, content) => ({
+      id: "mem-new",
+      userId: "user-test",
+      agentId: null,
+      sessionId: null,
+      conversationId: null,
+      projectId: null,
+      type: "lesson" as const,
+      content,
+      contextQualifier: null,
+      source: "user_explicit" as const,
+      sourceMessage: null,
+      confidence: "high" as const,
+      status: "confirmed" as const,
+      supersededBy: null,
+      pinned: false,
+      accessCount: 0,
+      lastAccessedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }),
+    listMemories: async () => [],
+    updateMemory: async (_id, content) => ({
+      id: "mem-test",
+      userId: "user-test",
+      agentId: null,
+      sessionId: null,
+      conversationId: null,
+      projectId: null,
+      type: "lesson" as const,
+      content,
+      contextQualifier: null,
+      source: "user_explicit" as const,
+      sourceMessage: null,
+      confidence: "high" as const,
+      status: "confirmed" as const,
+      supersededBy: null,
+      pinned: false,
+      accessCount: 0,
+      lastAccessedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }),
+    deleteMemory: async () => {},
+    pinMemory: async () => {},
   };
 }
 

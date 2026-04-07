@@ -9,6 +9,12 @@ export interface RouteDecision {
   intent: "direct" | "single_agent" | "team";
   agentId?: string;
   reasoning: string;
+  /**
+   * When routing "direct" because no specialist role matches the task type,
+   * the router identifies what archetype WOULD handle this task if it existed.
+   * Used by the orchestrator to emit a code-level gap_suggestion event.
+   */
+  missingRole?: string;
   /** Token usage from the routing LLM call, if available */
   inputTokens?: number;
   outputTokens?: number;
@@ -26,6 +32,7 @@ export interface AgentOutput {
   agentName: string;
   role: string;
   content: string;
+  archetype?: string;
 }
 
 /** Events yielded by the orchestrator for streaming */
@@ -37,7 +44,15 @@ export type OrchestratorEvent =
   | { type: "done" }
   | { type: "error"; content: string }
   | { type: "memory_saved"; content: string; memoryType: string }
-  | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string };
+  | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string }
+  | { type: "tool_activity"; toolName: string; detail?: string }
+  | { type: "agent_text"; agent: string; content: string }
+  /**
+   * Code-level capability gap detection — emitted after a response when the router
+   * identified that the task needed a specialist role that doesn't exist on the team.
+   * The frontend renders this as a persistent suggestion card with a [Create teammate] button.
+   */
+  | { type: "gap_suggestion"; archetype: string };
 
 /** The orchestrator module interface */
 export interface OrchestratorModule {

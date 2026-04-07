@@ -1,4 +1,5 @@
 import type { AgentExecutionModule, ChatMessage } from "../agent-execution/types";
+import type { ToolsModule } from "../tools/types";
 import type {
   OrchestratorModule,
   OrchestratorEvent,
@@ -36,6 +37,7 @@ interface OrchestratorDeps {
   contextProfile: ContextProfileModule;
   session: SessionModule;
   memory: MemoryModule;
+  tools: ToolsModule;
 }
 
 export function createOrchestrator({
@@ -46,6 +48,7 @@ export function createOrchestrator({
   contextProfile,
   session,
   memory,
+  tools,
 }: OrchestratorDeps): OrchestratorModule {
   const router = createRouter(agentExecution, team);
 
@@ -88,18 +91,19 @@ export function createOrchestrator({
 
     const lastAgentId = conv?.lastAgentId ?? undefined;
 
-    // Build chat history for the LLM (only user + assistant)
+    // Build chat history for the LLM (only user + assistant, strip [SYSTEM: messages)
     const history: ChatMessage[] = storedMessages
       .filter((m) => m.role === "user" || m.role === "assistant")
+      .filter((m) => !(m.role === "user" && m.content.startsWith("[SYSTEM:")))
       .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
 
     // Save user message to DB
     await conversation.addMessage(conversationId, { role: "user", content: message });
 
-    // Set title on first message (truncated to 50 chars)
+    // Set title on first message (truncated to 50 chars) — fire-and-forget
     if (storedMessages.length === 0) {
       const title = message.length > 50 ? message.slice(0, 47) + "..." : message;
-      await conversation.updateTitle(conversationId, title);
+      conversation.updateTitle(conversationId, title).catch(() => {});
     }
 
     yield { type: "status", content: "Thinking..." };
@@ -124,8 +128,16 @@ export function createOrchestrator({
         yield* handleTeam(message, history, conversationId, baseSections, allSections, memoryBlock, userId, sessionId);
       }
     } catch (error) {
+      console.error("[orchestrator] handleMessage error:", error);
       const errMsg = error instanceof Error ? error.message : "Unknown error";
       yield { type: "error", content: errMsg };
+    }
+
+    // Code-level capability gap detection: if the router identified a missing role,
+    // emit a guaranteed gap suggestion regardless of which path executed.
+    // This replaces scattered prompt-level gap detection across 5 different prompts.
+    if (decision.missingRole) {
+      yield { type: "gap_suggestion", archetype: decision.missingRole };
     }
 
     yield { type: "done" };
@@ -153,6 +165,7 @@ export function createOrchestrator({
       const intentResult = await agentExecution.executeAgent(
         {
           systemPrompt: intentEnvelope.systemPrompt,
+          model: "claude-haiku-4-5-20251001", // Pre-check is a classification call — Haiku is fast and sufficient
           tools: [intentEnvelope.tool],
           toolChoice: intentEnvelope.toolChoice,
           maxTokens: 256,
@@ -177,7 +190,8 @@ export function createOrchestrator({
           }
         }
       }
-    } catch {
+    } catch (preCheckErr) {
+      console.error("[orchestrator] pre-check failed:", preCheckErr);
       // Pre-check failed — fall through to normal direct response
     }
 
@@ -185,10 +199,16 @@ export function createOrchestrator({
     const envelope = assembleDirectHandoff(directAnswerPrompt, message, history, contextSections, memoryBlock);
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
+    const directResolved = tools.resolveToolsForAgent("team_lead");
+
     let fullContent = "";
     lastStreamTruncated = false;
     for await (const chunk of agentExecution.streamAgent(
-      { systemPrompt: envelope.systemPrompt },
+      {
+        systemPrompt: envelope.systemPrompt,
+        tools: directResolved.tools.length > 0 ? directResolved.tools : undefined,
+        toolExecutor: directResolved.executor,
+      },
       envelope.messages,
     )) {
       if (chunk.type === "text") {
@@ -198,14 +218,18 @@ export function createOrchestrator({
         lastStreamTruncated = true;
       } else if (chunk.type === "usage") {
         session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
+      } else if (chunk.type === "server_tool_start") {
+        yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
+      } else if (chunk.type === "tool_call") {
+        yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
       }
     }
 
-    // Save the direct response to DB (no agent_id — it's the team lead)
-    await conversation.addMessage(conversationId, {
+    // Save the direct response to DB (no agent_id — it's the team lead) — fire-and-forget
+    conversation.addMessage(conversationId, {
       role: "assistant",
       content: fullContent,
-    });
+    }).catch(() => {});
 
     yield { type: "agent_done", agent: leadName };
   }
@@ -230,6 +254,10 @@ export function createOrchestrator({
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
+    // NOTE: Do NOT give the review/synthesis steps search tools.
+    // The review step only gets the submit_review tool (forced via toolChoice).
+    // The synthesis step's job is to PRESENT specialist output, not do its own research.
+    // Giving it web_search causes it to second-guess specialists and produce conflicting answers.
 
     // ── Review phase (non-streaming, hidden from user) ─────────────────────
     yield { type: "status", content: `${leadName} is reviewing...` };
@@ -289,6 +317,12 @@ export function createOrchestrator({
       }
     }
 
+    // ── Skip synthesis for single-agent approvals — redundant bubble ──────
+    if (specialistOutputs.length === 1 && reviewResult.verdict === "approve") {
+      yield { type: "agent_done", agent: leadName };
+      return;
+    }
+
     // ── Revision phase (one round max, non-streaming) ──────────────────────
     if (reviewResult.verdict === "revise" && reviewResult.feedback) {
       const lastOutput = specialistOutputs[specialistOutputs.length - 1];
@@ -314,11 +348,11 @@ export function createOrchestrator({
             ...lastOutput,
             content: revised.content,
           };
-          await conversation.addMessage(conversationId, {
+          conversation.addMessage(conversationId, {
             role: "assistant",
             agentId: lastAgent.id,
             content: revised.content,
-          });
+          }).catch(() => {});
         } catch {
           // Revision failed — use original output
         }
@@ -343,7 +377,7 @@ export function createOrchestrator({
           session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
         }
       }
-      await conversation.addMessage(conversationId, { role: "assistant", content: fullContent });
+      conversation.addMessage(conversationId, { role: "assistant", content: fullContent }).catch(() => {});
       yield { type: "agent_done", agent: leadName };
       return; // No synthesis — wait for user to answer
     }
@@ -374,7 +408,7 @@ export function createOrchestrator({
       }
     }
 
-    await conversation.addMessage(conversationId, { role: "assistant", content: fullContent });
+    conversation.addMessage(conversationId, { role: "assistant", content: fullContent }).catch(() => {});
     yield { type: "agent_done", agent: leadName };
   }
 
@@ -401,6 +435,8 @@ export function createOrchestrator({
     }
     const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock);
     const verb = ROLE_VERBS[agent.role] ?? "working";
+    const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
+    console.log(`[orchestrator] Agent "${agent.name}" (archetype: ${agent.archetype ?? "none"}) → ${agentResolved.tools.length} tools, executor: ${agentResolved.executor ? "yes" : "no"}`);
 
     yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
     yield { type: "agent_start", agent: agent.name, role: agent.role };
@@ -408,7 +444,12 @@ export function createOrchestrator({
     let fullContent = "";
     let wasTruncated = false;
     for await (const chunk of agentExecution.streamAgent(
-      { systemPrompt: envelope.systemPrompt, model: agent.model },
+      {
+        systemPrompt: envelope.systemPrompt,
+        model: agent.model,
+        tools: agentResolved.tools.length > 0 ? agentResolved.tools : undefined,
+        toolExecutor: agentResolved.executor,
+      },
       envelope.messages,
     )) {
       if (chunk.type === "text") {
@@ -418,6 +459,10 @@ export function createOrchestrator({
         wasTruncated = true;
       } else if (chunk.type === "usage") {
         session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
+      } else if (chunk.type === "server_tool_start") {
+        yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
+      } else if (chunk.type === "tool_call") {
+        yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
       }
     }
 
@@ -426,18 +471,18 @@ export function createOrchestrator({
       fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
     }
 
-    // Save specialist output to DB
-    await conversation.addMessage(conversationId, {
+    // Save specialist output to DB — fire-and-forget (doesn't block review step)
+    conversation.addMessage(conversationId, {
       role: "assistant",
       agentId: agent.id,
       content: fullContent,
-    });
-    await conversation.updateLastAgent(conversationId, agent.id);
+    }).catch(() => {});
+    conversation.updateLastAgent(conversationId, agent.id).catch(() => {});
 
     yield { type: "agent_done", agent: agent.name };
 
     // Team lead reviews and synthesizes
-    const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent }];
+    const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent, archetype: agent.archetype ?? undefined }];
     yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
   }
 
@@ -460,61 +505,170 @@ export function createOrchestrator({
       return;
     }
 
-    const outputs: AgentOutput[] = [];
-    let lastAgent = specialists[specialists.length - 1];
+    // Dependency check: Researcher → Writer/Communicator workflows need sequential execution
+    // because the writer needs the researcher's output to build upon.
+    const hasResearcher = specialists.some((a) => a.archetype === "researcher");
+    const hasWriter = specialists.some((a) => a.archetype === "writer" || a.archetype === "communicator");
+    const needsSequential = hasResearcher && hasWriter;
 
-    for (const agent of specialists) {
-      const verb = ROLE_VERBS[agent.role] ?? "working";
-      yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
-      yield { type: "agent_start", agent: agent.name, role: agent.role };
+    if (needsSequential) {
+      // ── Sequential path: agents build on each other's output ──────────────
+      const outputs: AgentOutput[] = [];
+      let lastAgent = specialists[specialists.length - 1];
 
-      // Phase 7 enhancement: filter contextSections by agent.contextRequirements
-      const envelope = assembleAgentHandoff(agent, message, history, outputs, contextSections, memoryBlock);
-      let fullContent = "";
-      let wasTruncated = false;
+      for (let i = 0; i < specialists.length; i++) {
+        const agent = specialists[i];
+        const verb = ROLE_VERBS[agent.role] ?? "working";
+        yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
+        yield { type: "agent_start", agent: agent.name, role: agent.role };
 
-      for await (const chunk of agentExecution.streamAgent(
-        { systemPrompt: envelope.systemPrompt, model: agent.model },
-        envelope.messages,
-      )) {
-        if (chunk.type === "text") {
-          yield { type: "text", content: chunk.content };
-          fullContent += chunk.content;
-        } else if (chunk.type === "truncated") {
-          wasTruncated = true;
-        } else if (chunk.type === "usage") {
-          session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
+        // In a sequential pipeline, scope each agent's task to their role.
+        // The first agent gets: "Focus on YOUR role. Other specialists will handle the rest."
+        // Downstream agents already get scoped via the "produce your [role] output" framing.
+        const isFirstInPipeline = i === 0 && specialists.length > 1;
+        const scopedMessage = isFirstInPipeline
+          ? `${message}\n\n[NOTE: You are the ${agent.role} in a team pipeline. Focus ONLY on your ${agent.role.toLowerCase()} work. Other specialists will handle the rest of the request — do not do their work for them.]`
+          : message;
+
+        // Each agent receives the prior agents' outputs as context
+        const envelope = assembleAgentHandoff(agent, scopedMessage, history, outputs, contextSections, memoryBlock);
+        const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
+
+        // Downstream agents in a sequential pipeline (e.g., Writer after Researcher) don't get
+        // search tools — the research is already done. Re-searching causes massive latency
+        // (316s observed) as each tool continuation replays the full research context.
+        const isDownstreamOfResearcher = outputs.some((o) => o.archetype === "researcher");
+        const agentTools = isDownstreamOfResearcher
+          ? { tools: [] as typeof teamAgentResolved.tools, executor: undefined }
+          : teamAgentResolved;
+
+        let fullContent = "";
+        let wasTruncated = false;
+
+        for await (const chunk of agentExecution.streamAgent(
+          {
+            systemPrompt: envelope.systemPrompt,
+            model: agent.model,
+            tools: agentTools.tools.length > 0 ? agentTools.tools : undefined,
+            toolExecutor: agentTools.executor,
+          },
+          envelope.messages,
+        )) {
+          if (chunk.type === "text") {
+            yield { type: "text", content: chunk.content };
+            fullContent += chunk.content;
+          } else if (chunk.type === "truncated") {
+            wasTruncated = true;
+          } else if (chunk.type === "usage") {
+            session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
+          } else if (chunk.type === "server_tool_start") {
+            yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
+          } else if (chunk.type === "tool_call") {
+            yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
+          }
         }
+
+        if (wasTruncated) {
+          fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+        }
+
+        yield { type: "agent_done", agent: agent.name };
+
+        conversation.addMessage(conversationId, {
+          role: "assistant",
+          agentId: agent.id,
+          content: fullContent,
+        }).catch(() => {});
+
+        outputs.push({
+          agentId: agent.id,
+          agentName: agent.name,
+          role: agent.role,
+          content: fullContent,
+          archetype: agent.archetype ?? undefined,
+        });
+
+        lastAgent = agent;
       }
 
-      if (wasTruncated) {
-        fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+      conversation.updateLastAgent(conversationId, lastAgent.id).catch(() => {});
+      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
+    } else {
+      // ── Parallel path: independent specialists run simultaneously ──────────
+      // Emit agent_start for all specialists upfront so bubbles appear immediately
+      for (const agent of specialists) {
+        const verb = ROLE_VERBS[agent.role] ?? "working";
+        yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
+        yield { type: "agent_start", agent: agent.name, role: agent.role };
       }
 
-      yield { type: "agent_done", agent: agent.name };
+      // Run all specialists in parallel — no agent sees another's output (priorOutputs: [])
+      const results = await Promise.all(
+        specialists.map(async (agent) => {
+          const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
+          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock);
+          let fullContent = "";
+          let wasTruncated = false;
+          const chunks: OrchestratorEvent[] = [];
 
-      // Save each agent's output to DB
-      await conversation.addMessage(conversationId, {
-        role: "assistant",
-        agentId: agent.id,
-        content: fullContent,
-      });
+          for await (const chunk of agentExecution.streamAgent(
+            {
+              systemPrompt: envelope.systemPrompt,
+              model: agent.model,
+              tools: resolved.tools.length > 0 ? resolved.tools : undefined,
+              toolExecutor: resolved.executor,
+            },
+            envelope.messages,
+          )) {
+            if (chunk.type === "text") {
+              chunks.push({ type: "agent_text", agent: agent.name, content: chunk.content });
+              fullContent += chunk.content;
+            } else if (chunk.type === "truncated") {
+              wasTruncated = true;
+            } else if (chunk.type === "server_tool_start") {
+              chunks.push({ type: "tool_activity", toolName: chunk.toolName, detail: "searching..." });
+            } else if (chunk.type === "usage") {
+              session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
+            }
+          }
 
-      outputs.push({
-        agentId: agent.id,
-        agentName: agent.name,
-        role: agent.role,
-        content: fullContent,
-      });
+          if (wasTruncated) {
+            fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+          }
 
-      lastAgent = agent;
+          conversation.addMessage(conversationId, {
+            role: "assistant",
+            agentId: agent.id,
+            content: fullContent,
+          }).catch(() => {});
+
+          return { agent, fullContent, chunks };
+        }),
+      );
+
+      // Yield collected chunks in agent order, then signal each agent done
+      for (const result of results) {
+        for (const chunk of result.chunks) {
+          yield chunk;
+        }
+        yield { type: "agent_done", agent: result.agent.name };
+      }
+
+      const lastAgent = specialists[specialists.length - 1];
+      if (lastAgent) {
+        conversation.updateLastAgent(conversationId, lastAgent.id).catch(() => {});
+      }
+
+      const outputs: AgentOutput[] = results.map((r) => ({
+        agentId: r.agent.id,
+        agentName: r.agent.name,
+        role: r.agent.role,
+        content: r.fullContent,
+        archetype: r.agent.archetype ?? undefined,
+      }));
+
+      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
     }
-
-    // Track the last agent for follow-up routing
-    await conversation.updateLastAgent(conversationId, lastAgent.id);
-
-    // Team lead reviews and synthesizes all specialist outputs
-    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
   }
 
   return { handleMessage };

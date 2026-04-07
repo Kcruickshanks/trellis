@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@plugin "@tailwindcss/typography";
 @import "shadcn/tailwind.css";
 
 @custom-variant dark (&:is(.dark *));
@@ -133,4 +134,25 @@ body::before {
   html {
     @apply font-sans;
   }
+}
+
+/* ---- Streaming fade-in animation ---- */
+.streaming-content > * {
+  animation: prose-fade-in var(--duration-element) var(--ease-enter) both;
+}
+
+@keyframes prose-fade-in {
+  from { opacity: 0.4; }
+  to { opacity: 1; }
+}
+
+/* Prevent bottom margin jump on last element during streaming */
+.streaming-content > :last-child {
+  margin-bottom: 0;
+}
+
+/* Long URL word-break inside prose */
+.prose a {
+  overflow-wrap: break-word;
+  word-break: break-all;
 }

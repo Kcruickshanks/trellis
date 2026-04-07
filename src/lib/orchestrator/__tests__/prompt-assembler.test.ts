@@ -78,7 +78,7 @@ describe("assembleAgentHandoff", () => {
     const envelope = assembleAgentHandoff(riley, "Write a blog post about AI", history, []);
     expect(envelope.systemPrompt).toContain(riley.systemPrompt);
     // Specialist guardrail must be present
-    expect(envelope.systemPrompt).toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+    expect(envelope.systemPrompt).toContain("Specialist Rules");
     expect(envelope.messages).toHaveLength(3);
     expect(envelope.messages[2]).toEqual({ role: "user", content: "Write a blog post about AI" });
   });
@@ -96,7 +96,7 @@ describe("assembleAgentHandoff", () => {
     const envelope = assembleAgentHandoff(morgan, "Write a blog post about AI", history, priorOutputs);
     expect(envelope.systemPrompt).toContain(morgan.systemPrompt);
     // Specialist guardrail must be present
-    expect(envelope.systemPrompt).toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+    expect(envelope.systemPrompt).toContain("Specialist Rules");
     // Subsequent agents get a single constructed message (no history)
     expect(envelope.messages).toHaveLength(1);
     expect(envelope.messages[0].role).toBe("user");
@@ -177,7 +177,7 @@ describe("compileSystemPrompt", () => {
     const prompt = compileSystemPrompt(unstructuredAgent);
     expect(prompt).toContain("You are Sam, a writer.");
     // Guardrail is NOT in compileSystemPrompt — it's appended by handoff functions
-    expect(prompt).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+    expect(prompt).not.toContain("Specialist Rules");
   });
 
   it("falls back to systemPrompt when steps field is an empty string", () => {
@@ -185,15 +185,15 @@ describe("compileSystemPrompt", () => {
     const prompt = compileSystemPrompt(agentWithEmptySteps);
     expect(prompt).toContain("Fallback system prompt");
     // Guardrail is NOT in compileSystemPrompt — it's appended by handoff functions
-    expect(prompt).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+    expect(prompt).not.toContain("Specialist Rules");
   });
 
   it("does NOT contain specialist guardrail (guardrail is appended by handoff functions, not compileSystemPrompt)", () => {
     const teamLeadAgent: AgentTemplate = { ...unstructuredAgent, isTeamLead: true };
     const promptLead = compileSystemPrompt(teamLeadAgent);
     const promptSpec = compileSystemPrompt(unstructuredAgent);
-    expect(promptLead).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
-    expect(promptSpec).not.toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+    expect(promptLead).not.toContain("Specialist Rules");
+    expect(promptSpec).not.toContain("Specialist Rules");
   });
 
   it("appends PCP block when contextSections with content are provided", () => {
@@ -312,7 +312,7 @@ describe("assembleRevisionHandoff", () => {
     const envelope = assembleRevisionHandoff(riley, "Explain AI", "Initial output", "Add more examples");
     expect(envelope.systemPrompt).toContain(riley.systemPrompt);
     // Specialist guardrail must be present
-    expect(envelope.systemPrompt).toContain("IMPORTANT: You are a specialist. Never output [CREATE_AGENT]");
+    expect(envelope.systemPrompt).toContain("Specialist Rules");
   });
 });
 

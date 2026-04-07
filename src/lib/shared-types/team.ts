@@ -1,3 +1,5 @@
+import type { AgentToolConfig } from "../tools/types";
+
 /** Configuration for an agent in a team */
 export interface AgentTemplate {
   id: string;
@@ -18,6 +20,10 @@ export interface AgentTemplate {
   gotchas?: string;                // Anti-patterns and things to avoid
   isTeamLead?: boolean;            // Is this agent the team lead?
   introduced?: boolean;            // true once the team lead has introduced this agent to the user
+  /** Task family from interview (e.g., "competitor_research") */
+  taskFamily?: string;
+  /** Tool configuration derived from archetype + task family */
+  toolConfig?: AgentToolConfig;
 }
 
 /** A team of agents with a defined execution order */

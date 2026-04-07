@@ -8,6 +8,7 @@ import { createContextProfileModule } from "./context-profile";
 import { createEmbeddingModule } from "./embedding";
 import { createSessionModule } from "./session";
 import { createMemoryModule } from "./memory";
+import { createToolsModule } from "./tools";
 import { createOrchestrator } from "./orchestrator";
 import { buildDirectAnswerPrompt } from "./templates/content-team";
 import type { TeamTemplate } from "./shared-types/team";
@@ -23,6 +24,7 @@ const contextProfileModule = createContextProfileModule(db);
 const embeddingModule = createEmbeddingModule();
 const sessionModule = createSessionModule(db);
 const memoryModule = createMemoryModule(db, embeddingModule);
+const toolsModule = createToolsModule();
 
 /**
  * Create an orchestrator for a specific team.
@@ -38,6 +40,7 @@ function createOrchestratorForTeam(team: TeamTemplate, conversation: Conversatio
     contextProfile: contextProfileModule,
     session: sessionModule,
     memory: memoryModule,
+    tools: toolsModule,
   });
 }
 
@@ -50,5 +53,6 @@ export {
   contextProfileModule,
   sessionModule,
   memoryModule,
+  toolsModule,
   createOrchestratorForTeam,
 };

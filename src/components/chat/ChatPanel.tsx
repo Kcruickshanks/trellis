@@ -1,22 +1,9 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
-import Link from "next/link";
-import Markdown from "react-markdown";
 import { MessageInput } from "./MessageInput";
+import { MessageBubble, type MessageBubbleMsg } from "./MessageBubble";
 import { uuid } from "@/lib/uuid";
-
-const CREATE_AGENT_MARKER = "[CREATE_AGENT]";
-
-/** Strip the [CREATE_AGENT] marker from message content for display */
-function stripCreateAgentMarker(content: string): string {
-  return content.replace(CREATE_AGENT_MARKER, "").trim();
-}
-
-/** Check if a message contains the [CREATE_AGENT] marker */
-function hasCreateAgentMarker(content: string): boolean {
-  return content.includes(CREATE_AGENT_MARKER);
-}
 
 interface ApiMessage {
   id: string;
@@ -27,18 +14,8 @@ interface ApiMessage {
   createdAt: string;
 }
 
-interface Message {
-  id: string;
-  role: "user" | "assistant" | "status";
-  content: string;
-  agent?: string;
-  agentRole?: string;
-  collapsed?: boolean;
-  isMemoryBadge?: boolean;
-  isMemorySuggestion?: boolean;
-  memoryType?: string;
-  memoryId?: string;
-}
+// Re-export Message as a type alias so the rest of the file uses the shared shape
+type Message = MessageBubbleMsg;
 
 interface ChatPanelProps {
   conversationId: string | null;
@@ -70,6 +47,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Track conversation IDs created by the current send to skip the loadMessages effect
   // (avoids wiping in-flight streaming data when the conversationId prop changes mid-stream)
   const justCreatedConvRef = useRef<string | null>(null);
@@ -78,20 +56,29 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
   // Stable ref to handleSend — avoids stale closure in the intro useEffect
   const handleSendRef = useRef<((content: string) => Promise<void>) | null>(null);
 
-  const scrollToBottom = useCallback(() => {
+  const scrollToBottom = useCallback((instant = false) => {
     const el = scrollAreaRef.current;
     if (!el) return;
     const isNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 150;
     if (isNearBottom) {
-      requestAnimationFrame(() => {
-        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: instant ? "instant" : "smooth",
       });
     }
   }, []);
 
   useEffect(() => {
-    scrollToBottom();
-  }, [messages, scrollToBottom]);
+    if (!isLoading) {
+      scrollToBottom(false);
+      return;
+    }
+    if (scrollTimerRef.current) return;
+    scrollTimerRef.current = setTimeout(() => {
+      scrollToBottom(true);
+      scrollTimerRef.current = null;
+    }, 200);
+  }, [messages, isLoading, scrollToBottom]);
 
   // Fire sendBeacon on tab close to mark session as completed
   useEffect(() => {
@@ -147,6 +134,58 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
     loadMessages();
   }, [conversationId, anonymousId]);
 
+  // Stable callback handlers for MessageBubble — defined once, never change
+  const toggleCollapse = useCallback((id: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === id ? { ...m, collapsed: !m.collapsed } : m)),
+    );
+  }, []);
+
+  const handleMemoryUndo = useCallback(
+    (msgId: string, memoryId: string | undefined) => {
+      if (memoryId) {
+        fetch("/api/memories", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+          body: JSON.stringify({ memoryId }),
+        }).catch(() => {});
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== msgId));
+    },
+    [anonymousId],
+  );
+
+  const handleMemoryConfirm = useCallback(
+    (msgId: string, memoryId: string | undefined) => {
+      if (!memoryId) return;
+      fetch("/api/memories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+        body: JSON.stringify({ memoryId, action: "confirm" }),
+      }).catch(() => {});
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId ? { ...m, isMemorySuggestion: false, isMemoryBadge: true } : m,
+        ),
+      );
+    },
+    [anonymousId],
+  );
+
+  const handleMemoryDismiss = useCallback(
+    (msgId: string, memoryId: string | undefined) => {
+      if (memoryId) {
+        fetch("/api/memories", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+          body: JSON.stringify({ memoryId, action: "dismiss" }),
+        }).catch(() => {});
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== msgId));
+    },
+    [anonymousId],
+  );
+
   const handleSend = useCallback(
     async (content: string) => {
       const userMessage: Message = {
@@ -161,27 +200,50 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       setIsLoading(true);
       setHasStartedResponse(false);
 
-      // Track current agent message for streaming
+      // 80ms interval throttle — batches text chunks, skips Markdown re-parse during streaming
       let currentAgentId: string | null = null;
       let accumulated = "";
-      let rafId: number | null = null;
-      let needsFlush = false;
+      let flushTimer: ReturnType<typeof setInterval> | null = null;
+      // Buffer for parallel agent chunks (keyed by agent name)
+      const parallelAccumulated = new Map<string, string>();
 
-      const flushToState = () => {
-        rafId = null;
-        if (!needsFlush || !currentAgentId) return;
-        needsFlush = false;
-        const snapshot = accumulated;
-        const id = currentAgentId;
-        setMessages((prev) =>
-          prev.map((m) => (m.id === id ? { ...m, content: snapshot } : m)),
-        );
+      const startFlushing = () => {
+        if (flushTimer) return;
+        flushTimer = setInterval(() => {
+          // Flush sequential agent
+          if (currentAgentId) {
+            const snapshot = accumulated;
+            const id = currentAgentId;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: true } : m)),
+            );
+          }
+          // Flush parallel agents
+          if (parallelAccumulated.size > 0) {
+            const entries = Array.from(parallelAccumulated.entries());
+            setMessages((prev) =>
+              prev.map((m) => {
+                const agentEntry = entries.find(([name]) => m.agent === name && m.role === "assistant");
+                if (!agentEntry) return m;
+                return { ...m, content: agentEntry[1], isStreaming: true };
+              }),
+            );
+          }
+        }, 80);
       };
 
-      const scheduleFlush = () => {
-        needsFlush = true;
-        if (rafId === null) {
-          rafId = requestAnimationFrame(flushToState);
+      const stopFlushing = (id: string) => {
+        if (flushTimer) {
+          clearInterval(flushTimer);
+          flushTimer = null;
+        }
+        // Final flush — set isStreaming: false so Markdown kicks in
+        if (id) {
+          const snapshot = accumulated;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: false } : m)),
+          );
+          accumulated = "";
         }
       };
 
@@ -253,6 +315,35 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                   memoryId: json.memoryId as string,
                 },
               ]);
+            } else if (json.type === "tool_activity") {
+              const toolName = json.toolName as string;
+              const detail = json.detail as string | undefined;
+              // Tool activity is transient — replace any previous tool_activity status
+              // with the new one so only the latest shows. Marked with isToolActivity
+              // so they can be cleaned up when the stream ends.
+              setMessages((prev) => [
+                ...prev.filter((m) => !m.isToolActivity),
+                {
+                  id: uuid(),
+                  role: "status" as const,
+                  content: `🔍 ${toolName}: ${detail ?? "searching..."}`,
+                  isToolActivity: true,
+                },
+              ]);
+            } else if (json.type === "gap_suggestion") {
+              // Code-level capability gap detection — router identified a missing specialist role.
+              // Render as a persistent suggestion card (not transient — stays visible after stream).
+              const archetype = json.archetype as string;
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: uuid(),
+                  role: "status" as const,
+                  content: "", // context for interview link built in MessageBubble
+                  isGapSuggestion: true,
+                  gapArchetype: archetype,
+                },
+              ]);
             } else if (json.type === "status") {
               setHasStartedResponse(true);
               setMessages((prev) => [
@@ -260,6 +351,10 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                 { id: uuid(), role: "status", content: json.content },
               ]);
             } else if (json.type === "agent_start") {
+              // Flush previous agent if one was in progress
+              if (currentAgentId) {
+                stopFlushing(currentAgentId);
+              }
               setHasStartedResponse(true);
               const newId = uuid();
               currentAgentId = newId;
@@ -275,12 +370,42 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                   agent: json.agent,
                   agentRole: json.role,
                   collapsed: isSpecialist,
+                  isStreaming: true,
                 },
               ]);
+              startFlushing();
+            } else if (json.type === "agent_done") {
+              if (currentAgentId) {
+                stopFlushing(currentAgentId);
+                currentAgentId = null;
+              }
+              // Final flush for a parallel agent
+              const agentBuffer = parallelAccumulated.get(json.agent as string);
+              if (agentBuffer !== undefined) {
+                const finalContent = agentBuffer;
+                const agentName = json.agent as string;
+                parallelAccumulated.delete(agentName);
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.agent === agentName && m.role === "assistant"
+                      ? { ...m, content: finalContent, isStreaming: false }
+                      : m,
+                  ),
+                );
+              }
+            } else if (json.type === "agent_text") {
+              // Parallel execution: accumulate into per-agent buffer, flushed by the 80ms timer
+              const agentName = json.agent as string;
+              const chunkContent = json.content as string;
+              const current = parallelAccumulated.get(agentName) ?? "";
+              parallelAccumulated.set(agentName, current + chunkContent);
             } else if (json.type === "text") {
               accumulated += json.content;
-              scheduleFlush();
             } else if (json.type === "error") {
+              // Stop flushing if we were mid-stream
+              if (currentAgentId) {
+                stopFlushing(currentAgentId);
+              }
               const errorId = currentAgentId ?? uuid();
               if (!currentAgentId) {
                 setMessages((prev) => [
@@ -303,19 +428,22 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                             ? `${m.content}\n\n_${errorMsg}_`
                             : errorMsg,
                           agent: m.content ? m.agent : "System",
+                          isStreaming: false,
                         }
                       : m,
                   ),
                 );
               }
+              currentAgentId = null;
             }
-            // agent_done and done are handled by the finally block (isLoading = false)
           }
         }
 
-        // Final flush
-        if (rafId !== null) cancelAnimationFrame(rafId);
-        flushToState();
+        // Final flush for any agent still in progress at stream end
+        if (currentAgentId) {
+          stopFlushing(currentAgentId);
+          currentAgentId = null;
+        }
       } catch (error) {
         if (!currentAgentId) {
           setMessages((prev) => [
@@ -331,6 +459,8 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       } finally {
         setIsLoading(false);
         setHasStartedResponse(false);
+        // Remove transient tool_activity status messages now that the stream is done
+        setMessages((prev) => prev.filter((m) => !m.isToolActivity));
       }
     },
     [conversationId, anonymousId, onConversationCreated],
@@ -351,15 +481,32 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
           headers: { "X-Anonymous-Id": anonymousId },
         });
         if (!res.ok) return;
-        const data = await res.json() as { team?: { agents?: Array<{ id: string; introduced: boolean; isTeamLead: boolean }> } };
-        const unintroduced = data.team?.agents?.find(
-          (a) => !a.introduced && !a.isTeamLead,
-        );
+        const data = await res.json() as { team?: { agents?: Array<{ id: string; name: string; role: string; domain?: string; personalitySummary?: string; introduced: boolean; isTeamLead: boolean }> } };
+        const agents = data.team?.agents ?? [];
+
+        // Priority 1: Un-introduced team lead (first chat after team lead creation)
+        const unintroducedLead = agents.find((a) => !a.introduced && a.isTeamLead);
+        if (unintroducedLead) {
+          introSentRef.current = true;
+          handleSendRef.current?.(
+            `[SYSTEM: You are the team lead and this is your very first conversation with this user. They just finished creating you. Introduce yourself warmly — say your name, your communication style, and that you're here to help. If the team has other specialist members, briefly mention them. Keep it to 2-3 sentences. Be welcoming and set a friendly tone.]`,
+          );
+          await fetch(`/api/team/introduce/${unintroducedLead.id}`, {
+            method: "POST",
+            headers: { "X-Anonymous-Id": anonymousId },
+          });
+          return;
+        }
+
+        // Priority 2: Un-introduced specialist agent
+        const unintroduced = agents.find((a) => !a.introduced && !a.isTeamLead);
         if (!unintroduced) return;
 
         introSentRef.current = true;
+        const domain = unintroduced.domain ? ` specializing in ${unintroduced.domain}` : "";
+        const personality = unintroduced.personalitySummary ? ` ${unintroduced.personalitySummary}.` : "";
         handleSendRef.current?.(
-          `[SYSTEM: A new teammate was just added to the team (agent ID: ${unintroduced.id}). Introduce them to the user — mention their name, role, and what they can help with. Keep it warm and brief, 2-3 sentences max.]`,
+          `[SYSTEM: A new teammate was just added to the team. Their name is ${unintroduced.name}, they are a ${unintroduced.role}${domain}.${personality} Introduce them to the user — use their actual name and role. Keep it warm and brief, 2-3 sentences max.]`,
         );
         // Mark as introduced so this doesn't fire again
         await fetch(`/api/team/introduce/${unintroduced.id}`, {
@@ -395,189 +542,17 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
 
           {messages.map((msg) => (
             <div key={msg.id}>
-              {msg.role === "status" && msg.isMemoryBadge ? (
-                // Memory saved badge — sage pill with undo button
-                <div className="flex items-center gap-2 py-1 pl-1">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#A3B18A]/20 text-[#1B4332] text-xs font-medium">
-                    <span>✓</span>
-                    <span>Remembered: &ldquo;{msg.content}&rdquo;</span>
-                    {msg.memoryId && (
-                      <button
-                        onClick={() => {
-                          fetch("/api/memories", {
-                            method: "DELETE",
-                            headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
-                            body: JSON.stringify({ memoryId: msg.memoryId }),
-                          }).catch(() => {});
-                          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-                        }}
-                        className="ml-1 text-[#7D7168] hover:text-text-primary underline font-normal"
-                      >
-                        Undo
-                      </button>
-                    )}
-                  </span>
-                </div>
-              ) : msg.role === "status" && msg.isMemorySuggestion ? (
-                // Memory suggestion prompt — inline accept/dismiss
-                <div className="flex items-start gap-2 py-1 pl-1">
-                  <div className="flex-1 bg-[#F5F0E8] border border-[#E8E4DF] rounded-xl px-3 py-2 text-sm">
-                    <span className="text-text-secondary text-xs font-medium uppercase tracking-wide mr-2">
-                      {msg.memoryType}
-                    </span>
-                    <span className="text-text-primary">&ldquo;{msg.content}&rdquo;</span>
-                    <div className="mt-2 flex gap-2">
-                      <button
-                        onClick={() => {
-                          if (!msg.memoryId) return;
-                          fetch("/api/memories", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
-                            body: JSON.stringify({ memoryId: msg.memoryId, action: "confirm" }),
-                          }).catch(() => {});
-                          setMessages((prev) =>
-                            prev.map((m) =>
-                              m.id === msg.id
-                                ? { ...m, isMemorySuggestion: false, isMemoryBadge: true }
-                                : m,
-                            ),
-                          );
-                        }}
-                        className="text-xs px-2.5 py-1 rounded-lg bg-[#1B4332] text-white font-medium hover:bg-[#1B4332]/90 transition-colors"
-                        style={{ transitionDuration: "var(--duration-micro)" }}
-                      >
-                        Yes, remember this
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (msg.memoryId) {
-                            fetch("/api/memories", {
-                              method: "POST",
-                              headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
-                              body: JSON.stringify({ memoryId: msg.memoryId, action: "dismiss" }),
-                            }).catch(() => {});
-                          }
-                          setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-                        }}
-                        className="text-xs px-2.5 py-1 rounded-lg text-text-secondary hover:text-text-primary transition-colors"
-                        style={{ transitionDuration: "var(--duration-micro)" }}
-                      >
-                        Not really
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : msg.role === "status" ? (
-                <p className="text-sm italic text-text-secondary py-1 pl-1">
-                  {msg.content}
-                </p>
-              ) : msg.role === "assistant" && msg.agentRole && msg.agentRole !== "Team Lead" && msg.agentRole !== "Assistant" ? (
-                // Collapsible specialist agent bubble
-                <div className="space-y-1">
-                  <button
-                    onClick={() =>
-                      setMessages((prev) =>
-                        prev.map((m) =>
-                          m.id === msg.id ? { ...m, collapsed: !m.collapsed } : m,
-                        ),
-                      )
-                    }
-                    className="flex items-center gap-1.5 text-xs font-medium text-text-secondary pl-1
-                               hover:text-text-primary transition-colors cursor-pointer"
-                    style={{ transitionDuration: "var(--duration-micro)" }}
-                  >
-                    <span
-                      className="inline-block transition-transform"
-                      style={{
-                        transform: msg.collapsed ? "rotate(-90deg)" : "rotate(0deg)",
-                        transitionDuration: "var(--duration-micro)",
-                      }}
-                    >
-                      ▼
-                    </span>
-                    {msg.agent}
-                    {msg.agentRole ? ` · ${msg.agentRole}` : ""}
-                    {msg.collapsed && isLoading && !msg.content && (
-                      <span className="inline-block w-3 h-3 ml-2 rounded-full border-2 border-text-secondary/30 border-t-accent-primary animate-spin" />
-                    )}
-                    {msg.collapsed && (msg.content || !isLoading) && (
-                      <span className="text-text-secondary/60 font-normal ml-1">(click to expand)</span>
-                    )}
-                  </button>
-
-                  {!msg.collapsed && (
-                    <div className="max-w-[80%] rounded-2xl rounded-bl-md bg-bg-surface px-4 py-3 text-text-primary">
-                      {!msg.content && isLoading ? (
-                        <div className="flex gap-1.5 py-1">
-                          <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse" />
-                          <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:150ms]" />
-                          <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:300ms]" />
-                        </div>
-                      ) : (
-                        <div className="prose prose-sm max-w-none text-[15px] leading-relaxed
-                                        prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
-                                        prose-strong:text-text-primary prose-headings:text-text-primary
-                                        prose-a:text-accent-primary">
-                          <Markdown>{msg.content}</Markdown>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : msg.role === "assistant" ? (
-                // Team lead and non-agent assistant messages — non-collapsible
-                <div className="space-y-1">
-                  {msg.agent && (
-                    <p className="text-xs font-medium text-text-secondary pl-1">
-                      {msg.agent}
-                      {msg.agentRole && msg.agentRole !== "Team Lead" && msg.agentRole !== "Assistant" ? ` · ${msg.agentRole}` : ""}
-                    </p>
-                  )}
-                  <div className="max-w-[80%] rounded-2xl rounded-bl-md bg-bg-surface px-4 py-3 text-text-primary">
-                    {!msg.content && isLoading ? (
-                      <div className="flex gap-1.5 py-1">
-                        <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse" />
-                        <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:150ms]" />
-                        <span className="w-2 h-2 rounded-full bg-text-secondary/40 animate-pulse [animation-delay:300ms]" />
-                      </div>
-                    ) : (
-                      <>
-                        <div className="prose prose-sm max-w-none text-[15px] leading-relaxed
-                                        prose-p:my-2 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5
-                                        prose-strong:text-text-primary prose-headings:text-text-primary
-                                        prose-a:text-accent-primary">
-                          <Markdown>{stripCreateAgentMarker(msg.content)}</Markdown>
-                        </div>
-                        {hasCreateAgentMarker(msg.content) && !isLoading && (() => {
-                          // Find the last user message before this assistant message as context
-                          const msgIndex = messages.indexOf(msg);
-                          const lastUserMsg = messages.slice(0, msgIndex).reverse().find((m) => m.role === "user");
-                          const contextParam = lastUserMsg
-                            ? `&context=${encodeURIComponent(lastUserMsg.content.slice(0, 200))}`
-                            : "";
-                          const sourceParam = conversationId ? `&sourceConversation=${conversationId}` : "";
-                          return (
-                            <div className="mt-3 pt-3 border-t border-border-subtle">
-                              <Link
-                                href={`/interview?from=chat${conversationId ? `&returnTo=${conversationId}` : ""}${sourceParam}${contextParam}`}
-                                className="inline-flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
-                                style={{ transitionDuration: "var(--duration-micro)" }}
-                              >
-                                + Create a new teammate
-                              </Link>
-                            </div>
-                          );
-                        })()}
-                      </>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                // User message bubble
-                <div className="ml-auto max-w-[80%] rounded-2xl rounded-br-md bg-accent-primary text-bg-primary px-4 py-3">
-                  <p className="text-[15px] leading-relaxed whitespace-pre-wrap">{msg.content}</p>
-                </div>
-              )}
+              <MessageBubble
+                msg={msg}
+                isLoading={isLoading}
+                anonymousId={anonymousId}
+                conversationId={conversationId}
+                messages={messages}
+                onToggleCollapse={toggleCollapse}
+                onMemoryUndo={handleMemoryUndo}
+                onMemoryConfirm={handleMemoryConfirm}
+                onMemoryDismiss={handleMemoryDismiss}
+              />
             </div>
           ))}
 

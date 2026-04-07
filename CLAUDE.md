@@ -43,7 +43,7 @@ The backend is a two-layer modular monolith:
 
 **Layer 1 — Orchestrator**: The brain. Receives user input, resolves intent, coordinates module calls, manages workflows.
 
-**Layer 2 — Feature Modules**: Independent modules with clean typed interfaces. Currently 11 active (agent-execution, agent-management, context-profile, conversation, db, embedding, memory, session, team, templates, user). Planned: progression, realtime, workflow, analytics.
+**Layer 2 — Feature Modules**: Independent modules with clean typed interfaces. Currently 12 active (agent-execution, agent-management, context-profile, conversation, db, embedding, memory, session, team, templates, tools, user). Planned: progression, realtime, workflow, analytics.
 
 **Rules that MUST be followed:**
 1. **Layer 2 modules NEVER import each other.** Only the orchestrator depends on modules.
@@ -164,7 +164,8 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Phase 6: The Interview + Trading Cards** — COMPLETE
 - **Phase 6b: Onboarding + Team Lead Creation + Review System** — COMPLETE
 - **Phase 7: Memory + Cross-Conversation Intelligence + Session System** — COMPLETE
-- **Phase 7b: Smart Agent Suggestions + Execution Theater** — upcoming
+- **Phase 7b: Agent Tools, Archetype Interviews, Streaming Performance** — COMPLETE
+- **Phase 7c: Research Quality + Routing Simplification** — COMPLETE
 
 ### What Phases 1-7 Delivered
 
@@ -176,6 +177,8 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 6. **The Interview + Trading Cards** — `agent-management` module with interview sessions, structured extraction via `[EXTRACT: {...}]` markers, 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative), live card preview during interview, team roster page (`/team`) with trading card grid + agent detail panel ✅
 7. **Onboarding + Team Lead + Review System** — First-login detection → team lead interview (3 questions), Personal Context Profile (PCP) with 7 sections, team lead review + synthesis after every specialist workflow (approve/revise/ask_user), proactive gap detection with [CREATE_AGENT] button, structured agent fields (triggers, steps, gotchas), task-type-vs-domain routing, truncation detection, chat↔interview context passing ✅
 8. **Memory + Sessions + Cross-Conversation Intelligence** — Session system (server-side, 2hr timeout, token tracking), memory module (4 types: lessons, knowledge, habits, decisions), Voyage AI embeddings for semantic search, hybrid retrieval (semantic + keyword via RRF), memory injection into team lead prompts, inline memory detection during review, agent introduction system (`introduced` DB flag), team lead dispatch override (pre-check overrides router for contextual follow-ups), interview context passing from chat, specialist [CREATE_AGENT] guardrails, review step gets full conversation history + PCP, global tool use refactor (router/review/interview all use structured tool calls) ✅
+9. **Agent Tools + Archetype Interviews + Streaming Performance** — Anthropic web search + web fetch (server tools, `allowed_callers: ["direct"]` required for Sonnet 4) for all agents, Exa neural search for Researchers only, task family branching in specialist interviews (researcher/writer/analyst/strategist), `task_family` stored on agents table, always-render-Markdown streaming with fade-in animation + blinking cursor, team lead self-introduction on first chat load, synthesis skip for single-agent approve, [SYSTEM: messages filtered from LLM history, parallel DB setup + fire-and-forget saves, memoized MessageBubble component, remark-gfm + @tailwindcss/typography for full Markdown quality ✅
+10. **Research Quality + Routing Simplification** — Archetype behavioral protocols (runtime-injected methodology rules per archetype, ~400 words for Researcher, ~200 words for others), research review backstop (review checks for source citations and tool use), centralized gap detection via router `missingRole` field (code-level guarantee, replaced 5 scattered prompt-based gap checks), pre-check switched to Haiku for faster direct responses, tool resolution bug fix (empty `tool_config` no longer overrides archetype defaults), sequential pipeline role scoping (downstream agents don't re-research; first agent gets task-scoping note), tool_activity UI transient (only latest shows, removed on stream end), agent intro messages include agent name/role/domain, synthesis step has no search tools (presents specialist work, doesn't re-research), loosened limits (MAX_TOOL_CONTINUATIONS 5→10, DEFAULT_MAX_TOKENS 4096→8192, web_search max_uses 5→10, web_fetch max_uses 3→8, Exa text 1500→3000 chars), terminal tool-use logging for debugging ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -324,45 +327,31 @@ These are designed but not scheduled:
 
 Active issues and feature gaps, ordered by severity. These should be addressed in upcoming phases.
 
-### 1. Agents have no default tools (web search, APIs) — HIGH
+### 1. Team lead should be the sole conversational partner (task decomposition) — HIGH
 
-The agent-execution module now fully supports tool use (multi-turn loops, up to 5 continuations, structured tool calls). But no agents have actual tools wired — Riley still researches from training data, not the web. To deliver on the "research" promise, wire web search and relevant APIs as default tools for Researcher agents. Architecture is ready — just needs tool definitions and API keys. **Address in Phase 7b.**
+Currently, specialists receive the raw user message and must figure out what's "theirs" vs other specialists' work. This causes researchers to write content, writers to re-research, etc. The team lead should decompose multi-step requests into scoped task briefs for each specialist. Phase 7c added a pipeline scoping note as a band-aid, but the proper fix is having the team lead write task briefs before dispatching. This is a structural refactor of the orchestrator — plan carefully.
 
-### 2. Orchestrator should be smarter about single vs. multi-agent routing — MEDIUM
+**Related UX vision**: Kyle envisions a side-by-side editor for content tasks — left panel for conversation/status, right panel for the live deliverable where users can edit and collaborate with agents. This replaces chat bubbles for content work and would be part of the Execution Theater evolution.
 
-Current orchestrator runs all agents sequentially for every "team" intent. Reference: [Google DeepMind — Towards a Science of Scaling Agent Systems](https://research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/) — multi-agent workflows only help when tasks are genuinely decomposable. Should evaluate task complexity and decomposability before deciding. **Address post-Phase 7.**
+### 2. Researcher architecture: one adaptive vs. multiple domain-locked — HIGH (OPEN DECISION)
+
+When a user creates a domain-specific researcher (e.g., UC/biologics), then asks about an unrelated topic, the same researcher handles it with mismatched domain context. Options analyzed: multiple domain-locked researchers (routing nightmare), one generalist (loses specialization), or hybrid. Recommendation leans toward one adaptive researcher per user with domain expertise from memories/PCP, not identity. Kyle is thinking on this. See `memory/project_researcher_architecture.md` for full analysis.
 
 ### 3. PCP does not evolve from conversations — MEDIUM
 
 The Personal Context Profile is populated at onboarding and never updated afterward. When a user's needs change, the PCP stays frozen. Memories capture the new context, but don't flow back into PCP sections.
 
-**What's needed:** A memory → PCP update pathway. When the memory system detects a significant shift (new domain, new goals, changed preferences), it should propose updates to the relevant PCP sections. The `UpdateSource` type already includes `'memory'` and the `context-profile` module has `proposeUpdate()` (currently auto-accepts). **Address in Phase 7b.** The architecture is ready — this is wiring, not redesign.
+**What's needed:** A memory → PCP update pathway. The `UpdateSource` type already includes `'memory'` and the `context-profile` module has `proposeUpdate()` (currently auto-accepts). The architecture is ready — this is wiring, not redesign.
 
-### 4. Router context awareness — MEDIUM
+### 4. Token budget enforcement before scaling — MEDIUM
 
-The router (Haiku) classifies intent using only the last 10 messages of raw conversation history. It has no access to memories, PCP, or session context. This causes it to miss contextual routing decisions for vague follow-ups.
+Research agents with loosened limits can cost $0.08-0.12 per deep query. Per-session/per-day budget caps with UI warnings need to be wired before opening to real users. The session system has `token_usage` tracking and `budget` fields designed for this — plumbing is ready, enforcement is not.
 
-**Current mitigation:** Task-plan approval rule + team lead dispatch override (pre-check tool call) both added in Phase 7. The team lead can now override the router's "direct" decision using full conversation context.
+### 5. Conversation summarization — MEDIUM
 
-**Proposed enhancement (Phase 7b):** Inject a compressed "conversation state" sentence from the session system into the router prompt. ~50 tokens, cheap, and targeted. **Address in Phase 7b if the current mitigations prove insufficient.**
+Every LLM call sends the full conversation history. Performance degrades as conversations grow long. **Prompt caching** is already implemented (Phase 7b). Next step: auto-summarize older messages after N turns. The session system's `context` field was designed for this.
 
-### 5. Conversation performance: summarization + prompt caching — MEDIUM
-
-Every LLM call sends the full conversation history. A 30-message conversation = 4-5 API calls per user message, each replaying all 30 messages. Performance degrades as conversations grow.
-
-**Two optimizations for Phase 7b:**
-1. **Prompt caching** (Anthropic API) — Cache system prompt + early messages server-side. Quick win, minimal code change.
-2. **Conversation summarization** — After N messages, auto-summarize older ones. The session system's `context` field was designed for this.
-
-### 6. Synthesis UX for single-agent routes — MEDIUM
-
-When a single specialist handles a task, the user sees two near-identical bubbles: specialist output (collapsible) + team lead synthesis. This feels redundant. Options: hide synthesis for single-agent routes, differentiate the synthesis, or rethink bubble presentation. **Address in Phase 7b.**
-
-### 7. [SYSTEM: messages stored in conversation history — LOW
-
-Auto-triggered system messages (e.g., new-agent intro prompt) are stored as user messages with the `[SYSTEM:` prefix. Frontend filters them from display, but they persist in the DB and will appear in future memory extraction as user messages. **Mitigation:** Strip `[SYSTEM:` messages before memory extraction. **Address in Phase 7b.**
-
-### 8. Conversation switcher dropdown UI polish — LOW
+### 6. Conversation switcher dropdown UI polish — LOW
 
 Functional but rough. Consider better spacing, transitions, or a sidebar approach in a future polish pass.
 
@@ -374,7 +363,6 @@ Functional but rough. Consider better spacing, transitions, or a sidebar approac
 - **Intent routing**: Claude Haiku for classification (fast, cheap, universal — not rule-based). Product must feel universal, not keyword-dependent.
 - **No adapter directory**: Next.js API routes ARE the adapter layer
 - **No React Flow yet**: Flexbox lineup is sufficient until genuine graph editing is needed
-- **Modules built incrementally**: Started with 5, now 11 active. Add modules as features ship.
 - **System prompts**: Template-based interpolation for MVP, LLM-generated prompts later
 - **Single team lead**: Users interact with ONE team lead who delegates to specialists. No multi-lead UI. One relationship = simple (Kyle's product instinct).
 - **Visible agent output**: Each agent's output gets its own chat bubble. Execution Theater in Phase 7b will enhance this.
@@ -390,10 +378,25 @@ Functional but rough. Consider better spacing, transitions, or a sidebar approac
 - **Task-type routing**: Router matches on what the user ASKS TO DO (write, research, code), not just topic domain. Structural guard requires 2+ specialists for "team" intent.
 - **Voyage AI for embeddings**: `voyage-3-large` model, 1024 dimensions. Chosen for quality + reasonable cost. Embedding module is adapter-ready for swapping providers.
 - **Hybrid memory retrieval**: 70% semantic + 30% keyword via Reciprocal Rank Fusion (RRF). SQL function `hybrid_memory_search` in Supabase. Multi-factor scoring: relevance, recency, confidence, frequency.
-- **Tool use via Anthropic SDK**: Router, review, and interview all use structured tool calls (not JSON-in-text parsing). Agent execution supports multi-turn tool loops (max 5 continuations).
+- **Tool use via Anthropic SDK**: Router, review, and interview all use structured tool calls (not JSON-in-text parsing). Agent execution supports multi-turn tool loops (max 10 continuations).
 - **DB-driven agent introductions**: `introduced` boolean on agents table. Team lead auto-introduces un-introduced agents on chat load. Immune to URL params, browser history, React Strict Mode.
 - **Team lead dispatch override**: When router says "direct," team lead gets a pre-check tool call to confirm or redirect to specialists. Full history + PCP + memories available. Adds ~300-500ms per direct message but catches contextual misroutes.
 - **Review step has full context**: Review gets full conversation history + all PCP sections — same context as direct answers and synthesis. Removed third-person "the user" language from review prompt.
+- **Anthropic server tools**: `web_search_20260209` + `web_fetch_20260209` enabled for all agents. MUST include `allowed_callers: ["direct"]` — Sonnet 4 doesn't support programmatic calling (the default). `code_execution_20260120` removed for the same reason. Server tools must be cast to `Anthropic.Messages.ToolUnion` (not `Anthropic.Tool`) when passed to the SDK.
+- **Exa neural search**: Researcher archetype only (`exa-js` SDK, server-side). All other archetypes get Anthropic web search only. Gracefully degrades if `EXA_API_KEY` is missing.
+- **Task families**: Specialist interviews branch by archetype → specialization (e.g., Researcher → competitor/academic/market). `task_family` stored on `agents` table. Tool config computed at runtime from archetype + task family — NOT stored during interview (preserves Layer 2 isolation rule). `tools/index.ts` imports from `agent-management/task-families.ts` — approved exception since task-families.ts is pure data with no module dependencies.
+- **Streaming always renders Markdown**: Removed raw-text-during-streaming optimization. 80ms throttle limits re-renders to ~12/sec — Markdown parses in <1ms so no performance concern. Fade-in CSS animation (opacity 0.4→1) replaces the visual "blink". Blinking cursor during stream via `isStreaming` flag.
+- **Team lead self-introduction**: On first `/chat` load after creation, team lead introduces itself via `[SYSTEM:` message (same mechanism as specialist intros, prioritized over specialist intro). `introduced` flag on `agents` table controls this — works for team leads too.
+- **Tailwind v4 plugin syntax**: Use `@plugin "@tailwindcss/typography"` in globals.css, NOT `@import` (which resolves as a CSS file, not a plugin).
+- **Modules built incrementally**: Started with 5, now 12 active. Add modules as features ship.
+- **Archetype behavioral protocols**: Each archetype has a `behavioralProtocol` string injected at runtime into every agent of that type via `compileSystemPrompt()`. Not stored in DB — existing agents get it immediately, protocol updates apply instantly. Researcher protocol (~400 words) covers: tool-use mandate, verify-before-elaborating, source citation, iterative search, error recovery, confidence calibration. Other archetypes get lighter protocols (~200 words each).
+- **Centralized gap detection**: Router's `classify_intent` tool has a `missingRole` field. When no specialist matches the task type, the router outputs what archetype WOULD handle it. The orchestrator emits a code-level `gap_suggestion` event that the frontend renders as a persistent "Add a [Archetype] to your team" card. This replaced 5 scattered prompt-level gap detection attempts that were unreliable.
+- **Pre-check uses Haiku**: The dispatch override pre-check (answer vs dispatch classification) uses Haiku instead of Sonnet. Same type of task as routing — structured classification, not creative work. Saves ~$0.009 and ~300ms per direct message.
+- **Synthesis has no search tools**: The synthesis step presents specialist work — it does NOT do its own research. Giving it web_search caused the team lead to second-guess specialists and produce conflicting answers.
+- **Sequential pipeline role scoping**: In Researcher → Writer pipelines, downstream agents don't get search tools (the research is already done). The first agent gets a task-scoping note ("Focus ONLY on your researcher work. Other specialists will handle the rest.") to prevent researchers from writing content. The user's full message may contain instructions for multiple agents — scoping prevents the first agent from doing everyone's work.
+- **Empty toolConfig fallback**: If `tool_config` in the DB is `{}` (empty JSON, not null), `resolveTools()` falls through to archetype defaults instead of treating all flags as false. This was a critical bug that caused agents to get 0 tools.
+- **Quality over cost for research**: Kyle prioritizes research quality over token cost savings. Loosened limits are acceptable. Budget enforcement needed before scaling but not before prototype testing.
+- **Agent introductions include identity**: The `[SYSTEM:` intro message for new specialists includes the agent's actual name, role, domain, and personality summary — preventing the team lead from hallucinating the wrong identity.
 
 ---
 
@@ -432,7 +435,12 @@ src/
     memory/               → Lessons, Knowledge, Habits, Decisions + hybrid retrieval ✅
       index.ts            → createMemoryModule() factory (saveMemory, getRelevantMemories, CRUD)
       types.ts            → Memory, ScoredMemory, MemoryType, MemoryModule interfaces
-    realtime/             → SSE for Execution Theater — Phase 7b
+    tools/                → Tool resolution per archetype (web search, Exa, task families) ✅
+      index.ts            → createToolsModule() factory
+      types.ts            → ServerTool, CustomTool, AgentToolConfig, TaskFamily, ToolsModule
+      registry.ts         → resolveTools(), buildDefaultConfig() — allowed_callers: ["direct"] set here
+      exa.ts              → Exa SDK client wrapper + tool executor
+    realtime/             → SSE for Execution Theater — future
     db/                   → Supabase client connection + reference schema ✅
   app/                    → Next.js pages + API routes (routes ARE the adapter)
     api/chat/route.ts     → Chat endpoint — SSE adapter, user/team/conversation setup ✅

@@ -7,6 +7,7 @@ import {
   createMockContextProfile,
   createMockSession,
   createMockMemory,
+  createMockTools,
 } from "./helpers";
 import type { OrchestratorEvent } from "../types";
 
@@ -53,6 +54,7 @@ function makeOrchestrator(options?: Parameters<typeof createMockAgentExecution>[
     contextProfile: createMockContextProfile(),
     session: createMockSession(),
     memory: createMockMemory(),
+    tools: createMockTools(),
   });
 }
 
@@ -74,6 +76,7 @@ describe("orchestrator — direct intent", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     const events = await collectEvents(orchestrator.handleMessage("Hi!", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
@@ -87,21 +90,20 @@ describe("orchestrator — direct intent", () => {
 });
 
 describe("orchestrator — single_agent intent", () => {
-  it("routes to the specified agent, reviews, then synthesizes via team lead", async () => {
+  it("routes to the specified agent, reviews, and skips synthesis bubble on approve", async () => {
     let streamCallCount = 0;
     let executeCallCount = 0;
     const mock = createMockAgentExecution({
       executeAgent: async () => {
         executeCallCount++;
-        // Call 1 = router, call 2 = review
+        // Call 1 = router, call 2 = review (pre-check for direct falls through; single_agent goes straight to specialist)
         return executeCallCount === 1
           ? routerResult("single_agent", "reviewer")
           : reviewResult("approve");
       },
       streamAgent: async function* () {
         streamCallCount++;
-        if (streamCallCount === 1) yield { type: "text" as const, content: "Reviewed!" };        // specialist output
-        if (streamCallCount === 2) yield { type: "text" as const, content: "Here's the result" }; // synthesis
+        if (streamCallCount === 1) yield { type: "text" as const, content: "Reviewed!" }; // specialist output only
       },
     });
 
@@ -113,17 +115,18 @@ describe("orchestrator — single_agent intent", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     const events = await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // Specialist (Casey) runs first
+    // Specialist (Casey) runs
     const agentStarts = events.filter((e) => e.type === "agent_start");
     expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
 
-    // Team lead synthesis bubble follows
-    expect(agentStarts[agentStarts.length - 1]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
+    // No team lead synthesis bubble — single-agent approve skips it
+    expect(agentStarts).toHaveLength(1);
 
-    // Both specialist and synthesis text appear
+    // Specialist text appears
     const textEvents = events.filter((e) => e.type === "text");
     expect(textEvents.some((e) => e.type === "text" && e.content === "Reviewed!")).toBe(true);
 
@@ -157,6 +160,7 @@ describe("orchestrator — team intent", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     const events = await collectEvents(orchestrator.handleMessage("Write a blog post", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
@@ -204,10 +208,12 @@ describe("orchestrator — team intent", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     await collectEvents(orchestrator.handleMessage("Write about dogs", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    expect(capturedMessages[0].userContent).toBe("Write about dogs");
+    // First agent in sequential pipeline gets the message with a role-scoping note appended
+    expect(capturedMessages[0].userContent).toContain("Write about dogs");
     expect(capturedMessages[1].userContent).toContain("Write about dogs");
     expect(capturedMessages[1].userContent).toContain("Research findings");
     expect(capturedMessages[1].userContent).toContain("Riley");
@@ -234,6 +240,7 @@ describe("orchestrator — message persistence", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     await collectEvents(orchestrator.handleMessage("Hello", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
@@ -262,6 +269,7 @@ describe("orchestrator — message persistence", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     await collectEvents(orchestrator.handleMessage("Hello world", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
@@ -287,6 +295,7 @@ describe("orchestrator — error handling", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     const events = await collectEvents(orchestrator.handleMessage("Hello", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
@@ -329,6 +338,7 @@ describe("orchestrator — memory events", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: mockMemory,
+      tools: createMockTools(),
     });
     const events = await collectEvents(
       orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID)
@@ -363,6 +373,7 @@ describe("orchestrator — memory events", () => {
       contextProfile: createMockContextProfile(),
       session: createMockSession(),
       memory: createMockMemory(),
+      tools: createMockTools(),
     });
     const events = await collectEvents(
       orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID)

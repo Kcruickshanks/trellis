@@ -137,8 +137,9 @@ describe("buildDirectAnswerPrompt", () => {
 
     const prompt = buildDirectAnswerPrompt(team);
     expect(prompt).toContain("You are Sam");
-    // No specialists — prompt should guide team lead to proactively suggest creating one with [CREATE_AGENT]
+    // No specialists — prompt should inform team lead, gap detection is now code-level (not prompt-level)
     expect(prompt).toContain("don't have any specialist teammates yet");
-    expect(prompt).toContain("[CREATE_AGENT]");
+    // [CREATE_AGENT] is no longer in the prompt — the orchestrator emits gap_suggestion events instead
+    expect(prompt).not.toContain("IMPORTANT:");
   });
 });

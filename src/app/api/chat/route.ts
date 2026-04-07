@@ -27,9 +27,14 @@ export async function POST(req: NextRequest) {
 
   const { message, conversationId: providedConvId } = parsed.data;
 
-  // Set up user, team, and conversation
+  // User must be first (others depend on user.id)
   const user = await userModule.ensureUser(anonymousId);
-  const team = await teamModule.ensureDefaultTeam(user.id);
+
+  // Team and session are independent of each other — run in parallel
+  const [team, activeSession] = await Promise.all([
+    teamModule.ensureDefaultTeam(user.id),
+    sessionModule.getOrCreateSession(user.id),
+  ]);
 
   let conversationId: string;
   if (providedConvId) {
@@ -43,9 +48,6 @@ export async function POST(req: NextRequest) {
     const newConv = await conversationModule.create(user.id, team.id);
     conversationId = newConv.id;
   }
-
-  // Get or create session for this user
-  const activeSession = await sessionModule.getOrCreateSession(user.id);
 
   const orchestrator = createOrchestratorForTeam(team, conversationModule);
 
@@ -66,6 +68,7 @@ export async function POST(req: NextRequest) {
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }
       } catch (error) {
+        console.error("[chat] Stream error:", error);
         let errMsg = "Unknown error";
         if (error instanceof Error) {
           const msg = error.message;

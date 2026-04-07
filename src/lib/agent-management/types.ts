@@ -22,6 +22,9 @@ export interface Agent {
   inputExamples: string[];         // TEXT[] DEFAULT '{}'
   gotchas: string;                 // TEXT DEFAULT ''
   isTeamLead: boolean;             // BOOLEAN DEFAULT FALSE
+  // Task family + tool config (Phase 7b)
+  taskFamily: string | null;       // e.g. "competitor_research", "blog_content"
+  toolConfig: Record<string, unknown> | null; // resolved at runtime by tools module
 }
 
 export interface InterviewSession {
@@ -65,6 +68,6 @@ export interface AgentManagementModule {
   abandonInterview(sessionId: string): Promise<void>;
   getInterviewSession(sessionId: string): Promise<InterviewSession | null>;
   getAgent(agentId: string): Promise<Agent | null>;
-  updateAgent(agentId: string, fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain" | "triggerPhrases" | "contextRequirements" | "steps" | "outputExample" | "inputExamples" | "gotchas" | "isTeamLead">>): Promise<Agent>;
+  updateAgent(agentId: string, fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain" | "triggerPhrases" | "contextRequirements" | "steps" | "outputExample" | "inputExamples" | "gotchas" | "isTeamLead" | "taskFamily" | "toolConfig">>): Promise<Agent>;
   deleteAgent(agentId: string): Promise<void>;
 }

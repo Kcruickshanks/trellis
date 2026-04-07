@@ -23,6 +23,11 @@ const CLASSIFY_TOOL: Tool = {
         type: "string",
         description: "Brief explanation of the routing decision.",
       },
+      missingRole: {
+        type: "string",
+        enum: ["researcher", "writer", "analyst", "strategist", "engineer", "reviewer"],
+        description: "When routing 'direct' because no specialist matches the task type, set this to the archetype that WOULD handle this task. For example: user asks to write content but no Writer exists → missingRole='writer'. Omit for greetings, questions, casual conversation, or when a specialist IS handling the task.",
+      },
     },
     required: ["intent", "reasoning"],
   },
@@ -73,7 +78,8 @@ DEFAULT RULE: When in doubt, use "direct". The team lead is the conversational p
 CRITICAL — Match on task type, not topic. "Write content about X" routes to Writer, not Researcher, even if Researcher knows about X. If no specialist's role matches the task type, use "direct" — the team lead will handle it (including suggesting the user create a new specialist for the gap).
 
 Follow-up handling: If lastAgentId is provided in the message prefix:
-- Revision requests ("make it shorter", "try again", "add more detail") → route back to that agent as single_agent
+- Revision requests that match the agent's ROLE ("make the research more detailed", "add more sources") → route back to that agent as single_agent
+- But if the follow-up is actually a DIFFERENT task type (e.g., "now write content based on this", "make this sound less AI-like", "can you draft a patient handout?"), that's a new task — classify it by task type, not by who last worked. If no specialist matches the new task type, use "direct".
 - Conversational responses ("thanks", "ok great", "how should I use this?", "what else can you do?") → use "direct" (the user is talking to the team lead, not assigning a new task)
 
 Task-plan approval: If the conversation history shows the team lead just described work for specialists to do (e.g., "Ruby should research X", "Crystal will write Y", "Let me get them working on that") and the user responds with a short approval or confirmation ("ok", "go ahead", "do it", "yes", "sounds good", "start"), treat this as a team or single_agent dispatch — not as "direct". The user is confirming they want the described work to actually happen. Use the conversation context to determine which specialists should be involved.`;
@@ -110,7 +116,7 @@ Task-plan approval: If the conversation history shows the team lead just describ
         return { intent: "direct", reasoning: "No tool call returned, defaulting to direct" };
       }
 
-      const input = toolCall.input as { intent?: string; agentId?: string; reasoning?: string };
+      const input = toolCall.input as { intent?: string; agentId?: string; reasoning?: string; missingRole?: string };
 
       if (!["direct", "single_agent", "team"].includes(input.intent ?? "")) {
         return { intent: "direct", reasoning: "Invalid intent value, defaulting to direct" };
@@ -129,6 +135,7 @@ Task-plan approval: If the conversation history shows the team lead just describ
         intent,
         agentId: input.agentId ?? undefined,
         reasoning: input.reasoning ?? "",
+        missingRole: input.missingRole ?? undefined,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
       };

@@ -1,6 +1,7 @@
 import type { Database } from "../db";
 import type { TeamModule } from "./types";
 import type { TeamTemplate } from "../shared-types/team";
+import type { AgentToolConfig } from "../tools/types";
 
 export function createTeamModule(db: Database): TeamModule {
   async function getTeamWithAgents(teamId: string): Promise<TeamTemplate | null> {
@@ -14,7 +15,7 @@ export function createTeamModule(db: Database): TeamModule {
 
     const { data: agentRows } = await db
       .from("agents")
-      .select("id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, introduced")
+      .select("id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, introduced, task_family, tool_config")
       .eq("team_id", teamId)
       .order("sort_order");
 
@@ -40,6 +41,8 @@ export function createTeamModule(db: Database): TeamModule {
         gotchas: a.gotchas ?? undefined,
         isTeamLead: a.is_team_lead ?? undefined,
         introduced: a.introduced ?? false,
+        taskFamily: a.task_family ?? undefined,
+        toolConfig: a.tool_config ? (a.tool_config as AgentToolConfig) : undefined,
       })),
     };
   }

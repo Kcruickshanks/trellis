@@ -1,3 +1,4 @@
+// src/lib/agent-execution/index.ts
 import Anthropic from "@anthropic-ai/sdk";
 import type {
   AgentConfig,
@@ -6,22 +7,31 @@ import type {
   AgentExecutionModule,
   StreamChunk,
   ToolCall,
+  Tool,
 } from "./types";
-// Cast helpers — our Tool/ToolChoice types are compatible with the SDK but defined independently
-type SdkTool = Anthropic.Tool;
+import { isServerTool } from "./types";
+
 type SdkToolChoice = Anthropic.ToolChoice;
 type SdkMessageParam = Anthropic.MessageParam;
-type SdkContentBlock = Anthropic.ContentBlock;
+type SdkToolUnion = Anthropic.Messages.ToolUnion;
 
 const DEFAULT_MODEL = "claude-sonnet-4-20250514";
-const DEFAULT_MAX_TOKENS = 4096;
-const MAX_TOOL_CONTINUATIONS = 5; // Safety limit for tool use loops
+const DEFAULT_MAX_TOKENS = 8192;
+const MAX_TOOL_CONTINUATIONS = 10;
 
 /**
- * Creates the agent-execution module.
- * This is the ONLY module that touches the Anthropic SDK.
- * Everything else calls through this module's interface.
+ * Prepare tools for the SDK. Both server tools and custom tools are included
+ * in the ToolUnion type — cast through unknown to bridge our internal types.
  */
+function prepareSdkTools(tools: Tool[]): SdkToolUnion[] {
+  return tools.map((t) => t as unknown as SdkToolUnion);
+}
+
+/** Check if a tool name corresponds to a server tool in the config */
+function isServerToolName(toolName: string, tools: Tool[]): boolean {
+  return tools.some((t) => isServerTool(t) && t.name === toolName);
+}
+
 export function createAgentExecutionModule(): AgentExecutionModule {
   const client = new Anthropic();
 
@@ -29,14 +39,38 @@ export function createAgentExecutionModule(): AgentExecutionModule {
     config: AgentConfig,
     messages: ChatMessage[],
   ): Promise<AgentResult> {
-    const response = await client.messages.create({
+    const sdkTools = config.tools ? prepareSdkTools(config.tools) : undefined;
+
+    const makeParams = (msgs: SdkMessageParam[]) => ({
       model: config.model ?? DEFAULT_MODEL,
       max_tokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-      system: config.systemPrompt,
-      messages: messages.map((m) => ({ role: m.role, content: m.content })),
-      ...(config.tools && { tools: config.tools as SdkTool[] }),
+      system: [
+        {
+          type: "text" as const,
+          text: config.systemPrompt,
+          cache_control: { type: "ephemeral" as const },
+        },
+      ],
+      messages: msgs,
+      ...(sdkTools && { tools: sdkTools }),
       ...(config.toolChoice && { tool_choice: config.toolChoice as SdkToolChoice }),
     });
+
+    let currentMessages: SdkMessageParam[] = messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
+    let response = await client.messages.create(makeParams(currentMessages));
+
+    // Handle pause_turn continuation (server tools may pause the turn)
+    while (response.stop_reason === "pause_turn") {
+      currentMessages = [
+        ...currentMessages,
+        { role: "assistant" as const, content: response.content },
+      ];
+      response = await client.messages.create(makeParams(currentMessages));
+    }
 
     const textBlock = response.content.find((b) => b.type === "text");
     const toolCalls: ToolCall[] = response.content
@@ -57,10 +91,21 @@ export function createAgentExecutionModule(): AgentExecutionModule {
   ): AsyncIterable<StreamChunk> {
     const model = config.model ?? DEFAULT_MODEL;
     const maxTokens = config.maxTokens ?? DEFAULT_MAX_TOKENS;
-    const tools = config.tools ? (config.tools as SdkTool[]) : undefined;
-    const toolChoice = config.toolChoice ? (config.toolChoice as SdkToolChoice) : undefined;
+    const tools = config.tools ?? [];
+    const sdkTools = tools.length > 0 ? prepareSdkTools(tools) : undefined;
+    const toolChoice = config.toolChoice
+      ? (config.toolChoice as SdkToolChoice)
+      : undefined;
+    const toolExecutor = config.toolExecutor;
 
-    // Build the initial messages array in SDK format
+    // ── Tool logging ──────────────────────────────────────────────────────
+    if (tools.length > 0) {
+      const toolNames = tools.map((t) => ("name" in t ? t.name : "unknown"));
+      console.log(`[agent-exec] Tools available: [${toolNames.join(", ")}] | executor: ${toolExecutor ? "yes" : "no"}`);
+    } else {
+      console.log("[agent-exec] No tools passed to agent");
+    }
+
     const sdkMessages: SdkMessageParam[] = messages.map((m) => ({
       role: m.role,
       content: m.content,
@@ -69,36 +114,46 @@ export function createAgentExecutionModule(): AgentExecutionModule {
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
 
-    // Loop to handle multi-turn tool use. The LLM may respond with tool calls
-    // and stop_reason "tool_use", expecting tool results before continuing with text.
-    // We send acknowledgment results and let the LLM continue until it finishes with text.
     for (let turn = 0; turn <= MAX_TOOL_CONTINUATIONS; turn++) {
       const stream = client.messages.stream({
         model,
         max_tokens: maxTokens,
-        system: config.systemPrompt,
+        system: [
+          {
+            type: "text" as const,
+            text: config.systemPrompt,
+            cache_control: { type: "ephemeral" as const },
+          },
+        ],
         messages: sdkMessages,
-        ...(tools && { tools }),
-        // Only apply forced tool_choice on the first turn
+        ...(sdkTools && { tools: sdkTools }),
         ...(toolChoice && turn === 0 && { tool_choice: toolChoice }),
       });
 
-      // Track tool calls from this turn for continuation
       let currentToolName: string | null = null;
       let currentToolJson = "";
-      const turnToolBlocks: SdkContentBlock[] = [];
 
       for await (const event of stream) {
-        if (event.type === "content_block_start" && event.content_block.type === "tool_use") {
-          currentToolName = event.content_block.name;
-          currentToolJson = "";
-        } else if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-          yield { type: "text", content: event.delta.text };
-        } else if (event.type === "content_block_delta" && event.delta.type === "input_json_delta") {
-          currentToolJson += event.delta.partial_json;
+        if (event.type === "content_block_start") {
+          const block = event.content_block as { type: string; name?: string };
+          if (block.type === "tool_use") {
+            currentToolName = block.name ?? null;
+            currentToolJson = "";
+          } else if (block.type === "server_tool_use") {
+            // Server tool starting (web_search, web_fetch, code_execution)
+            console.log(`[agent-exec] SERVER TOOL CALL: ${block.name}`);
+            yield { type: "server_tool_start", toolName: block.name ?? "unknown" };
+          }
+        } else if (event.type === "content_block_delta") {
+          if (event.delta.type === "text_delta") {
+            yield { type: "text", content: event.delta.text };
+          } else if (event.delta.type === "input_json_delta") {
+            currentToolJson += event.delta.partial_json;
+          }
         } else if (event.type === "content_block_stop" && currentToolName) {
           try {
             const input = JSON.parse(currentToolJson) as Record<string, unknown>;
+            console.log(`[agent-exec] CUSTOM TOOL CALL: ${currentToolName} | input: ${JSON.stringify(input).slice(0, 200)}`);
             yield { type: "tool_call", name: currentToolName, input };
           } catch {
             // Malformed tool JSON — skip
@@ -108,12 +163,11 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         }
       }
 
-      // Check the final message
       let finalMessage: Anthropic.Message;
       try {
         finalMessage = await stream.finalMessage();
       } catch {
-        break; // Stream errored — stop
+        break;
       }
 
       totalInputTokens += finalMessage.usage.input_tokens;
@@ -124,36 +178,74 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         break;
       }
 
-      // If the LLM wants to continue with tool results, send acknowledgments
-      if (finalMessage.stop_reason === "tool_use" && tools) {
+      // Handle pause_turn — server tool paused, continue the turn
+      if (finalMessage.stop_reason === "pause_turn") {
+        sdkMessages.push({ role: "assistant", content: finalMessage.content });
+        continue;
+      }
+
+      // Handle custom tool use continuations
+      if (finalMessage.stop_reason === "tool_use" && sdkTools) {
         const toolUseBlocks = finalMessage.content.filter(
           (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
         );
 
         if (toolUseBlocks.length === 0) break;
 
-        // Add the assistant's response (with tool calls) to the message history
+        const toolResults: Array<{
+          type: "tool_result";
+          tool_use_id: string;
+          content: string;
+        }> = [];
+
+        for (const block of toolUseBlocks) {
+          const blockInput = block.input as Record<string, unknown>;
+
+          if (isServerToolName(block.name, tools)) {
+            // Server tools handled by Anthropic infrastructure — shouldn't reach here
+            toolResults.push({
+              type: "tool_result",
+              tool_use_id: block.id,
+              content: "Acknowledged.",
+            });
+          } else if (toolExecutor) {
+            // Execute custom tool (Exa, etc.)
+            console.log(`[agent-exec] EXECUTING CUSTOM TOOL: ${block.name} | input: ${JSON.stringify(blockInput).slice(0, 200)}`);
+            try {
+              const result = await toolExecutor(block.name, blockInput);
+              console.log(`[agent-exec] TOOL RESULT (${block.name}): ${result.slice(0, 150)}...`);
+              toolResults.push({
+                type: "tool_result",
+                tool_use_id: block.id,
+                content: result,
+              });
+            } catch (error) {
+              const errMsg = error instanceof Error ? error.message : "Tool execution failed";
+              console.error(`[agent-exec] TOOL ERROR (${block.name}): ${errMsg}`);
+              toolResults.push({
+                type: "tool_result",
+                tool_use_id: block.id,
+                content: `Error: ${errMsg}`,
+              });
+            }
+          } else {
+            // No executor — acknowledge (backward compatibility)
+            toolResults.push({
+              type: "tool_result",
+              tool_use_id: block.id,
+              content: "Acknowledged.",
+            });
+          }
+        }
+
         sdkMessages.push({ role: "assistant", content: finalMessage.content });
-
-        // Add tool results as the next user message
-        sdkMessages.push({
-          role: "user",
-          content: toolUseBlocks.map((block) => ({
-            type: "tool_result" as const,
-            tool_use_id: block.id,
-            content: "Acknowledged.",
-          })),
-        });
-
-        // Continue the loop — the LLM will generate more text/tool calls
+        sdkMessages.push({ role: "user", content: toolResults });
         continue;
       }
 
-      // stop_reason is "end_turn" or something else — done
       break;
     }
 
-    // Yield total usage across all turns
     if (totalInputTokens > 0 || totalOutputTokens > 0) {
       yield {
         type: "usage",

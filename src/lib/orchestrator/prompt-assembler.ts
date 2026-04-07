@@ -2,8 +2,13 @@ import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope } from ".
 import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory } from "../memory/types";
 import type { Tool, ToolCall } from "../agent-execution/types";
+import { getArchetype } from "../agent-management/archetypes";
 
-const SPECIALIST_GUARDRAIL = `\n\nIMPORTANT: You are a specialist. Never output [CREATE_AGENT], suggest creating agents, or try to manage the team. Focus only on your task. Team management is the team lead's job.`;
+const SPECIALIST_GUARDRAIL = `\n\nIMPORTANT — Specialist Rules:
+- Focus ONLY on YOUR role's part of the task. If you are a Researcher, research. If you are a Writer, write. Do not do other specialists' work.
+- If the user's message mentions other team members by name or asks for work outside your role ("have Alex write it", "get the analyst to review"), IGNORE that part. The system handles delegation automatically — you just do YOUR job.
+- Never address other specialists in your output ("Alex, please create..."). You are writing for the USER, not for your teammates.
+- Never output [CREATE_AGENT] or suggest creating agents. Team management is the team lead's job.`;
 
 /**
  * Format a snake_case section key into Title Case for display.
@@ -106,7 +111,13 @@ export function buildMemoryBlock(memories: ScoredMemory[]): string {
  * Compile a system prompt for an agent, either from structured fields
  * or falling back to the stored systemPrompt string.
  *
- * Injects PCP context if contextSections are provided.
+ * Composition order:
+ *   1. Agent identity + personality (from interview / structured fields)
+ *   2. Archetype behavioral protocol (runtime-injected from archetypes.ts)
+ *   3. PCP context (if provided)
+ *
+ * The protocol is injected at runtime, not stored in the DB — so existing
+ * agents get it immediately and protocol updates apply to all agents instantly.
  */
 export function compileSystemPrompt(
   agent: AgentTemplate,
@@ -133,6 +144,14 @@ export function compileSystemPrompt(
     }
   } else {
     prompt = agent.systemPrompt;
+  }
+
+  // Inject archetype behavioral protocol (methodology rules baked into the archetype)
+  if (agent.archetype) {
+    const archetype = getArchetype(agent.archetype);
+    if (archetype?.behavioralProtocol) {
+      prompt += `\n\n${archetype.behavioralProtocol}`;
+    }
   }
 
   if (contextSections && contextSections.length > 0) {
@@ -415,6 +434,8 @@ export function parseReviewToolCall(toolCall: ToolCall | undefined): ReviewResul
 /**
  * Build the review handoff: team lead evaluates specialist output quality.
  * Uses the submit_review tool for guaranteed structured output (no JSON parsing).
+ *
+ * Adds archetype-specific review criteria (e.g., research agents must cite sources).
  */
 export function assembleReviewHandoff(
   leadName: string,
@@ -423,6 +444,9 @@ export function assembleReviewHandoff(
   contextSections?: ContextSection[],
   history?: ChatMessage[],
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
+  // Check if any specialist is a researcher — triggers research-specific review criteria
+  const hasResearcher = specialistOutputs.some((o) => o.archetype === "researcher");
+
   let systemPrompt = `You are ${leadName}, reviewing your team's work. You are talking about YOUR person — address them directly, never refer to them as "the user" in third person.
 
 Evaluate the specialist output against what they asked for:
@@ -432,6 +456,18 @@ Evaluate the specialist output against what they asked for:
 4. Short follow-ups like "yes", "do it", "go ahead", "ya lets do it" that clearly reference something from the conversation ARE the request — approve them, don't ask for clarification.
 
 Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.`;
+
+  if (hasResearcher) {
+    systemPrompt += `
+
+RESEARCH QUALITY CHECK — apply these additional criteria to the researcher's output:
+- Did the specialist cite specific sources (URLs, titles, publication dates)?
+- Does the output read like it was actually researched (specific facts, sourced claims, current information) or like it was generated from general knowledge (vague, unsourced, potentially outdated)?
+- If the research involves identifying something (a species, company, law, product, person), did the specialist confirm the identity before diving into detail?
+- Did the specialist distinguish between confirmed findings and provisional claims?
+
+If the output lacks sources or appears to be unsourced general-knowledge synthesis rather than actual research, verdict should be "revise" with feedback directing the specialist to use their search tools and cite sources.`;
+  }
 
   if (contextSections && contextSections.length > 0) {
     systemPrompt += buildPcpBlock(contextSections);
@@ -496,13 +532,12 @@ export function assembleSynthesisHandoff(
   systemPrompt += `
 
 ## Presenting Your Team's Work
-You are speaking DIRECTLY to the user. This is YOUR response to them — not a delegation, not instructions to a specialist.
-- Lead with the answer. Don't narrate the process ("First Ming researched, then...").
-- NEVER write delegation text like "DELEGATE TO...", "Please create...", or instructions addressed to a specialist. You are talking to the user, not your team.
-- If one specialist produced the deliverable, present it directly with light framing.
-- If multiple contributed, synthesize the key result.
-- Add your own judgment where it helps. Keep framing brief — the specialist output is the value.
-- CAPABILITY GAP CHECK: Compare what the user ASKED TO DO (write, analyze, code, plan, etc.) with each specialist's ROLE. If a specialist was asked to do work outside their role (e.g., a Researcher wrote a paper draft, or an Analyst created marketing copy), present their output first, then on a new paragraph acknowledge that this task is outside their specialty and name the specific type of specialist the user should create (e.g., "For ongoing paper writing, a dedicated Writer would serve you better than ZaZa"). End with [CREATE_AGENT]. Don't flag this if the mismatch was minor or the output fully met the user's need.`;
+You are speaking DIRECTLY to the user. This is YOUR response to them.
+- NEVER write delegation text like "DELEGATE TO..." or address specialists. You talk to the user.
+- NEVER narrate the process ("First Maya researched, then Alex wrote..."). The user already saw the specialist bubbles.
+- When multiple specialists contributed (e.g., Researcher → Writer pipeline): present the FINAL specialist's output as the deliverable. The earlier specialist's work was input, not output. Don't repeat or re-summarize the intermediate research — the user already saw it in the specialist bubble.
+- Keep your framing to 1-2 sentences max, then present the final output. The specialist work IS the value — don't rewrite it.
+- Add your own judgment only if something needs clarification or a caveat the specialists missed.`;
 
   if (memoryBlock) {
     systemPrompt += memoryBlock;

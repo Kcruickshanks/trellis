@@ -9,6 +9,7 @@ import type { ConversationModule } from "../../conversation/types";
 import type { ContextProfileModule, ContextSection, SectionKey, UpdateSource } from "../../context-profile/types";
 import type { SessionModule } from "../../session/types";
 import type { MemoryModule } from "../../memory/types";
+import type { ToolsModule, ResolvedTools } from "../../tools/types";
 
 /**
  * Creates a mock AgentExecutionModule for testing.
@@ -174,6 +175,16 @@ export function createMockMemory(): MemoryModule {
     }),
     deleteMemory: async () => {},
     pinMemory: async () => {},
+  };
+}
+
+/** Creates a minimal mock ToolsModule for orchestrator tests (no real API calls) */
+export function createMockTools(): ToolsModule {
+  const emptyResolved: ResolvedTools = { tools: [], executor: undefined };
+  return {
+    resolveToolsForAgent: () => emptyResolved,
+    getTaskFamilies: () => [],
+    buildDefaultToolConfig: () => ({ webSearch: true, webFetch: true, exa: false }),
   };
 }
 

@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS agents (
   -- Phase 6b: team lead flag
   is_team_lead BOOLEAN DEFAULT FALSE,        -- true for the user's designated Team Lead agent
   introduced BOOLEAN DEFAULT FALSE,          -- true once the team lead has introduced this agent to the user
+  -- Phase 7b: task family and tool configuration
+  task_family TEXT,                          -- task specialization from interview (e.g. competitor_research, blog_content)
+  tool_config JSONB DEFAULT '{}',            -- tool configuration derived from archetype + task family
   created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
   updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
 );

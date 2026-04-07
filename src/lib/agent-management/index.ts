@@ -23,7 +23,8 @@ const EXTRACT_TOOL: Tool = {
       field: {
         type: "string",
         enum: ["name", "archetype", "avatarEmoji", "personalitySummary", "domain",
-               "systemPrompt", "agentStructure", "contextSection", "userContext", "phase"],
+               "systemPrompt", "agentStructure", "contextSection", "userContext", "phase",
+               "taskFamily"],
         description: "The type of data being extracted.",
       },
       value: {
@@ -200,6 +201,9 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
             updatedExtractedData.agentStructure = structure;
             yield { type: "extraction", field: "agentStructure", value: structure };
           }
+        } else if (field === "taskFamily") {
+          updatedExtractedData.taskFamily = value;
+          yield { type: "extraction", field: "taskFamily", value };
         } else {
           updatedExtractedData[field] = value;
           cardUpdate[field] = value;
@@ -303,8 +307,10 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
         output_example: agentStructure?.outputExample ?? '',
         input_examples: agentStructure?.inputExamples ?? [],
         gotchas: agentStructure?.gotchas ?? '',
+        // Task family (Phase 7b) — tool_config resolved at runtime by tools module
+        task_family: (extracted.taskFamily as string) ?? null,
       })
-      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, created_at, updated_at")
+      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, task_family, tool_config, created_at, updated_at")
       .single();
 
     if (error || !agentRow) {
@@ -340,7 +346,7 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
   async function getAgent(agentId: string): Promise<Agent | null> {
     const { data, error } = await db
       .from("agents")
-      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, created_at, updated_at")
+      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, task_family, tool_config, created_at, updated_at")
       .eq("id", agentId)
       .single();
 
@@ -350,7 +356,7 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
 
   async function updateAgent(
     agentId: string,
-    fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain" | "triggerPhrases" | "contextRequirements" | "steps" | "outputExample" | "inputExamples" | "gotchas" | "isTeamLead">>,
+    fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain" | "triggerPhrases" | "contextRequirements" | "steps" | "outputExample" | "inputExamples" | "gotchas" | "isTeamLead" | "taskFamily" | "toolConfig">>,
   ): Promise<Agent> {
     const dbFields: Record<string, unknown> = { updated_at: new Date().toISOString() };
     if (fields.name !== undefined) dbFields.name = fields.name;
@@ -367,12 +373,14 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
     if (fields.inputExamples !== undefined) dbFields.input_examples = fields.inputExamples;
     if (fields.gotchas !== undefined) dbFields.gotchas = fields.gotchas;
     if (fields.isTeamLead !== undefined) dbFields.is_team_lead = fields.isTeamLead;
+    if (fields.taskFamily !== undefined) dbFields.task_family = fields.taskFamily;
+    if (fields.toolConfig !== undefined) dbFields.tool_config = fields.toolConfig;
 
     const { data, error } = await db
       .from("agents")
       .update(dbFields)
       .eq("id", agentId)
-      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, created_at, updated_at")
+      .select("id, team_id, name, role, system_prompt, model, sort_order, archetype, avatar_emoji, personality_summary, domain, trigger_phrases, context_requirements, steps, output_example, input_examples, gotchas, is_team_lead, interview_origin, parent_agent_id, task_family, tool_config, created_at, updated_at")
       .single();
 
     if (error || !data) throw new Error(`Failed to update agent: ${error?.message}`);
@@ -421,6 +429,8 @@ function mapAgentRow(row: Record<string, unknown>): Agent {
     inputExamples: (row.input_examples as string[]) ?? [],
     gotchas: (row.gotchas as string) ?? '',
     isTeamLead: (row.is_team_lead as boolean) ?? false,
+    taskFamily: (row.task_family as string) ?? null,
+    toolConfig: row.tool_config ? (row.tool_config as Record<string, unknown>) : null,
   };
 }
 

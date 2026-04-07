@@ -1,23 +1,42 @@
-/** Configuration for an agent call */
-export interface AgentConfig {
-  /** System prompt that defines this agent's behavior */
-  systemPrompt: string;
-  /** Which Claude model to use */
-  model?: string;
-  /** Max tokens for the response */
-  maxTokens?: number;
-  /** Tools available to the agent */
-  tools?: Tool[];
-  /** Force the agent to use a specific tool */
-  toolChoice?: ToolChoice;
-}
+// src/lib/agent-execution/types.ts
 
-/** A tool definition passed to the LLM */
-export interface Tool {
+/** A custom tool definition passed to the LLM */
+export interface CustomTool {
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
 }
+
+/** A server-side tool executed by Anthropic (web search, web fetch, etc.) */
+export interface ServerTool {
+  type: string;
+  name: string;
+  max_uses?: number;
+  allowed_callers?: string[];
+  allowed_domains?: string[];
+  blocked_domains?: string[];
+  user_location?: Record<string, unknown>;
+  max_content_tokens?: number;
+  citations?: { enabled: boolean };
+}
+
+/** Union of all tool types */
+export type Tool = CustomTool | ServerTool;
+
+/** Type guard: is this a server tool? */
+export function isServerTool(tool: Tool): tool is ServerTool {
+  return "type" in tool && !("input_schema" in tool);
+}
+
+/**
+ * Function that executes a custom tool call and returns the result.
+ * The agent-execution module calls this when it encounters a tool_use
+ * block for a non-server tool during streaming.
+ */
+export type ToolExecutor = (
+  toolName: string,
+  input: Record<string, unknown>,
+) => Promise<string>;
 
 /** Controls which tool (if any) the LLM must use */
 export interface ToolChoice {
@@ -30,6 +49,22 @@ export interface ToolChoice {
 export interface ToolCall {
   name: string;
   input: Record<string, unknown>;
+}
+
+/** Configuration for an agent call */
+export interface AgentConfig {
+  /** System prompt that defines this agent's behavior */
+  systemPrompt: string;
+  /** Which Claude model to use */
+  model?: string;
+  /** Max tokens for the response */
+  maxTokens?: number;
+  /** Tools available to the agent */
+  tools?: Tool[];
+  /** Force the agent to use a specific tool */
+  toolChoice?: ToolChoice;
+  /** Executor for custom tools — called when the LLM uses a non-server tool */
+  toolExecutor?: ToolExecutor;
 }
 
 /** A single message in a conversation */
@@ -52,7 +87,9 @@ export type StreamChunk =
   | { type: "text"; content: string }
   | { type: "truncated" }
   | { type: "usage"; inputTokens: number; outputTokens: number }
-  | { type: "tool_call"; name: string; input: Record<string, unknown> };
+  | { type: "tool_call"; name: string; input: Record<string, unknown> }
+  | { type: "server_tool_start"; toolName: string; query?: string }
+  | { type: "server_tool_result"; toolName: string; resultCount?: number };
 
 /** The module interface — what the factory returns */
 export interface AgentExecutionModule {

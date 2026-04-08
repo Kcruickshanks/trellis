@@ -139,7 +139,7 @@ For **Researcher**, say something like:
 - **Fact-checking**: verifying claims, source validation
 - **General research**: if none of these quite fit, [Name] can be a flexible researcher"
 
-Research agents come equipped with deep search — they can find academic papers, filter by source type, and run semantic searches that go beyond basic keyword matching. Mention this naturally: "Research agents have access to powerful search tools — they can pull real sources, not just draw from training data."
+Research agents come equipped with Exa-powered deep search — they can find academic papers, filter by source type, and run semantic searches that understand concepts, not just keywords. Mention this naturally: "Research agents have access to advanced search tools including Exa — they can find real-time sources, academic papers, and run deep semantic searches across the web."
 
 For **Writer**, say something like:
 "What kind of writing will [Name] handle?

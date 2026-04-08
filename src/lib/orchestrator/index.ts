@@ -273,7 +273,8 @@ export function createOrchestrator({
     // Giving it web_search causes it to second-guess specialists and produce conflicting answers.
 
     // ── Review phase (non-streaming, hidden from user) ─────────────────────
-    yield { type: "status", content: `${leadName} is reviewing...` };
+    // No status message here — if synthesis or revision follows, those phases show their own status.
+    // This avoids the "reviewing..." ghost when review leads to approve with no team lead response.
 
     let reviewResult: ReviewResult = { verdict: "approve" };
     try {
@@ -330,10 +331,42 @@ export function createOrchestrator({
       }
     }
 
-    // ── Skip synthesis for single-agent approvals — redundant bubble ──────
-    if (specialistOutputs.length === 1 && reviewResult.verdict === "approve") {
-      yield { type: "agent_done", agent: leadName };
-      return;
+    // ── Skip or shorten synthesis for approved work ───────────────────────
+    if (reviewResult.verdict === "approve") {
+      // Single agent: specialist bubble is the complete answer — skip entirely
+      if (specialistOutputs.length === 1) {
+        yield { type: "agent_done", agent: leadName };
+        return;
+      }
+
+      // Sequential pipeline (researcher → writer): the last specialist's output IS the
+      // deliverable. Don't re-stream content — just give a brief closing acknowledgment.
+      const hasSequentialPipeline = specialistOutputs.some((o) => o.archetype === "researcher")
+        && specialistOutputs.some((o) => o.archetype === "writer" || o.archetype === "communicator");
+
+      if (hasSequentialPipeline) {
+        yield { type: "status", content: `${leadName} is preparing your response...` };
+        yield { type: "agent_start", agent: leadName, role: "Team Lead" };
+
+        const closingPrompt = `${directAnswerPrompt}\n\n## Brief Closing\nYour specialists just completed their work (visible in their bubbles above). You already introduced the task to the user before the specialists started — do NOT repeat that introduction or explain what each specialist did. Write ONLY 1-2 sentences saying the work is ready and inviting feedback. Keep it warm and brief.`;
+        let closingContent = "";
+        for await (const chunk of agentExecution.streamAgent(
+          { systemPrompt: closingPrompt },
+          [...history, { role: "user" as const, content: userMessage }],
+        )) {
+          if (chunk.type === "text") {
+            yield { type: "text", content: chunk.content };
+            closingContent += chunk.content;
+          } else if (chunk.type === "usage") {
+            session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(() => {});
+          }
+        }
+        conversation.addMessage(conversationId, { role: "assistant", content: closingContent }).catch(() => {});
+        yield { type: "agent_done", agent: leadName };
+        return;
+      }
+
+      // Parallel multi-agent: fall through to full synthesis (connecting separate outputs adds value)
     }
 
     // ── Revision phase (one round max, non-streaming) ──────────────────────
@@ -527,6 +560,18 @@ export function createOrchestrator({
     const hasResearcher = specialists.some((a) => a.archetype === "researcher");
     const hasWriter = specialists.some((a) => a.archetype === "writer" || a.archetype === "communicator");
     const needsSequential = hasResearcher && hasWriter;
+
+    // ── Team lead kickoff — brief intro before specialists start ──────────
+    const teamLead = team.agents.find((a) => a.isTeamLead);
+    const leadName = teamLead?.name ?? "Trellis";
+    const specialistNames = specialists.map((a) => `${a.name} (${a.role})`);
+    const kickoff = specialistNames.length === 2
+      ? `${specialistNames[0]} will go first, then ${specialistNames[1]} will build on that work.`
+      : `The team is on it — ${specialistNames.join(", ")}.`;
+    yield { type: "agent_start", agent: leadName, role: "Team Lead" };
+    yield { type: "text", content: kickoff };
+    yield { type: "agent_done", agent: leadName };
+    conversation.addMessage(conversationId, { role: "assistant", content: kickoff }).catch(() => {});
 
     if (needsSequential) {
       // ── Sequential path: agents build on each other's output ──────────────

@@ -317,19 +317,46 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
               ]);
             } else if (json.type === "tool_activity") {
               const toolName = json.toolName as string;
-              const detail = json.detail as string | undefined;
-              // Tool activity is transient — replace any previous tool_activity status
-              // with the new one so only the latest shows. Marked with isToolActivity
-              // so they can be cleaned up when the stream ends.
-              setMessages((prev) => [
-                ...prev.filter((m) => !m.isToolActivity),
-                {
-                  id: uuid(),
-                  role: "status" as const,
-                  content: `🔍 ${toolName}: ${detail ?? "searching..."}`,
-                  isToolActivity: true,
-                },
-              ]);
+              const TOOL_DISPLAY: Record<string, { icon: string; label: string }> = {
+                exa_search: { icon: "🧬", label: "Deep Research" },
+                web_search: { icon: "🔍", label: "Web Search" },
+                web_fetch: { icon: "📄", label: "Reading page" },
+              };
+              const TOOL_PRIORITY: Record<string, number> = {
+                exa_search: 3,
+                web_fetch: 2,
+                web_search: 1,
+              };
+              const display = TOOL_DISPLAY[toolName] ?? { icon: "🔍", label: toolName };
+              const priority = TOOL_PRIORITY[toolName] ?? 0;
+              // Merge tool info into the active working status (shows above agent bubble)
+              // Only upgrade — never replace a higher-priority tool with a lower one
+              setMessages((prev) => {
+                const filtered = prev.filter((m) => !m.isToolActivity);
+                // Find last active working status (manual loop for browser compat)
+                let activeIdx = -1;
+                for (let i = filtered.length - 1; i >= 0; i--) {
+                  if (filtered[i].isWorkingActive) { activeIdx = i; break; }
+                }
+                if (activeIdx >= 0) {
+                  const original = filtered[activeIdx];
+                  if (priority >= (original.toolPriority ?? 0)) {
+                    const updated = [...filtered];
+                    updated[activeIdx] = {
+                      ...original,
+                      toolDisplay: `${display.icon} ${display.label}`,
+                      toolPriority: priority,
+                    };
+                    return updated;
+                  }
+                  return filtered;
+                }
+                // Fallback: standalone tool_activity if no active working status
+                return [
+                  ...filtered,
+                  { id: uuid(), role: "status" as const, content: `${display.icon} ${display.label}`, isToolActivity: true },
+                ];
+              });
             } else if (json.type === "gap_suggestion") {
               // Code-level capability gap detection — router identified a missing specialist role.
               // Render as a persistent suggestion card (not transient — stays visible after stream).
@@ -347,8 +374,9 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
             } else if (json.type === "status") {
               setHasStartedResponse(true);
               setMessages((prev) => [
-                ...prev,
-                { id: uuid(), role: "status", content: json.content },
+                // Freeze previous working statuses before adding new one
+                ...prev.map((m) => m.isWorkingActive ? { ...m, isWorkingActive: false } : m),
+                { id: uuid(), role: "status", content: json.content, isWorkingActive: true },
               ]);
             } else if (json.type === "agent_start") {
               // Flush previous agent if one was in progress
@@ -379,6 +407,8 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                 stopFlushing(currentAgentId);
                 currentAgentId = null;
               }
+              // Freeze any active working statuses and clear their tool display
+              setMessages((prev) => prev.map((m) => m.isWorkingActive ? { ...m, isWorkingActive: false, toolDisplay: undefined, toolPriority: undefined } : m));
               // Final flush for a parallel agent
               const agentBuffer = parallelAccumulated.get(json.agent as string);
               if (agentBuffer !== undefined) {

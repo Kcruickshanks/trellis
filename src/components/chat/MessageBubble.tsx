@@ -1,12 +1,103 @@
 "use client";
 
-import React from "react";
+import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
 
 const CREATE_AGENT_MARKER = "[CREATE_AGENT]";
+
+// ── Fun working status phrases (role-keyed, with fallback) ────────────────
+const WORKING_PHRASES: Record<string, string[]> = {
+  researching: [
+    "Diving into the archives...",
+    "Following the citation trail...",
+    "Cross-referencing sources...",
+    "Sifting through the data...",
+    "Checking one more thing...",
+    "Found something interesting...",
+  ],
+  writing: [
+    "Finding the right words...",
+    "Drafting the opening hook...",
+    "Polishing the prose...",
+    "Rearranging paragraphs...",
+    "Adding the finishing touches...",
+    "Almost ready to read...",
+  ],
+  reviewing: [
+    "Reading with a critical eye...",
+    "Checking for loose threads...",
+    "Red pen in hand...",
+    "Verifying the details...",
+    "Making sure it shines...",
+  ],
+  analyzing: [
+    "Crunching the numbers...",
+    "Looking for patterns...",
+    "Building the picture...",
+    "Connecting the dots...",
+    "Running the analysis...",
+  ],
+  _default: [
+    "Thinking deeply...",
+    "Making connections...",
+    "Working on it...",
+    "Almost there...",
+    "Putting it together...",
+  ],
+};
+
+const WORKING_ICONS: Record<string, string> = {
+  researching: "🔬",
+  writing: "✍️",
+  reviewing: "📋",
+  analyzing: "📊",
+  working: "⚙️",
+  preparing: "✨",
+};
+
+/** Matches status like "Maya is researching..." and extracts the agent name + verb */
+function parseWorkingStatus(content: string): { agent: string; verb: string } | null {
+  const match = content.match(/^(.+?) is (\w+)\.\.\.$/);
+  return match ? { agent: match[1], verb: match[2] } : null;
+}
+
+/** Animated working status with rotating fun phrases and a bouncing icon.
+ *  When `isActive` is false, freezes on the last shown phrase with no animation.
+ *  `toolDisplay` renders a subtle subtitle showing which tool the agent is using. */
+function WorkingStatus({ agent, verb, isActive = true, toolDisplay }: { agent: string; verb: string; isActive?: boolean; toolDisplay?: string }) {
+  const [phraseIndex, setPhraseIndex] = useState<number | null>(null);
+  const phrases = WORKING_PHRASES[verb] ?? WORKING_PHRASES._default;
+  const icon = WORKING_ICONS[verb] ?? "⚙️";
+
+  useEffect(() => {
+    if (!isActive) return;
+    const interval = setInterval(() => {
+      setPhraseIndex((prev) => (prev === null ? 0 : (prev + 1) % phrases.length));
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [phrases.length, isActive]);
+
+  return (
+    <div className="py-1 pl-1">
+      <p className="flex items-center gap-2 text-sm text-text-secondary">
+        <span className={`inline-block text-base ${isActive ? "animate-bounce" : ""}`} style={isActive ? { animationDuration: "1.5s" } : undefined}>
+          {icon}
+        </span>
+        <span className="italic">
+          {phraseIndex !== null
+            ? phrases[phraseIndex]
+            : `${agent} is ${verb}...`}
+        </span>
+      </p>
+      {toolDisplay && (
+        <p className="pl-7 mt-0.5 text-xs text-text-secondary/70">{toolDisplay}</p>
+      )}
+    </div>
+  );
+}
 
 function stripCreateAgentMarker(content: string): string {
   return content.replace(CREATE_AGENT_MARKER, "").trim();
@@ -104,6 +195,9 @@ export interface MessageBubbleMsg {
   isMemorySuggestion?: boolean;
   isStreaming?: boolean;
   isToolActivity?: boolean;
+  isWorkingActive?: boolean;
+  toolDisplay?: string;
+  toolPriority?: number;
   isGapSuggestion?: boolean;
   gapArchetype?: string;
   memoryType?: string;
@@ -132,6 +226,9 @@ function areEqual(prev: MessageBubbleProps, next: MessageBubbleProps): boolean {
     prev.msg.isMemoryBadge === next.msg.isMemoryBadge &&
     prev.msg.isMemorySuggestion === next.msg.isMemorySuggestion &&
     prev.msg.isGapSuggestion === next.msg.isGapSuggestion &&
+    prev.msg.isWorkingActive === next.msg.isWorkingActive &&
+    prev.msg.toolDisplay === next.msg.toolDisplay &&
+    prev.msg.toolPriority === next.msg.toolPriority &&
     prev.isLoading === next.isLoading
   );
 }
@@ -247,6 +344,10 @@ function MessageBubbleInner({
   }
 
   if (msg.role === "status") {
+    const working = parseWorkingStatus(msg.content);
+    if (working) {
+      return <WorkingStatus agent={working.agent} verb={working.verb} isActive={msg.isWorkingActive !== false} toolDisplay={msg.toolDisplay} />;
+    }
     return (
       <p className="text-sm italic text-text-secondary py-1 pl-1">{msg.content}</p>
     );

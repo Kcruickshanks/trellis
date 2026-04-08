@@ -8,7 +8,23 @@ interface Message {
   id: string;
   role: "user" | "assistant";
   content: string;
+  isStreaming?: boolean;
 }
+
+const BUILDING_PHRASES = [
+  "Calibrating neural pathways...",
+  "Loading domain expertise...",
+  "Organizing the filing cabinet...",
+  "Sharpening their pencils...",
+  "Reviewing the employee handbook...",
+  "Picking out a desk plant...",
+  "Practicing their handshake...",
+  "Reading up on the job description...",
+  "Setting up their workspace...",
+  "Brewing the first pot of coffee...",
+  "Memorizing everyone's names...",
+  "Choosing their Slack avatar...",
+];
 
 interface InterviewChatProps {
   sessionId: string;
@@ -39,6 +55,7 @@ export function InterviewChat({
   const [isFinalized, setIsFinalized] = useState(false);
   const [generatingPhase, setGeneratingPhase] = useState(false);
   const [agentName, setAgentName] = useState<string | null>(null);
+  const [buildingPhraseIndex, setBuildingPhraseIndex] = useState<number | null>(null);
   const greetingSentRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -50,6 +67,17 @@ export function InterviewChat({
   useEffect(() => {
     scrollToBottom();
   }, [messages, scrollToBottom]);
+
+  // Rotate fun building phrases during agent finalization
+  useEffect(() => {
+    if (!generatingPhase || isFinalized) return;
+    const interval = setInterval(() => {
+      setBuildingPhraseIndex((prev) =>
+        prev === null ? 0 : (prev + 1) % BUILDING_PHRASES.length,
+      );
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [generatingPhase, isFinalized]);
 
   // Send initial greeting once when session starts — ref guard prevents React Strict Mode double-fire.
   // If chatContext is provided (from the "Create a new teammate" button in chat), include it
@@ -99,7 +127,7 @@ export function InterviewChat({
       const assistantId = `assistant-${Date.now()}`;
       setMessages((prev) => [
         ...prev,
-        { id: assistantId, role: "assistant", content: "" },
+        { id: assistantId, role: "assistant", content: "", isStreaming: true },
       ]);
 
       let buffer = "";
@@ -139,7 +167,7 @@ export function InterviewChat({
               // Replace raw streamed text (which may contain [EXTRACT: ...] markers) with clean text
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantId ? { ...m, content: event.content } : m,
+                  m.id === assistantId ? { ...m, content: event.content, isStreaming: false } : m,
                 ),
               );
               break;
@@ -229,7 +257,7 @@ export function InterviewChat({
                 className={`max-w-[420px] rounded-xl px-4 py-3 text-sm leading-relaxed ${
                   msg.role === "user"
                     ? "bg-[var(--color-accent-primary)] text-[var(--color-bg-primary)]"
-                    : "prose prose-sm max-w-none bg-[var(--color-bg-surface)] text-[var(--color-text-primary)] prose-p:my-1 prose-ul:my-1 prose-ol:my-1 prose-li:my-0.5 prose-strong:text-inherit prose-headings:text-inherit"
+                    : `prose prose-sm max-w-none bg-[var(--color-bg-surface)] text-[var(--color-text-primary)] prose-p:my-1 prose-ul:my-1 prose-ol:my-1 prose-li:my-0.5 prose-strong:text-inherit prose-headings:text-inherit${msg.isStreaming ? " streaming-content" : ""}`
                 }`}
               >
                 {msg.role === "assistant" ? (
@@ -258,7 +286,9 @@ export function InterviewChat({
             </div>
             <div className="rounded-xl bg-[var(--color-bg-surface)] px-4 py-3 text-sm text-[var(--color-text-secondary)]">
               <span className="animate-pulse">
-                {agentName ? <>Building {agentName}&apos;s abilities...</> : "Building your new teammate..."}
+                {buildingPhraseIndex !== null
+                  ? BUILDING_PHRASES[buildingPhraseIndex]
+                  : agentName ? `Building ${agentName}'s abilities...` : "Building your new teammate..."}
               </span>
             </div>
           </div>

@@ -135,7 +135,7 @@ describe("orchestrator — single_agent intent", () => {
 });
 
 describe("orchestrator — team intent", () => {
-  it("executes all three agents sequentially, then team lead reviews and synthesizes", async () => {
+  it("executes all three agents sequentially, brief closing for approved pipeline", async () => {
     let streamCallCount = 0;
     let executeCallCount = 0;
     const mock = createMockAgentExecution({
@@ -148,7 +148,7 @@ describe("orchestrator — team intent", () => {
         if (streamCallCount === 1) yield { type: "text" as const, content: "Research output" };
         if (streamCallCount === 2) yield { type: "text" as const, content: "Written draft" };
         if (streamCallCount === 3) yield { type: "text" as const, content: "Final review" };
-        if (streamCallCount === 4) yield { type: "text" as const, content: "Team lead synthesis" };
+        if (streamCallCount === 4) yield { type: "text" as const, content: "Brief closing" };
       },
     });
 
@@ -165,15 +165,22 @@ describe("orchestrator — team intent", () => {
     const events = await collectEvents(orchestrator.handleMessage("Write a blog post", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
     const agentStarts = events.filter((e) => e.type === "agent_start");
-    // 3 specialists + 1 team lead synthesis = 4
-    expect(agentStarts).toHaveLength(4);
-    expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Riley", role: "Researcher" });
-    expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Morgan", role: "Writer" });
-    expect(agentStarts[2]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
-    expect(agentStarts[3]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
+    // 1 team lead kickoff + 3 specialists + 1 team lead brief closing = 5
+    expect(agentStarts).toHaveLength(5);
+    expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" }); // kickoff
+    expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Riley", role: "Researcher" });
+    expect(agentStarts[2]).toEqual({ type: "agent_start", agent: "Morgan", role: "Writer" });
+    expect(agentStarts[3]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
+    expect(agentStarts[4]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" }); // closing
 
     const agentDones = events.filter((e) => e.type === "agent_done");
-    expect(agentDones).toHaveLength(4);
+    expect(agentDones).toHaveLength(5);
+
+    // No team lead "is reviewing..." status event — review step is silent
+    const teamLeadReviewStatus = events.filter(
+      (e) => e.type === "status" && "content" in e && (e.content as string).includes("Trellis is reviewing"),
+    );
+    expect(teamLeadReviewStatus).toHaveLength(0);
 
     expect(events[events.length - 1]).toEqual({ type: "done" });
   });

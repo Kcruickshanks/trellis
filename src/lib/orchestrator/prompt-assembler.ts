@@ -181,6 +181,10 @@ export function compileSystemPrompt(
     }
   }
 
+  // Inject Trellis platform awareness — all agents should know what platform they're part of
+  prompt += `\n\n## Platform Context
+You are part of Trellis, an AI team platform where users build personalized teams of specialized AI agents. Each agent has a defined role and expertise. The user interacts with their team through a shared chat interface. You do not need to explain this unless the user asks about the tool or platform.`;
+
   if (contextSections && contextSections.length > 0) {
     prompt += buildPcpBlock(contextSections);
   }

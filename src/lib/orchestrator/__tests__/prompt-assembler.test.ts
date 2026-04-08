@@ -196,6 +196,12 @@ describe("compileSystemPrompt", () => {
     expect(promptSpec).not.toContain("Specialist Rules");
   });
 
+  it("includes Trellis platform awareness in compiled prompt", () => {
+    const prompt = compileSystemPrompt(structuredAgent);
+    expect(prompt).toContain("Trellis");
+    expect(prompt).toContain("AI team platform");
+  });
+
   it("appends PCP block when contextSections with content are provided", () => {
     const sections = [
       makeSection("identity", "Senior product manager"),

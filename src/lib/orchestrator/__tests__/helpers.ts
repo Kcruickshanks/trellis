@@ -94,18 +94,23 @@ export function createMockSession(): SessionModule {
       startedAt: new Date(),
       lastActivityAt: new Date(),
       endedAt: null,
+      precheckConfirmed: 0,
+      precheckOverridden: 0,
     }),
     touchSession: async () => {},
     logTokens: async () => {},
     endSession: async () => {},
     getExpiredSessions: async () => [],
     getSession: async () => null,
+    logPrecheckDecision: async () => {},
   };
 }
 
 /** Creates a minimal mock MemoryModule for orchestrator tests */
 export function createMockMemory(): MemoryModule {
   return {
+    embedQuery: async () => [],
+    searchWithVector: async () => [],
     saveMemory: async (input) => ({
       id: "mem-test",
       userId: input.userId,

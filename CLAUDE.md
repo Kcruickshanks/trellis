@@ -166,8 +166,9 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Phase 7: Memory + Cross-Conversation Intelligence + Session System** — COMPLETE
 - **Phase 7b: Agent Tools, Archetype Interviews, Streaming Performance** — COMPLETE
 - **Phase 7c: Research Quality + Routing Simplification** — COMPLETE
+- **Phase 8a: Memory Intelligence + Token Budgeting + Pre-check Telemetry** — COMPLETE
 
-### What Phases 1-7 Delivered
+### What Phases 1-8a Delivered
 
 1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
 2. **Chat Shell** — Chat UI with message list + input ✅
@@ -179,6 +180,7 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 8. **Memory + Sessions + Cross-Conversation Intelligence** — Session system (server-side, 2hr timeout, token tracking), memory module (4 types: lessons, knowledge, habits, decisions), Voyage AI embeddings for semantic search, hybrid retrieval (semantic + keyword via RRF), memory injection into team lead prompts, inline memory detection during review, agent introduction system (`introduced` DB flag), team lead dispatch override (pre-check overrides router for contextual follow-ups), interview context passing from chat, specialist [CREATE_AGENT] guardrails, review step gets full conversation history + PCP, global tool use refactor (router/review/interview all use structured tool calls) ✅
 9. **Agent Tools + Archetype Interviews + Streaming Performance** — Anthropic web search + web fetch (server tools, `allowed_callers: ["direct"]` required for Sonnet 4) for all agents, Exa neural search for Researchers only, task family branching in specialist interviews (researcher/writer/analyst/strategist), `task_family` stored on agents table, always-render-Markdown streaming with fade-in animation + blinking cursor, team lead self-introduction on first chat load, synthesis skip for single-agent approve, [SYSTEM: messages filtered from LLM history, parallel DB setup + fire-and-forget saves, memoized MessageBubble component, remark-gfm + @tailwindcss/typography for full Markdown quality ✅
 10. **Research Quality + Routing Simplification** — Archetype behavioral protocols (runtime-injected methodology rules per archetype, ~400 words for Researcher, ~200 words for others), research review backstop (review checks for source citations and tool use), centralized gap detection via router `missingRole` field (code-level guarantee, replaced 5 scattered prompt-based gap checks), pre-check switched to Haiku for faster direct responses, tool resolution bug fix (empty `tool_config` no longer overrides archetype defaults), sequential pipeline role scoping (downstream agents don't re-research; first agent gets task-scoping note), tool_activity UI transient (only latest shows, removed on stream end), agent intro messages include agent name/role/domain, synthesis step has no search tools (presents specialist work, doesn't re-research), loosened limits (MAX_TOOL_CONTINUATIONS 5→10, DEFAULT_MAX_TOKENS 4096→8192, web_search max_uses 5→10, web_fetch max_uses 3→8, Exa text 1500→3000 chars), terminal tool-use logging for debugging ✅
+11. **Memory Intelligence + Token Budgeting + Pre-check Telemetry** — Per-agent archetype-aware memory type filtering (`memory-selector.ts`: each archetype gets only the memory types relevant to its job), hard 800-token budget on memory injection (`buildMemoryBlock` in `prompt-assembler.ts`: lessons first, low-confidence capped at 5, budget is a parameter for test overrides), parallel embed + just-in-time per-agent memory retrieval (embedding starts in parallel with Haiku routing; each agent fetches its own filtered memories immediately before execution), pre-check telemetry via two session counters (`precheck_confirmed`/`precheck_overridden` on `sessions` table, atomically incremented via SQL function), 12 new tests covering archetype mappings, fallback behavior, agentId passthrough, and token budget enforcement ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -397,6 +399,10 @@ Functional but rough. Consider better spacing, transitions, or a sidebar approac
 - **Empty toolConfig fallback**: If `tool_config` in the DB is `{}` (empty JSON, not null), `resolveTools()` falls through to archetype defaults instead of treating all flags as false. This was a critical bug that caused agents to get 0 tools.
 - **Quality over cost for research**: Kyle prioritizes research quality over token cost savings. Loosened limits are acceptable. Budget enforcement needed before scaling but not before prototype testing.
 - **Agent introductions include identity**: The `[SYSTEM:` intro message for new specialists includes the agent's actual name, role, domain, and personality summary — preventing the team lead from hallucinating the wrong identity.
+- **Archetype-aware memory type prioritization**: Each agent archetype receives a filtered subset of memory types rather than the full pool. Researcher: `[knowledge, lesson]`; Writer: `[lesson, habit]`; Analyst: `[knowledge, decision]`; Strategist: `[decision, knowledge, lesson]`; Engineer: `[knowledge, lesson, decision]`; Reviewer: `[lesson, habit]`; Team Lead: `[habit, decision, lesson]`. Priority map lives in `src/lib/orchestrator/memory-selector.ts`. Reduces noise in agent context so each agent gets memory types relevant to its job.
+- **Hard token budget on memory injection**: `buildMemoryBlock` in `prompt-assembler.ts` enforces an 800-token ceiling (`MEMORY_TOKEN_BUDGET` constant in `memory-selector.ts`) using a ~4 chars/token heuristic. Lessons placed first (highest LLM recall position), low-confidence memories capped at 5 and placed last. Budget is a parameter to enable test overrides. Constant passed explicitly to `buildMemoryBlock` to keep them in sync.
+- **Parallel embed + just-in-time per-agent memory retrieval**: Query embedding starts in parallel with the Haiku routing call (likely finishes during routing). Each agent fetches its filtered memories immediately before execution via a `getAgentMemoryBlock` closure — not as a single bulk fetch at request start. Keeps retrieval targeted and avoids pre-fetching context for agents that may not run.
+- **Pre-check telemetry via session counters**: Two integer columns (`precheck_confirmed`, `precheck_overridden`) added to `sessions` table via migration `20260407_001_precheck_telemetry.sql`. `increment_precheck_counter` SQL function atomically updates the appropriate counter after each pre-check decision. Purpose: measure whether the Team Lead's dispatch override adds routing value before deciding whether to keep, tune, or remove the pre-check.
 
 ---
 
@@ -410,7 +416,8 @@ src/
     orchestrator/         → Layer 1: intent routing + handoffs + review ✅
       types.ts            → OrchestratorEvent, HandoffEnvelope, RouteDecision, etc.
       router.ts           → Haiku intent classification (direct/single_agent/team)
-      prompt-assembler.ts → Handoff envelopes + review/revision/synthesis assembly
+      prompt-assembler.ts → Handoff envelopes + review/revision/synthesis assembly + buildMemoryBlock (800-token budget)
+      memory-selector.ts  → Per-agent archetype-aware memory type filtering + MEMORY_TOKEN_BUDGET constant
       utils.ts            → Shared utilities (extractJson)
       index.ts            → createOrchestrator() factory + reviewAndSynthesize
     templates/            → Hardcoded team/agent configs ✅

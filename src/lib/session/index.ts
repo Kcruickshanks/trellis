@@ -14,6 +14,8 @@ interface SessionRow {
   started_at: string;
   last_activity_at: string;
   ended_at: string | null;
+  precheck_confirmed?: number;
+  precheck_overridden?: number;
 }
 
 function rowToSession(row: SessionRow): Session {
@@ -28,6 +30,8 @@ function rowToSession(row: SessionRow): Session {
     startedAt: new Date(row.started_at),
     lastActivityAt: new Date(row.last_activity_at),
     endedAt: row.ended_at ? new Date(row.ended_at) : null,
+    precheckConfirmed: row.precheck_confirmed ?? 0,
+    precheckOverridden: row.precheck_overridden ?? 0,
   };
 }
 
@@ -88,6 +92,13 @@ export function createSessionModule(db: Database): SessionModule {
     });
   }
 
+  async function logPrecheckDecision(sessionId: string, confirmed: boolean): Promise<void> {
+    await db.rpc('increment_precheck_counter', {
+      p_session_id: sessionId,
+      p_confirmed: confirmed,
+    });
+  }
+
   async function endSession(sessionId: string, summary?: string): Promise<void> {
     const updates: Record<string, unknown> = {
       status: 'completed',
@@ -127,5 +138,6 @@ export function createSessionModule(db: Database): SessionModule {
     endSession,
     getExpiredSessions,
     getSession,
+    logPrecheckDecision,
   };
 }

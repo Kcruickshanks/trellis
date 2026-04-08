@@ -43,6 +43,11 @@ function formatAge(date: Date): string {
   return `${Math.floor(days / 30)} months ago`;
 }
 
+/** Rough token estimate: ~4 chars per token (standard heuristic for English text). */
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
 /**
  * R5: Build the "What You Remember" memory block for injection into the team lead's prompt.
  *
@@ -52,12 +57,13 @@ function formatAge(date: Date): string {
  * Budget: ~2,000 tokens max. High-confidence (finalScore >= 0.85) listed directly.
  * Low-confidence listed under a "less sure" heading with instruction to ask the user.
  */
-export function buildMemoryBlock(memories: ScoredMemory[]): string {
+export function buildMemoryBlock(memories: ScoredMemory[], tokenBudget = 800): string {
   if (memories.length === 0) return "";
 
   const HIGH_THRESHOLD = 0.85;
+  const LOW_CONFIDENCE_CAP = 5;
   const highConf = memories.filter((m) => m.finalScore >= HIGH_THRESHOLD);
-  const lowConf = memories.filter((m) => m.finalScore < HIGH_THRESHOLD).slice(0, 5);
+  const lowConf = memories.filter((m) => m.finalScore < HIGH_THRESHOLD).slice(0, LOW_CONFIDENCE_CAP);
 
   const typeHeadings: Record<string, string> = {
     lesson: "Lessons — always follow these",
@@ -67,6 +73,10 @@ export function buildMemoryBlock(memories: ScoredMemory[]): string {
   };
 
   const sections: string[] = [];
+
+  let tokensUsed = 0;
+  const header = '\n\n## What You Remember\n';
+  tokensUsed += estimateTokens(header);
 
   // Group high-confidence by type
   const byType: Record<string, ScoredMemory[]> = {};
@@ -80,27 +90,44 @@ export function buildMemoryBlock(memories: ScoredMemory[]): string {
   for (const type of typeOrder) {
     const items = byType[type];
     if (!items?.length) continue;
-    const lines = items
-      .map((m) => {
-        const age = formatAge(m.createdAt);
-        const qualifier = m.contextQualifier ? ` (${m.contextQualifier})` : "";
-        return `- ${m.content}${qualifier} (${age})`;
-      })
-      .join("\n");
-    sections.push(`[${typeHeadings[type]}]\n${lines}`);
+
+    // Account for type heading token cost before entering item loop
+    const typeHeading = `[${typeHeadings[type]}]\n`;
+    if (tokensUsed + estimateTokens(typeHeading) > tokenBudget) continue;
+    tokensUsed += estimateTokens(typeHeading);
+
+    const sectionLines: string[] = [];
+    for (const m of items) {
+      const age = formatAge(m.createdAt);
+      const qualifier = m.contextQualifier ? ` (${m.contextQualifier})` : "";
+      const line = `- ${m.content}${qualifier} (${age})`;
+      if (tokensUsed + estimateTokens(line) > tokenBudget) break;
+      tokensUsed += estimateTokens(line);
+      sectionLines.push(line);
+    }
+    if (sectionLines.length > 0) {
+      sections.push(`${typeHeading}${sectionLines.join("\n")}`);
+      // Account for section separator between groups
+      tokensUsed += estimateTokens("\n\n");
+    }
   }
 
   // Low-confidence context at the end (R5 placement)
   if (lowConf.length > 0) {
-    const lines = lowConf
-      .map((m) => {
+    const lowConfHeader = `[Relevant context you're less sure about — confirm with the user if useful]\n`;
+    if (tokensUsed + estimateTokens(lowConfHeader) <= tokenBudget) {
+      const lines: string[] = [];
+      for (const m of lowConf) {
         const age = formatAge(m.createdAt);
-        return `- ${m.content} (${age})`;
-      })
-      .join("\n");
-    sections.push(
-      `[Relevant context you're less sure about — confirm with the user if useful]\n${lines}`
-    );
+        const line = `- ${m.content} (${age})`;
+        if (tokensUsed + estimateTokens(line) > tokenBudget) break;
+        tokensUsed += estimateTokens(line);
+        lines.push(line);
+      }
+      if (lines.length > 0) {
+        sections.push(`${lowConfHeader}${lines.join("\n")}`);
+      }
+    }
   }
 
   if (sections.length === 0) return "";

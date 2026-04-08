@@ -9,6 +9,8 @@ export interface Session {
   startedAt: Date;
   lastActivityAt: Date;
   endedAt: Date | null;
+  precheckConfirmed: number;
+  precheckOverridden: number;
 }
 
 export interface SessionModule {
@@ -24,4 +26,6 @@ export interface SessionModule {
   getExpiredSessions(timeoutMs?: number): Promise<Session[]>;
   /** Get a session by ID. */
   getSession(sessionId: string): Promise<Session | null>;
+  /** Increment pre-check telemetry counter (fire-and-forget safe). */
+  logPrecheckDecision(sessionId: string, confirmed: boolean): Promise<void>;
 }

@@ -412,6 +412,33 @@ describe("buildMemoryBlock", () => {
     const block = buildMemoryBlock([mem]);
     expect(block).toContain("for client emails");
   });
+
+  it("is backward compatible — omitting tokenBudget still returns non-empty block", () => {
+    const mem = makeScoredMemory({ finalScore: 0.9 });
+    const block = buildMemoryBlock([mem]);
+    expect(block).toContain("## What You Remember");
+    expect(block).toContain("Always use formal tone");
+  });
+
+  it("enforces token budget — tight budget excludes later items", () => {
+    // Each memory has ~200 char content (~50 tokens). Budget of 100 fits at most 1-2 items.
+    const longContent = "A".repeat(200);
+    const mems = Array.from({ length: 5 }, (_, i) =>
+      makeScoredMemory({ id: `mem-${i}`, content: `${longContent} item-${i}`, finalScore: 0.9, type: "lesson" })
+    );
+    const full = buildMemoryBlock(mems);
+    const tight = buildMemoryBlock(mems, 100);
+    expect(tight.length).toBeLessThan(full.length);
+    // The tight budget should exclude at least some items
+    const fullMatches = (full.match(/item-/g) ?? []).length;
+    const tightMatches = (tight.match(/item-/g) ?? []).length;
+    expect(tightMatches).toBeLessThan(fullMatches);
+  });
+
+  it("returns empty string when token budget is 0", () => {
+    const mem = makeScoredMemory({ finalScore: 0.9 });
+    expect(buildMemoryBlock([mem], 0)).toBe("");
+  });
 });
 
 describe("parseReviewToolCall — memory extraction", () => {

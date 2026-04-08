@@ -66,6 +66,15 @@ export interface ListOptions {
 export interface MemoryModule {
   saveMemory(memory: NewMemory): Promise<Memory>;
   getRelevantMemories(userId: string, query: string, opts?: RetrievalOptions): Promise<ScoredMemory[]>;
+  /** Embed a query string and return the raw vector. No DB call. */
+  embedQuery(query: string): Promise<number[]>;
+  /** Search memories using a pre-computed embedding vector. */
+  searchWithVector(
+    userId: string,
+    queryVector: number[],
+    queryText: string,
+    opts?: RetrievalOptions,
+  ): Promise<ScoredMemory[]>;
   confirmMemory(id: string): Promise<void>;
   dismissMemory(id: string): Promise<void>;
   supersedeMemory(id: string, newContent: string): Promise<Memory>;

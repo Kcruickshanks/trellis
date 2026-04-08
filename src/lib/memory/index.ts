@@ -114,19 +114,22 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     return rowToMemory(data as MemoryRow);
   }
 
-  async function getRelevantMemories(
+  async function embedQuery(query: string): Promise<number[]> {
+    return embedding.embed(query);
+  }
+
+  async function searchWithVector(
     userId: string,
-    query: string,
+    queryVector: number[],
+    queryText: string,
     opts: RetrievalOptions = {},
   ): Promise<ScoredMemory[]> {
     const { agentId, types, limit = 15 } = opts;
 
-    const queryVector = await embedding.embed(query);
-
     const { data, error } = await db.rpc('hybrid_memory_search', {
       p_user_id: userId,
       p_query_embedding: JSON.stringify(queryVector),
-      p_query_text: query,
+      p_query_text: queryText,
       p_limit: limit,
       p_agent_id: agentId ?? null,
       p_types: types ?? null,
@@ -167,6 +170,15 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     }
 
     return scored;
+  }
+
+  async function getRelevantMemories(
+    userId: string,
+    query: string,
+    opts: RetrievalOptions = {},
+  ): Promise<ScoredMemory[]> {
+    const queryVector = await embedQuery(query);
+    return searchWithVector(userId, queryVector, query, opts);
   }
 
   async function confirmMemory(id: string): Promise<void> {
@@ -264,6 +276,8 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
   return {
     saveMemory,
     getRelevantMemories,
+    embedQuery,
+    searchWithVector,
     confirmMemory,
     dismissMemory,
     supersedeMemory,

@@ -9,7 +9,7 @@ import type { TeamTemplate } from "../shared-types/team";
 import type { ConversationModule } from "../conversation/types";
 import type { ContextProfileModule, ContextSection } from "../context-profile/types";
 import type { SessionModule } from "../session/types";
-import type { MemoryModule, ScoredMemory, MemoryType, MemorySource, MemoryConfidence } from "../memory/types";
+import type { MemoryModule, MemoryType, MemorySource, MemoryConfidence } from "../memory/types";
 import { createRouter } from "./router";
 import {
   assembleAgentHandoff,
@@ -22,6 +22,7 @@ import {
   buildMemoryBlock,
   type ReviewResult,
 } from "./prompt-assembler";
+import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
 
 const ROLE_VERBS: Record<string, string> = {
   Researcher: "researching",
@@ -75,19 +76,8 @@ export function createOrchestrator({
     // Touch session to keep it alive
     session.touchSession(sessionId).catch(() => {});
 
-    // Retrieve relevant memories for this message
-    const teamLead = team.agents.find((a) => a.isTeamLead);
-    const teamLeadId = teamLead?.id;
-    let relevantMemories: ScoredMemory[] = [];
-    try {
-      relevantMemories = await memory.getRelevantMemories(userId, message, {
-        agentId: teamLeadId,
-        limit: 15,
-      });
-    } catch {
-      // Memory retrieval is non-critical
-    }
-    const memoryBlock = buildMemoryBlock(relevantMemories);
+    // Start embedding in parallel with routing — memories aren't needed until agent execution
+    const embedPromise = memory.embedQuery(message).catch(() => null);
 
     const lastAgentId = conv?.lastAgentId ?? undefined;
 
@@ -108,9 +98,9 @@ export function createOrchestrator({
 
     yield { type: "status", content: "Thinking..." };
 
-    // Find the last agent's ID for routing context
-    const lastAgentTemplateId = lastAgentId
-      ? team.agents.find((a) => a.id === lastAgentId)?.id
+    // Find the last agent's ID for routing context (verify it's still in the team roster)
+    const lastAgentTemplateId = lastAgentId && team.agents.some((a) => a.id === lastAgentId)
+      ? lastAgentId
       : undefined;
 
     const decision = await router.classifyIntent(message, history, lastAgentTemplateId);
@@ -119,13 +109,27 @@ export function createOrchestrator({
       session.logTokens(sessionId, decision.inputTokens, decision.outputTokens ?? 0).catch(() => {});
     }
 
+    // Await the embedding (started above, likely finished during router call)
+    const queryVector = await embedPromise;
+
+    // Helper: retrieve and format memories for a specific agent just before it executes
+    async function getAgentMemoryBlock(archetype: string | undefined, agentId?: string): Promise<string> {
+      if (!queryVector) return '';
+      try {
+        const memories = await selectMemoriesForAgent(memory, userId, queryVector, message, archetype, agentId);
+        return buildMemoryBlock(memories, MEMORY_TOKEN_BUDGET);
+      } catch {
+        return '';
+      }
+    }
+
     try {
       if (decision.intent === "direct") {
-        yield* handleDirect(message, history, conversationId, allSections, memoryBlock, sessionId, userId);
+        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock);
       } else if (decision.intent === "single_agent") {
-        yield* handleSingleAgent(decision.agentId, message, history, conversationId, baseSections, allSections, memoryBlock, userId, sessionId);
+        yield* handleSingleAgent(decision.agentId, message, history, conversationId, baseSections, allSections, userId, sessionId, getAgentMemoryBlock);
       } else {
-        yield* handleTeam(message, history, conversationId, baseSections, allSections, memoryBlock, userId, sessionId);
+        yield* handleTeam(message, history, conversationId, baseSections, allSections, userId, sessionId, getAgentMemoryBlock);
       }
     } catch (error) {
       console.error("[orchestrator] handleMessage error:", error);
@@ -147,13 +151,18 @@ export function createOrchestrator({
     message: string,
     history: ChatMessage[],
     conversationId: string,
+    baseSections: ContextSection[],
     contextSections: ContextSection[],
-    memoryBlock: string,
     sessionId: string,
     userId: string,
+    getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
+    const teamLeadId = teamLead?.id;
+
+    // Retrieve memories for the team lead just-in-time
+    const memoryBlock = await getAgentMemoryBlock('team_lead', teamLeadId);
 
     // ── Team lead pre-check: confirm or override the router's "direct" decision ──
     // The team lead has full context and can dispatch to a specialist if the router
@@ -177,6 +186,9 @@ export function createOrchestrator({
       const toolCall = intentResult.toolCalls?.[0];
       if (toolCall?.name === "resolve_direct_intent") {
         const input = toolCall.input as { action: string; agentName?: string; task?: string };
+        const confirmed = input.action === "answer";
+        session.logPrecheckDecision(sessionId, confirmed).catch(() => {});
+        console.log(`[orchestrator] pre-check: ${confirmed ? 'confirmed direct' : `overridden → ${input.agentName ?? 'unknown'}`}`);
         if (input.action === "dispatch" && input.agentName && input.task) {
           const targetAgent = team.agents.find(
             (a) => a.name.toLowerCase() === input.agentName!.toLowerCase() && !a.isTeamLead,
@@ -184,7 +196,7 @@ export function createOrchestrator({
           if (targetAgent) {
             yield* handleSingleAgent(
               targetAgent.id, input.task, history, conversationId,
-              contextSections, contextSections, memoryBlock, userId, sessionId,
+              baseSections, contextSections, userId, sessionId, getAgentMemoryBlock,
             );
             return;
           }
@@ -248,12 +260,13 @@ export function createOrchestrator({
     conversationId: string,
     baseSections: ContextSection[],
     allSections: ContextSection[],
-    memoryBlock: string,
     userId: string,
     sessionId: string,
+    getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
+    const teamLeadId = teamLead?.id;
     // NOTE: Do NOT give the review/synthesis steps search tools.
     // The review step only gets the submit_review tool (forced via toolChoice).
     // The synthesis step's job is to PRESENT specialist output, not do its own research.
@@ -386,13 +399,14 @@ export function createOrchestrator({
     yield { type: "status", content: `${leadName} is preparing your response...` };
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
+    const synthesisMemoryBlock = await getAgentMemoryBlock('team_lead', teamLeadId);
     const synthesisEnvelope = assembleSynthesisHandoff(
       directAnswerPrompt,
       userMessage,
       history,
       specialistOutputs,
       allSections,
-      memoryBlock,
+      synthesisMemoryBlock,
     );
 
     let fullContent = "";
@@ -419,9 +433,9 @@ export function createOrchestrator({
     conversationId: string,
     contextSections: ContextSection[],
     allContextSections: ContextSection[] = [],
-    memoryBlock: string,
     userId: string,
     sessionId: string,
+    getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
   ): AsyncIterable<OrchestratorEvent> {
     // Find the specialist. Fallback to first non-team-lead specialist, NOT the team lead.
     const specialists = team.agents.filter((a) => !a.isTeamLead);
@@ -430,9 +444,12 @@ export function createOrchestrator({
 
     // If no specialist found (all agents are team lead, or agentId was invalid), fall through to direct
     if (!agent) {
-      yield* handleDirect(message, history, conversationId, allContextSections, memoryBlock, sessionId, userId);
+      // NOTE: When falling back to direct, we don't have baseSections available here.
+      // Use allContextSections for both parameters as a fallback.
+      yield* handleDirect(message, history, conversationId, allContextSections, allContextSections, sessionId, userId, getAgentMemoryBlock);
       return;
     }
+    const memoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
     const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock);
     const verb = ROLE_VERBS[agent.role] ?? "working";
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
@@ -483,7 +500,7 @@ export function createOrchestrator({
 
     // Team lead reviews and synthesizes
     const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent, archetype: agent.archetype ?? undefined }];
-    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
+    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock);
   }
 
   async function* handleTeam(
@@ -492,16 +509,16 @@ export function createOrchestrator({
     conversationId: string,
     contextSections: ContextSection[],
     allContextSections: ContextSection[] = [],
-    memoryBlock: string,
     userId: string,
     sessionId: string,
+    getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
   ): AsyncIterable<OrchestratorEvent> {
     // Only run specialist agents — the team lead is the orchestrator, not a worker
     const specialists = team.agents.filter((a) => !a.isTeamLead);
 
     // If only 1 specialist, fall through to single agent instead of a "team" run
     if (specialists.length <= 1 && specialists[0]) {
-      yield* handleSingleAgent(specialists[0].id, message, history, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
+      yield* handleSingleAgent(specialists[0].id, message, history, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock);
       return;
     }
 
@@ -531,7 +548,8 @@ export function createOrchestrator({
           : message;
 
         // Each agent receives the prior agents' outputs as context
-        const envelope = assembleAgentHandoff(agent, scopedMessage, history, outputs, contextSections, memoryBlock);
+        const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
+        const envelope = assembleAgentHandoff(agent, scopedMessage, history, outputs, contextSections, agentMemoryBlock);
         const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
         // Downstream agents in a sequential pipeline (e.g., Writer after Researcher) don't get
@@ -592,7 +610,7 @@ export function createOrchestrator({
       }
 
       conversation.updateLastAgent(conversationId, lastAgent.id).catch(() => {});
-      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
+      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock);
     } else {
       // ── Parallel path: independent specialists run simultaneously ──────────
       // Emit agent_start for all specialists upfront so bubbles appear immediately
@@ -603,10 +621,13 @@ export function createOrchestrator({
       }
 
       // Run all specialists in parallel — no agent sees another's output (priorOutputs: [])
+      // NOTE: Each agent makes its own searchWithVector DB call (N calls for N specialists).
+      // A future optimization: one broad fetch + in-memory archetype filtering to reduce to 1 call.
       const results = await Promise.all(
         specialists.map(async (agent) => {
+          const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
           const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
-          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock);
+          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, agentMemoryBlock);
           let fullContent = "";
           let wasTruncated = false;
           const chunks: OrchestratorEvent[] = [];
@@ -667,7 +688,7 @@ export function createOrchestrator({
         archetype: r.agent.archetype ?? undefined,
       }));
 
-      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, memoryBlock, userId, sessionId);
+      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock);
     }
   }
 

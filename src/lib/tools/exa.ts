@@ -103,7 +103,11 @@ export function createExaExecutor(exaConfig?: AgentToolConfig["exaConfig"]): Too
       if (exaConfig?.excludeDomains?.length) searchOptions.excludeDomains = exaConfig.excludeDomains;
 
       // Use search() — searchAndContents() is deprecated in the current exa-js SDK
-      const result = await exa.search(query, searchOptions as Parameters<typeof exa.search>[1]);
+      // 30-second timeout prevents hanging the entire agent execution pipeline
+      const result = await Promise.race([
+        exa.search(query, searchOptions as Parameters<typeof exa.search>[1]),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Exa search timed out after 30s")), 30_000)),
+      ]);
 
       if (!result.results || result.results.length === 0) {
         return "No results found for this query. Try broadening your search or using different terms.";

@@ -168,8 +168,9 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Phase 7c: Research Quality + Routing Simplification** — COMPLETE
 - **Phase 8a: Memory Intelligence + Token Budgeting + Pre-check Telemetry** — COMPLETE
 - **Phase 8b: UX Polish + Cost Reduction + Platform Identity** — COMPLETE
+- **Phase 8c: Task Decomposition** — COMPLETE
 
-### What Phases 1-8b Delivered
+### What Phases 1-8c Delivered
 
 1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
 2. **Chat Shell** — Chat UI with message list + input ✅
@@ -183,6 +184,7 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 10. **Research Quality + Routing Simplification** — Archetype behavioral protocols (runtime-injected methodology rules per archetype, ~400 words for Researcher, ~200 words for others), research review backstop (review checks for source citations and tool use), centralized gap detection via router `missingRole` field (code-level guarantee, replaced 5 scattered prompt-based gap checks), pre-check switched to Haiku for faster direct responses, tool resolution bug fix (empty `tool_config` no longer overrides archetype defaults), sequential pipeline role scoping (downstream agents don't re-research; first agent gets task-scoping note), tool_activity UI transient (only latest shows, removed on stream end), agent intro messages include agent name/role/domain, synthesis step has no search tools (presents specialist work, doesn't re-research), loosened limits (MAX_TOOL_CONTINUATIONS 5→10, DEFAULT_MAX_TOKENS 4096→8192, web_search max_uses 5→10, web_fetch max_uses 3→8, Exa text 1500→3000 chars), terminal tool-use logging for debugging ✅
 11. **Memory Intelligence + Token Budgeting + Pre-check Telemetry** — Per-agent archetype-aware memory type filtering (`memory-selector.ts`: each archetype gets only the memory types relevant to its job), hard 800-token budget on memory injection (`buildMemoryBlock` in `prompt-assembler.ts`: lessons first, low-confidence capped at 5, budget is a parameter for test overrides), parallel embed + just-in-time per-agent memory retrieval (embedding starts in parallel with Haiku routing; each agent fetches its own filtered memories immediately before execution), pre-check telemetry via two session counters (`precheck_confirmed`/`precheck_overridden` on `sessions` table, atomically incremented via SQL function), 12 new tests covering archetype mappings, fallback behavior, agentId passthrough, and token budget enforcement ✅
 12. **UX Polish + Cost Reduction + Platform Identity** — Trellis platform awareness injected into all agent system prompts (specialists now answer "what is this tool?" correctly), interview "training data" language replaced with Exa-focused capability descriptions, team lead review status ("is reviewing...") removed (no ghost status when review leads to approve), pipeline synthesis replaced with brief 1-2 sentence closing (~95% cost reduction for approved Researcher→Writer tasks), rotating fun building phrases during agent finalization (12 contextual messages cycle every 2.5s), interview chat gets `streaming-content` fade-in animation matching chat behavior ✅
+13. **Task Decomposition** — Team lead decomposes requests into scoped task briefs via Haiku before dispatching specialists. Each specialist receives ONLY their brief (no raw message, no full history). Review compares output against the brief. Replaces Phase 7c pipeline scoping notes. "No promises" guardrail prevents team lead from hallucinating re-dispatch. Exa 30s timeout prevents agent execution hangs. Pipeline closing no longer re-decomposes the task. Silent `.catch(() => {})` replaced with console.warn logging (~30 instances). ChatPanel event handler fallback for unrecognized events. 19 new tests ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -331,11 +333,11 @@ These are designed but not scheduled:
 
 Active issues and feature gaps, ordered by severity. These should be addressed in upcoming phases.
 
-### 1. Team lead should be the sole conversational partner (task decomposition) — HIGH
+### 1. ~~Team lead should be the sole conversational partner (task decomposition)~~ — RESOLVED (Phase 8c)
 
-Currently, specialists receive the raw user message and must figure out what's "theirs" vs other specialists' work. This causes researchers to write content, writers to re-research, etc. The team lead should decompose multi-step requests into scoped task briefs for each specialist. Phase 7c added a pipeline scoping note as a band-aid, but the proper fix is having the team lead write task briefs before dispatching. This is a structural refactor of the orchestrator — plan carefully.
+Resolved in Phase 8c. Team lead now decomposes requests into scoped task briefs via Haiku before dispatching specialists. Specialists receive only their brief, not the raw message or full history. Review compares against briefs. Phase 7c scoping notes retained as fallback only.
 
-**Related UX vision**: Kyle envisions a side-by-side editor for content tasks — left panel for conversation/status, right panel for the live deliverable where users can edit and collaborate with agents. This replaces chat bubbles for content work and would be part of the Execution Theater evolution.
+**Related UX vision (still open)**: Kyle envisions a side-by-side editor for content tasks — left panel for conversation/status, right panel for the live deliverable where users can edit and collaborate with agents. This replaces chat bubbles for content work and would be part of the Execution Theater evolution.
 
 ### 2. Researcher architecture: one adaptive vs. multiple domain-locked — HIGH (OPEN DECISION)
 
@@ -409,6 +411,12 @@ Functional but rough. Consider better spacing, transitions, or a sidebar approac
 - **No "training data" in user-facing text**: Interview prompts and agent descriptions never mention "training data" or "training data cutoffs". Users expect web access as baseline. The differentiator highlighted is Exa's semantic search capabilities. Internal behavioral protocols (in archetypes.ts) may still reference training data for agent methodology guidance.
 - **Pipeline brief closing replaces full synthesis**: For approved Researcher→Writer pipelines, the team lead streams a 1-2 sentence closing ("work is complete, let me know if you want revisions") instead of re-streaming the entire specialist output. Saves ~95% of synthesis cost ($0.01-0.02 vs $0.25-0.35). Full synthesis still runs for: parallel multi-agent tasks, revise verdicts, and ask_user verdicts.
 - **Review status is silent**: The `reviewAndSynthesize` function no longer emits a "is reviewing..." status before the review call. This prevents ghost status messages when review leads to approve with no team lead response. Synthesis/revision/question phases still show their own status messages.
+- **Task decomposition via Haiku**: After routing, the team lead decomposes requests into scoped `TaskBrief` objects (one per specialist) via a forced `decompose_task` tool call on Haiku. Each brief has: task, focus, avoidance, optional relevantContext, optional downstreamNote. Specialists receive ONLY their brief (no raw message, no history). Review compares output against the brief. Falls back to raw message + Phase 7c scoping note if decomposition fails. Cost: ~$0.002 per decomposition. `DECOMPOSE_TASK_TOOL` + `assembleDecomposition()` + `parseDecompositionToolCall()` + `briefToUserMessage()` in prompt-assembler.ts. `maxTokens: 1024` for the Haiku call (512 was too low — Haiku omitted the briefs array).
+- **"No promises" guardrail**: Team lead base prompt (`buildBaseDirectPrompt` in content-team.ts) explicitly prohibits promising to restart, re-dispatch, or re-run specialist work. The team lead generates text — it cannot control execution. Users are told to ask again if work needs correction.
+- **Pipeline closing uses synthetic message**: The brief closing step (after approved Researcher→Writer pipeline) receives a synthetic user message ("The specialists have finished their work.") instead of the raw request + full history. This prevents the team lead from re-decomposing the task during closing.
+- **Review compares against task briefs**: `assembleReviewHandoff` accepts optional `briefs?: TaskBrief[]`. When present, each specialist's output is paired with their brief (Task/Focus/Boundaries) so the review step has explicit acceptance criteria. Raw user message is also included as "Original User Request" for context.
+- **Exa 30-second timeout**: `exa.search()` wrapped in `Promise.race` with 30s timeout. Prevents Exa API hangs from stalling the entire agent execution pipeline. Timeout error caught by existing catch block and returned as a message to the agent.
+- **Silent catch logging**: All `.catch(() => {})` in the orchestrator (~30 instances) replaced with `.catch(err => console.warn('[orchestrator]', err?.message ?? err))`. Non-blocking but visible during development.
 
 ---
 

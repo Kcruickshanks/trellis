@@ -5,6 +5,7 @@ import type {
   AgentResult,
   StreamChunk,
 } from "../../agent-execution/types";
+import type { TaskBrief } from "../types";
 import type { ConversationModule } from "../../conversation/types";
 import type { ContextProfileModule, ContextSection, SectionKey, UpdateSource } from "../../context-profile/types";
 import type { SessionModule } from "../../session/types";
@@ -220,5 +221,34 @@ export function createMockContextProfile(): ContextProfileModule {
     updateSection: async (userId, key) => makeSection(userId, key),
     proposeUpdate: async (userId, key) => ({ accepted: false, section: makeSection(userId, key) }),
     initializeSections: async () => {},
+  };
+}
+
+/**
+ * Build a mock executeAgent result for the decomposition step (decompose_task tool call).
+ * Pass the same briefs array you want the orchestrator to dispatch with.
+ */
+export function decompositionResult(
+  briefs: Array<{
+    agentId: string;
+    agentName: string;
+    task: string;
+    focus: string;
+    avoidance: string;
+    relevantContext?: string;
+    downstreamNote?: string;
+  }>,
+): { content: string; inputTokens: number; outputTokens: number; toolCalls: Array<{ name: string; input: Record<string, unknown> }> } {
+  return {
+    content: "",
+    inputTokens: 100,
+    outputTokens: 50,
+    toolCalls: [{
+      name: "decompose_task",
+      input: {
+        kickoffMessage: "Test kickoff message",
+        briefs,
+      },
+    }],
   };
 }

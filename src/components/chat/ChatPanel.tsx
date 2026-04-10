@@ -465,6 +465,8 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
                 );
               }
               currentAgentId = null;
+            } else {
+              console.warn('[chat] unrecognized SSE event type:', json.type);
             }
           }
         }

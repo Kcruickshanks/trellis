@@ -2,6 +2,9 @@ import { describe, it, expect } from "vitest";
 import {
   assembleDirectHandoff,
   assembleAgentHandoff,
+  assembleDecomposition,
+  parseDecompositionToolCall,
+  briefToUserMessage,
   compileSystemPrompt,
   parseReviewToolCall,
   assembleReviewHandoff,
@@ -10,7 +13,7 @@ import {
   buildMemoryBlock,
 } from "../prompt-assembler";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
-import type { AgentTemplate, AgentOutput, ChatMessage } from "../types";
+import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief } from "../types";
 import type { ContextSection } from "../../context-profile/types";
 import type { ScoredMemory } from "../../memory/types";
 import type { ToolCall } from "../../agent-execution/types";
@@ -503,5 +506,238 @@ describe("parseReviewToolCall — memory extraction", () => {
     expect(result.verdict).toBe("revise");
     expect(result.feedback).toBe("needs more depth");
     expect(result.memories).toHaveLength(1);
+  });
+});
+
+// ─── Task Decomposition functions ─────────────────────────────────────────────
+
+const testSpecialists: AgentTemplate[] = [
+  { id: "a1", name: "Maya", role: "Researcher", systemPrompt: "You are Maya", model: "claude-sonnet-4-20250514", domain: "biology" },
+  { id: "a2", name: "Alex", role: "Writer", systemPrompt: "You are Alex", model: "claude-sonnet-4-20250514" },
+];
+
+describe("assembleDecomposition", () => {
+  it("includes specialist IDs and roles in system prompt", () => {
+    const envelope = assembleDecomposition(directAnswerPrompt, "Write about biology", [], testSpecialists, "", false);
+    expect(envelope.systemPrompt).toContain("a1");
+    expect(envelope.systemPrompt).toContain("Maya");
+    expect(envelope.systemPrompt).toContain("Researcher");
+    expect(envelope.systemPrompt).toContain("a2");
+    expect(envelope.systemPrompt).toContain("Alex");
+    expect(envelope.systemPrompt).toContain("Writer");
+  });
+
+  it("limits history to last 6 turns", () => {
+    const longHistory: ChatMessage[] = Array.from({ length: 10 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" as const : "assistant" as const,
+      content: `Message ${i}`,
+    }));
+    const envelope = assembleDecomposition(directAnswerPrompt, "Write about biology", longHistory, testSpecialists, "", false);
+    // 6 history messages + 1 user message = 7 total
+    expect(envelope.messages).toHaveLength(7);
+  });
+
+  it("forces decompose_task tool", () => {
+    const envelope = assembleDecomposition(directAnswerPrompt, "Write about biology", [], testSpecialists, "", false);
+    expect(envelope.toolChoice).toEqual({ type: "tool", name: "decompose_task" });
+    expect(envelope.tool.name).toBe("decompose_task");
+  });
+});
+
+describe("parseDecompositionToolCall", () => {
+  it("returns valid result for well-formed input", () => {
+    const result = parseDecompositionToolCall(
+      {
+        name: "decompose_task",
+        input: {
+          kickoffMessage: "Maya will research, Alex will write",
+          briefs: [
+            { agentId: "a1", agentName: "Maya", task: "Research X", focus: "Focus Y", avoidance: "Avoid Z" },
+          ],
+        },
+      },
+      ["a1", "a2"],
+    );
+    expect(result).not.toBeNull();
+    expect(result!.kickoffMessage).toBe("Maya will research, Alex will write");
+    expect(result!.briefs).toHaveLength(1);
+    expect(result!.briefs[0].agentId).toBe("a1");
+  });
+
+  it("returns null for missing tool call", () => {
+    expect(parseDecompositionToolCall(undefined, ["a1"])).toBeNull();
+  });
+
+  it("returns null for wrong tool name", () => {
+    expect(parseDecompositionToolCall(
+      { name: "wrong_tool", input: { kickoffMessage: "hi", briefs: [] } },
+      ["a1"],
+    )).toBeNull();
+  });
+
+  it("filters briefs with invalid agentIds", () => {
+    const result = parseDecompositionToolCall(
+      {
+        name: "decompose_task",
+        input: {
+          kickoffMessage: "Test",
+          briefs: [
+            { agentId: "valid", agentName: "A", task: "Do X", focus: "F", avoidance: "A" },
+            { agentId: "invalid", agentName: "B", task: "Do Y", focus: "F", avoidance: "A" },
+          ],
+        },
+      },
+      ["valid"],
+    );
+    expect(result!.briefs).toHaveLength(1);
+    expect(result!.briefs[0].agentId).toBe("valid");
+  });
+
+  it("returns null if zero briefs survive filtering", () => {
+    const result = parseDecompositionToolCall(
+      {
+        name: "decompose_task",
+        input: {
+          kickoffMessage: "Test",
+          briefs: [
+            { agentId: "invalid", agentName: "A", task: "Do X", focus: "F", avoidance: "A" },
+          ],
+        },
+      },
+      ["valid"],
+    );
+    expect(result).toBeNull();
+  });
+
+  it("returns null if kickoff message is empty", () => {
+    const result = parseDecompositionToolCall(
+      {
+        name: "decompose_task",
+        input: {
+          kickoffMessage: "",
+          briefs: [{ agentId: "a1", agentName: "A", task: "Do X", focus: "F", avoidance: "A" }],
+        },
+      },
+      ["a1"],
+    );
+    expect(result).toBeNull();
+  });
+});
+
+describe("briefToUserMessage", () => {
+  it("includes all required fields", () => {
+    const msg = briefToUserMessage({
+      agentId: "a1",
+      agentName: "Maya",
+      task: "Research withdrawal protocols",
+      focus: "Focus on clinical sources",
+      avoidance: "Do not write content",
+    });
+    expect(msg).toContain("## Your Task");
+    expect(msg).toContain("Research withdrawal protocols");
+    expect(msg).toContain("## Focus");
+    expect(msg).toContain("## Boundaries");
+  });
+
+  it("omits optional fields when absent", () => {
+    const msg = briefToUserMessage({
+      agentId: "a1",
+      agentName: "Maya",
+      task: "T",
+      focus: "F",
+      avoidance: "A",
+    });
+    expect(msg).not.toContain("Context from Prior Conversation");
+    expect(msg).not.toContain("Downstream");
+  });
+
+  it("includes optional fields when present", () => {
+    const msg = briefToUserMessage({
+      agentId: "a1",
+      agentName: "Maya",
+      task: "T",
+      focus: "F",
+      avoidance: "A",
+      relevantContext: "User discussed benzo withdrawal earlier",
+      downstreamNote: "Writer will use this for a patient guide",
+    });
+    expect(msg).toContain("Context from Prior Conversation");
+    expect(msg).toContain("benzo withdrawal");
+    expect(msg).toContain("Downstream");
+    expect(msg).toContain("patient guide");
+  });
+});
+
+describe("assembleAgentHandoff with brief", () => {
+  const maya = testSpecialists[0];
+
+  it("brief replaces history for first agent", () => {
+    const brief: TaskBrief = { agentId: "a1", agentName: "Maya", task: "Research X", focus: "F", avoidance: "A" };
+    const envelope = assembleAgentHandoff(
+      maya,
+      "raw user message",
+      [{ role: "user", content: "old history" }, { role: "assistant", content: "old response" }],
+      [],
+      [],
+      "",
+      brief,
+    );
+    // When a brief is present and there are no prior outputs, specialist gets ONLY the brief
+    expect(envelope.messages).toHaveLength(1);
+    expect(envelope.messages[0].content).toContain("Research X");
+    expect(envelope.messages[0].content).not.toContain("raw user message");
+    expect(envelope.messages[0].content).not.toContain("old history");
+  });
+
+  it("without brief, behavior is unchanged (backward compat)", () => {
+    const envelope = assembleAgentHandoff(
+      maya,
+      "user message",
+      [{ role: "user", content: "history" }],
+      [],
+      [],
+      "",
+    );
+    // Should contain history + message
+    expect(envelope.messages).toHaveLength(2);
+    expect(envelope.messages[1].content).toBe("user message");
+  });
+});
+
+describe("assembleReviewHandoff with briefs", () => {
+  it("includes brief criteria alongside output", () => {
+    const briefs: TaskBrief[] = [
+      { agentId: "a1", agentName: "Maya", task: "Research X", focus: "Quality sources", avoidance: "No content writing" },
+    ];
+    const envelope = assembleReviewHandoff(
+      "Riker",
+      "Research and write about X",
+      [{ agentId: "a1", agentName: "Maya", role: "Researcher", content: "Here is my research..." }],
+      [],
+      [],
+      briefs,
+    );
+    const userMsg = envelope.messages[envelope.messages.length - 1].content;
+    expect(userMsg).toContain("Task Brief for Maya");
+    expect(userMsg).toContain("Research X");
+    expect(userMsg).toContain("Quality sources");
+    expect(userMsg).toContain("No content writing");
+  });
+
+  it("still includes raw user message", () => {
+    const briefs: TaskBrief[] = [
+      { agentId: "a1", agentName: "Maya", task: "T", focus: "F", avoidance: "A" },
+    ];
+    const envelope = assembleReviewHandoff(
+      "Riker",
+      "Original user request",
+      [{ agentId: "a1", agentName: "Maya", role: "Researcher", content: "output" }],
+      [],
+      [],
+      briefs,
+    );
+    const userMsg = envelope.messages[envelope.messages.length - 1].content;
+    expect(userMsg).toContain("Original User Request");
+    expect(userMsg).toContain("Original user request");
   });
 });

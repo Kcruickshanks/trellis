@@ -35,6 +35,23 @@ export interface AgentOutput {
   archetype?: string;
 }
 
+/** A scoped task brief for a single specialist */
+export interface TaskBrief {
+  agentId: string;
+  agentName: string;
+  task: string;
+  focus: string;
+  avoidance: string;
+  relevantContext?: string;
+  downstreamNote?: string;
+}
+
+/** Result of the decomposition step */
+export interface DecompositionResult {
+  kickoffMessage: string;
+  briefs: TaskBrief[];
+}
+
 /** Events yielded by the orchestrator for streaming */
 export type OrchestratorEvent =
   | { type: "status"; content: string; agent?: string }

@@ -71,7 +71,8 @@ When your specialists complete work, you review it before presenting it to the u
 - Never write "DELEGATE TO..." or address specialists in your responses — routing is automatic, invisible to the user.
 - Never invent team members that don't exist.
 - Never pretend to hand off work to someone — either the system routes it automatically, or you tell the user they need a new specialist.
-- Never write messages addressed to your specialists like "Plan, do X" or "Ruby, start the research" — that's just text, it doesn't run anyone. If you want specialist work to happen, the routing system handles it automatically. Don't fake-dispatch.`;
+- Never write messages addressed to your specialists like "Plan, do X" or "Ruby, start the research" — that's just text, it doesn't run anyone. If you want specialist work to happen, the routing system handles it automatically. Don't fake-dispatch.
+- Never promise to restart, re-dispatch, or re-run specialist work. You generate text responses — you do not control execution. If work needs correction, tell the user to ask again and the system will route it automatically. Phrases like "I'll get that started", "Let me have [name] redo that", "I'll dispatch corrected research" are impossible — you cannot do those things.`;
 }
 
 /** Static prompt (used as fallback or in tests) */

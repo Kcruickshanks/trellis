@@ -1,4 +1,4 @@
-import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope } from "./types";
+import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult } from "./types";
 import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory } from "../memory/types";
 import type { Tool, ToolCall } from "../agent-execution/types";
@@ -235,6 +235,7 @@ export function assembleAgentHandoff(
   priorOutputs: AgentOutput[],
   contextSections?: ContextSection[],
   memoryBlock?: string,
+  brief?: TaskBrief,
 ): HandoffEnvelope {
   // R5: build base prompt, inject memory block, then PCP, then guardrail (must be last)
   let basePrompt = compileSystemPrompt(agent);
@@ -243,19 +244,31 @@ export function assembleAgentHandoff(
   const systemPrompt = agent.isTeamLead ? basePrompt : basePrompt + SPECIALIST_GUARDRAIL;
 
   if (priorOutputs.length === 0) {
+    // When a brief is present, the specialist gets ONLY the brief — no history.
+    // The brief's relevantContext carries forward what matters.
+    if (brief) {
+      return {
+        systemPrompt,
+        messages: [{ role: 'user', content: briefToUserMessage(brief) }],
+      };
+    }
     return {
       systemPrompt,
       messages: [...history, { role: "user", content: message }],
     };
   }
 
+  const taskDescription = brief
+    ? `## Your Task\n${brief.task}\n\n## Focus\n${brief.focus}\n\n## Boundaries\n${brief.avoidance}\n\nBased on the above specialist output, produce your ${agent.role.toLowerCase()} output.`
+    : `## Your Task\nBased on the above, produce your ${agent.role.toLowerCase()} output.`;
+
   const sections = [
-    `## Original Request\n${message}`,
+    `## Original Request\n${brief ? brief.task : message}`,
     ...priorOutputs.map(
       (output) =>
         `## ${output.agentName}'s ${output.role} Output\n${output.content}`,
     ),
-    `## Your Task\nBased on the above, produce your ${agent.role.toLowerCase()} output.`,
+    taskDescription,
   ];
 
   return {
@@ -317,6 +330,38 @@ export const RESOLVE_INTENT_TOOL: Tool = {
   },
 };
 
+/** Tool definition for the task decomposition step */
+export const DECOMPOSE_TASK_TOOL: Tool = {
+  name: "decompose_task",
+  description: "Break down the user's request into scoped task briefs for each specialist.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      kickoffMessage: {
+        type: "string",
+        description: "1-2 sentences for the user explaining what the team will do. Address user directly. Do NOT promise specific outcomes.",
+      },
+      briefs: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            agentId: { type: "string" },
+            agentName: { type: "string" },
+            task: { type: "string", description: "Specific actionable instruction. Start with a verb." },
+            focus: { type: "string", description: "What to prioritize or emphasize." },
+            avoidance: { type: "string", description: "What NOT to do. Prevents role bleed." },
+            relevantContext: { type: "string", description: "Key context from conversation relevant to THIS agent only. Omit if the message is self-contained." },
+            downstreamNote: { type: "string", description: "For sequential pipelines: what the next specialist will use this output for." },
+          },
+          required: ["agentId", "agentName", "task", "focus", "avoidance"],
+        },
+      },
+    },
+    required: ["kickoffMessage", "briefs"],
+  },
+};
+
 /**
  * Build the envelope for the team lead's dispatch pre-check.
  * Called before streaming a direct response — lets the team lead override
@@ -356,6 +401,134 @@ Use "answer" for everything else — questions, conversation, clarification, cas
     tool: RESOLVE_INTENT_TOOL,
     toolChoice: { type: "tool", name: "resolve_direct_intent" },
   };
+}
+
+/**
+ * Build the decomposition handoff: team lead breaks down the user's request
+ * into scoped task briefs for each specialist before dispatch.
+ *
+ * Uses Haiku via forced tool call for fast, structured output.
+ */
+export function assembleDecomposition(
+  directPrompt: string,
+  message: string,
+  history: ChatMessage[],
+  specialists: AgentTemplate[],
+  memoryBlock: string,
+  isSequential: boolean,
+): HandoffEnvelope & { tool: Tool; toolChoice: { type: 'tool'; name: string } } {
+  const specialistList = specialists
+    .map((s) => `- ${s.id}: ${s.name} (${s.role})${s.domain ? ` — ${s.domain}` : ''}`)
+    .join('\n');
+
+  const pipelineNote = isSequential
+    ? 'These agents execute in ORDER. Each sees the prior agent\'s output. Include a downstreamNote for earlier agents explaining how the next agent will use their output.'
+    : 'These agents execute INDEPENDENTLY and cannot see each other\'s output.';
+
+  let systemPrompt = directPrompt;
+  if (memoryBlock) systemPrompt += memoryBlock;
+
+  systemPrompt += `\n\n## Task Decomposition
+You MUST break down the user's request into scoped task briefs — one brief per specialist. The "briefs" array is REQUIRED and must contain exactly ${specialists.length} entries, one for each specialist listed below.
+
+Available specialists:
+${specialistList}
+
+${pipelineNote}
+
+CRITICAL: You must include a brief for EACH specialist. Use their exact ID from the list above as the agentId field.
+
+Rules:
+- Each brief must be specific to THIS request — not a generic description of the agent's role.
+- The "task" field must start with a verb: "Research...", "Write...", "Analyze..."
+- The "avoidance" field must prevent role bleed: researchers don't write content, writers don't re-research.
+- The "relevantContext" field: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. If the current message is self-contained, OMIT this field entirely.
+- The kickoffMessage: 1-2 sentences explaining the plan to the user. Do NOT promise specific outcomes or timelines.`;
+
+  return {
+    systemPrompt,
+    messages: [...history.slice(-6), { role: 'user', content: message }],
+    tool: DECOMPOSE_TASK_TOOL,
+    toolChoice: { type: 'tool', name: 'decompose_task' },
+  };
+}
+
+/**
+ * Parse a decomposition tool call result into a DecompositionResult.
+ * Returns null if the tool call is missing, malformed, or has no valid briefs.
+ */
+export function parseDecompositionToolCall(
+  toolCall: ToolCall | undefined,
+  validAgentIds: string[],
+): DecompositionResult | null {
+  if (!toolCall || toolCall.name !== 'decompose_task') {
+    return null;
+  }
+
+  const input = toolCall.input as Record<string, unknown>;
+  const kickoffMessage = typeof input.kickoffMessage === 'string' ? input.kickoffMessage.trim() : '';
+
+  if (!kickoffMessage) return null;
+
+  const rawBriefs = Array.isArray(input.briefs) ? input.briefs : [];
+  const validIds = new Set(validAgentIds);
+
+  const briefs: TaskBrief[] = rawBriefs
+    .filter(
+      (b): b is Record<string, unknown> =>
+        typeof b === 'object' &&
+        b !== null &&
+        typeof b.agentId === 'string' &&
+        validIds.has(b.agentId) &&
+        typeof b.agentName === 'string' &&
+        typeof b.task === 'string' &&
+        (b.task as string).trim() !== '' &&
+        typeof b.focus === 'string' &&
+        (b.focus as string).trim() !== '' &&
+        typeof b.avoidance === 'string' &&
+        (b.avoidance as string).trim() !== '',
+    )
+    .map((b) => ({
+      agentId: b.agentId as string,
+      agentName: b.agentName as string,
+      task: (b.task as string).trim(),
+      focus: (b.focus as string).trim(),
+      avoidance: (b.avoidance as string).trim(),
+      relevantContext:
+        typeof b.relevantContext === 'string' && (b.relevantContext as string).trim() !== ''
+          ? (b.relevantContext as string).trim()
+          : undefined,
+      downstreamNote:
+        typeof b.downstreamNote === 'string' && (b.downstreamNote as string).trim() !== ''
+          ? (b.downstreamNote as string).trim()
+          : undefined,
+    }));
+
+  if (briefs.length === 0) return null;
+
+  return { kickoffMessage, briefs };
+}
+
+/**
+ * Format a TaskBrief into the user message a specialist receives.
+ * Replaces the raw user message + conversation history with a focused brief.
+ */
+export function briefToUserMessage(brief: TaskBrief): string {
+  const sections = [
+    `## Your Task\n${brief.task}`,
+    `## Focus\n${brief.focus}`,
+    `## Boundaries\n${brief.avoidance}`,
+  ];
+
+  if (brief.relevantContext) {
+    sections.push(`## Context from Prior Conversation\n${brief.relevantContext}`);
+  }
+
+  if (brief.downstreamNote) {
+    sections.push(`## Downstream\n${brief.downstreamNote}`);
+  }
+
+  return sections.join('\n\n');
 }
 
 /** The tool definition used by the review step */
@@ -474,6 +647,7 @@ export function assembleReviewHandoff(
   specialistOutputs: AgentOutput[],
   contextSections?: ContextSection[],
   history?: ChatMessage[],
+  briefs?: TaskBrief[],
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
   // Check if any specialist is a researcher — triggers research-specific review criteria
   const hasResearcher = specialistOutputs.some((o) => o.archetype === "researcher");
@@ -504,10 +678,18 @@ If the output lacks sources or appears to be unsourced general-knowledge synthes
     systemPrompt += buildPcpBlock(contextSections);
   }
 
-  const outputSections = [
-    `## Latest Message\n${userMessage}`,
-    ...specialistOutputs.map((o) => `## ${o.agentName} (${o.role}) Output\n${o.content}`),
-  ];
+  const outputSections: string[] = [`## Original User Request\n${userMessage}`];
+
+  for (const o of specialistOutputs) {
+    // If we have a brief for this specialist, include it as acceptance criteria
+    const matchingBrief = briefs?.find((b) => b.agentId === o.agentId);
+    if (matchingBrief) {
+      outputSections.push(
+        `## Task Brief for ${o.agentName}\nTask: ${matchingBrief.task}\nFocus: ${matchingBrief.focus}\nBoundaries: ${matchingBrief.avoidance}`,
+      );
+    }
+    outputSections.push(`## ${o.agentName} (${o.role}) Output\n${o.content}`);
+  }
 
   return {
     systemPrompt,

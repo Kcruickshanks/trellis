@@ -135,6 +135,8 @@ export function createMockSessionModule(): SessionModule {
       startedAt: new Date(),
       lastActivityAt: new Date(),
       endedAt: null,
+      precheckConfirmed: 0,
+      precheckOverridden: 0,
     }),
     touchSession: async () => {},
     logTokens: async (_sid, input, output) => {
@@ -144,5 +146,6 @@ export function createMockSessionModule(): SessionModule {
     endSession: async () => {},
     getExpiredSessions: async () => [],
     getSession: async () => null,
+    logPrecheckDecision: async () => {},
   };
 }

@@ -8,6 +8,7 @@ import {
   createMockSession,
   createMockMemory,
   createMockTools,
+  decompositionResult,
 } from "./helpers";
 import type { OrchestratorEvent } from "../types";
 
@@ -96,10 +97,10 @@ describe("orchestrator — single_agent intent", () => {
     const mock = createMockAgentExecution({
       executeAgent: async () => {
         executeCallCount++;
-        // Call 1 = router, call 2 = review (pre-check for direct falls through; single_agent goes straight to specialist)
-        return executeCallCount === 1
-          ? routerResult("single_agent", "reviewer")
-          : reviewResult("approve");
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2) return decompositionResult([{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar and clarity", avoidance: "Do not rewrite content" }]);
+        return reviewResult("approve");
       },
       streamAgent: async function* () {
         streamCallCount++;
@@ -141,7 +142,14 @@ describe("orchestrator — team intent", () => {
     const mock = createMockAgentExecution({
       executeAgent: async () => {
         executeCallCount++;
-        return executeCallCount === 1 ? routerResult("team") : reviewResult("approve");
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (executeCallCount === 1) return routerResult("team");
+        if (executeCallCount === 2) return decompositionResult([
+          { agentId: "researcher", agentName: "Riley", task: "Research the topic", focus: "Find current sources", avoidance: "Do not write content" },
+          { agentId: "writer", agentName: "Morgan", task: "Write a blog post", focus: "Use the research", avoidance: "Do not re-research" },
+          { agentId: "reviewer", agentName: "Casey", task: "Review the draft", focus: "Grammar and clarity", avoidance: "Do not rewrite content" },
+        ]);
+        return reviewResult("approve");
       },
       streamAgent: async function* () {
         streamCallCount++;
@@ -193,7 +201,14 @@ describe("orchestrator — team intent", () => {
     const mock = createMockAgentExecution({
       executeAgent: async () => {
         executeCallCount2++;
-        return executeCallCount2 === 1 ? routerResult("team") : reviewResult("approve");
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (executeCallCount2 === 1) return routerResult("team");
+        if (executeCallCount2 === 2) return decompositionResult([
+          { agentId: "researcher", agentName: "Riley", task: "Research dogs", focus: "Find facts", avoidance: "Do not write content" },
+          { agentId: "writer", agentName: "Morgan", task: "Write about dogs", focus: "Use research", avoidance: "Do not re-research" },
+          { agentId: "reviewer", agentName: "Casey", task: "Review the draft", focus: "Grammar", avoidance: "Do not rewrite" },
+        ]);
+        return reviewResult("approve");
       },
       streamAgent: async function* (config, messages) {
         streamCallCount++;
@@ -219,8 +234,9 @@ describe("orchestrator — team intent", () => {
     });
     await collectEvents(orchestrator.handleMessage("Write about dogs", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // First agent in sequential pipeline gets the message with a role-scoping note appended
-    expect(capturedMessages[0].userContent).toContain("Write about dogs");
+    // First agent (Riley) gets its brief — the brief's task replaces the raw message
+    expect(capturedMessages[0].userContent).toContain("Research dogs");
+    // Second agent (Morgan) gets a constructed handoff with prior outputs and its own brief task
     expect(capturedMessages[1].userContent).toContain("Write about dogs");
     expect(capturedMessages[1].userContent).toContain("Research findings");
     expect(capturedMessages[1].userContent).toContain("Riley");
@@ -326,11 +342,12 @@ describe("orchestrator — memory events", () => {
     const mockWithMemory = createMockAgentExecution({
       executeAgent: async () => {
         callCount++;
-        return callCount === 1
-          ? routerResult("single_agent", "reviewer")
-          : reviewResult("approve", {
-              memories: [{ type: "lesson", content: "Always use formal tone", confidence: "high", source: "user_explicit" }],
-            });
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (callCount === 1) return routerResult("single_agent", "reviewer");
+        if (callCount === 2) return decompositionResult([{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }]);
+        return reviewResult("approve", {
+          memories: [{ type: "lesson", content: "Always use formal tone", confidence: "high", source: "user_explicit" }],
+        });
       },
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Done!" };
@@ -361,11 +378,12 @@ describe("orchestrator — memory events", () => {
     const mock = createMockAgentExecution({
       executeAgent: async () => {
         callCount++;
-        return callCount === 1
-          ? routerResult("single_agent", "reviewer")
-          : reviewResult("approve", {
-              memories: [{ type: "habit", content: "User prefers shorter responses", confidence: "medium", source: "system_detected" }],
-            });
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (callCount === 1) return routerResult("single_agent", "reviewer");
+        if (callCount === 2) return decompositionResult([{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }]);
+        return reviewResult("approve", {
+          memories: [{ type: "habit", content: "User prefers shorter responses", confidence: "medium", source: "system_detected" }],
+        });
       },
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Done!" };
@@ -389,5 +407,139 @@ describe("orchestrator — memory events", () => {
     const suggestionEvent = events.find((e) => e.type === "memory_suggestion");
     expect(suggestionEvent).toBeDefined();
     expect(suggestionEvent).toMatchObject({ type: "memory_suggestion", memoryType: "habit" });
+  });
+});
+
+describe("orchestrator — task decomposition", () => {
+  it("team dispatch uses decomposition kickoff message instead of hardcoded fallback", async () => {
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (executeCallCount === 1) return routerResult("team");
+        if (executeCallCount === 2) return decompositionResult([
+          { agentId: "researcher", agentName: "Riley", task: "Research AI", focus: "Recent developments", avoidance: "Do not write content", downstreamNote: "Writer will use this" },
+          { agentId: "writer", agentName: "Morgan", task: "Write article", focus: "Use research", avoidance: "Do not re-research" },
+          { agentId: "reviewer", agentName: "Casey", task: "Review draft", focus: "Grammar", avoidance: "Do not rewrite" },
+        ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, _messages) {
+        yield { type: "text" as const, content: "output" };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Write an AI article", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    // The kickoff text event should come from decomposition, NOT from the hardcoded fallback
+    // Hardcoded fallback contains "Riley (Researcher) will go first" or "The team is on it"
+    // Decomposition kickoffMessage is "Test kickoff message" (from decompositionResult helper)
+    const textEvents = events.filter((e) => e.type === "text");
+    const teamLeadStart = events.findIndex((e) => e.type === "agent_start" && "agent" in e && e.agent === "Trellis");
+    const kickoffTextIndex = events.findIndex((e, i) => i > teamLeadStart && e.type === "text");
+    const kickoffEvent = events[kickoffTextIndex];
+    expect(kickoffEvent).toBeDefined();
+    expect(kickoffEvent.type).toBe("text");
+    if (kickoffEvent.type === "text") {
+      expect(kickoffEvent.content).toBe("Test kickoff message");
+    }
+  });
+
+  it("single-agent dispatch uses decomposition brief for specialist message", async () => {
+    const capturedMessages: Array<{ userContent: string }> = [];
+    let executeCallCount = 0;
+
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2) return decompositionResult([{
+          agentId: "reviewer",
+          agentName: "Casey",
+          task: "Review the document for grammar errors",
+          focus: "Grammar and punctuation",
+          avoidance: "Do not rewrite content",
+        }]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        capturedMessages.push({ userContent: messages[messages.length - 1].content });
+        yield { type: "text" as const, content: "Reviewed!" };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    await collectEvents(orchestrator.handleMessage("Proofread this document", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    // The specialist should have received a brief, not the raw message
+    expect(capturedMessages).toHaveLength(1);
+    expect(capturedMessages[0].userContent).toContain("Review the document for grammar errors");
+    expect(capturedMessages[0].userContent).toContain("Grammar and punctuation");
+    expect(capturedMessages[0].userContent).not.toContain("Proofread this document");
+  });
+
+  it("decomposition failure falls back to hardcoded kickoff, specialists still execute", async () => {
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("team");
+        // Call 2 = decomposition — simulate failure by throwing
+        if (executeCallCount === 2) throw new Error("Decomposition LLM unavailable");
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "output" };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Write a blog post", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    // Should still complete with all 3 specialists + team lead bubble
+    const agentStarts = events.filter((e) => e.type === "agent_start");
+    expect(agentStarts.length).toBeGreaterThanOrEqual(4); // at least team lead kickoff + 3 specialists
+
+    // Kickoff should be the hardcoded fallback (not "Test kickoff message")
+    const teamLeadStartIdx = events.findIndex((e) => e.type === "agent_start" && "agent" in e && e.agent === "Trellis");
+    const kickoffTextIdx = events.findIndex((e, i) => i > teamLeadStartIdx && e.type === "text");
+    const kickoffEvent = events[kickoffTextIdx];
+    expect(kickoffEvent.type).toBe("text");
+    if (kickoffEvent.type === "text") {
+      // Hardcoded fallback: "Riley (Researcher) will go first, then Morgan (Writer) will build on that work."
+      expect(kickoffEvent.content).not.toBe("Test kickoff message");
+    }
+
+    expect(events[events.length - 1]).toEqual({ type: "done" });
   });
 });

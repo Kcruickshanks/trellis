@@ -92,12 +92,27 @@ export function createMockSessionDb(initialSessions: SessionRow[] = []): {
           }),
         }),
         update: (data: Partial<SessionRow>) => ({
-          eq: (_col: string, val: string) => {
-            const idx = sessions.findIndex((s) => s.id === val);
-            if (idx !== -1) {
-              sessions[idx] = { ...sessions[idx], ...data };
-            }
-            return Promise.resolve({ data: null, error: null });
+          eq: (col: string, val: string) => {
+            // Support a second .eq() chain for ownership filtering (e.g. .eq('id', id).eq('user_id', userId))
+            const firstFilter = (s: SessionRow) => s[col as keyof SessionRow] === val;
+            const applyUpdate = (predicate: (s: SessionRow) => boolean) => {
+              sessions.forEach((s, idx) => {
+                if (predicate(s)) {
+                  sessions[idx] = { ...s, ...data };
+                }
+              });
+              return Promise.resolve({ data: null, error: null });
+            };
+            return {
+              eq: (col2: string, val2: string) => {
+                return applyUpdate((s) => firstFilter(s) && s[col2 as keyof SessionRow] === val2);
+              },
+              then: (cb: (result: { data: null; error: null }) => void) => {
+                return applyUpdate(firstFilter).then(cb);
+              },
+              // Allow direct await without a second .eq()
+              [Symbol.toStringTag]: "Promise" as const,
+            };
           },
         }),
       };
@@ -143,7 +158,7 @@ export function createMockSessionModule(): SessionModule {
       tokenInput += input;
       tokenOutput += output;
     },
-    endSession: async () => {},
+    endSession: async (_sid: string, _userId: string) => {},
     getExpiredSessions: async () => [],
     getSession: async () => null,
     logPrecheckDecision: async () => {},

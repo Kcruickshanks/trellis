@@ -31,14 +31,11 @@ export async function POST(req: NextRequest) {
 
   const { sessionId, message } = parsed.data;
 
-  // Resolve user ID for PCP updates — loaded once, used lazily
-  let resolvedUserId: string | null = null;
-  async function getUserId(): Promise<string> {
-    if (!resolvedUserId) {
-      const user = await userModule.ensureUser(anonymousId!);
-      resolvedUserId = user.id;
-    }
-    return resolvedUserId;
+  // Resolve user and verify session ownership before streaming
+  const user = await userModule.ensureUser(anonymousId);
+  const interviewSession = await agentManagementModule.getInterviewSession(sessionId);
+  if (!interviewSession || interviewSession.userId !== user.id) {
+    return NextResponse.json({ error: "Session not found" }, { status: 403 });
   }
 
   const encoder = new TextEncoder();
@@ -50,7 +47,7 @@ export async function POST(req: NextRequest) {
             // The agentManagement module cannot call contextProfile directly (Layer 2 isolation).
             // The API route handles the cross-module call here.
             if (VALID_SECTION_KEYS.has(event.section)) {
-              const userId = await getUserId();
+              const userId = user.id;
               // PCP update is a side effect — don't let it crash the interview stream
               try {
                 await contextProfileModule.updateSection(
@@ -73,9 +70,11 @@ export async function POST(req: NextRequest) {
           }
         }
       } catch (error) {
-        const errMsg = error instanceof Error ? error.message : "Unknown error";
-        const payload = JSON.stringify({ type: "error", content: errMsg });
+        console.warn('[api] interview stream error:', error instanceof Error ? error.message : error);
+        const payload = JSON.stringify({ type: "error", content: "Interview message failed" });
         controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+        const done = JSON.stringify({ type: "done" });
+        controller.enqueue(encoder.encode(`data: ${done}\n\n`));
       } finally {
         controller.close();
       }

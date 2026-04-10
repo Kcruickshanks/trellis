@@ -76,7 +76,7 @@ function WorkingStatus({ agent, verb, isActive = true, toolDisplay }: { agent: s
     if (!isActive) return;
     const interval = setInterval(() => {
       setPhraseIndex((prev) => (prev === null ? 0 : (prev + 1) % phrases.length));
-    }, 15000);
+    }, 2500);
     return () => clearInterval(interval);
   }, [phrases.length, isActive]);
 

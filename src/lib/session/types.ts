@@ -20,8 +20,8 @@ export interface SessionModule {
   touchSession(sessionId: string): Promise<void>;
   /** Atomically increment token usage (fire-and-forget safe). */
   logTokens(sessionId: string, input: number, output: number): Promise<void>;
-  /** Mark session as completed with optional summary. */
-  endSession(sessionId: string, summary?: string): Promise<void>;
+  /** Mark session as completed with optional summary. Scoped to userId to prevent cross-user termination. */
+  endSession(sessionId: string, userId: string, summary?: string): Promise<void>;
   /** Find active sessions that have been idle past the timeout. */
   getExpiredSessions(timeoutMs?: number): Promise<Session[]>;
   /** Get a session by ID. */

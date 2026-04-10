@@ -1,4 +1,21 @@
-import type { AgentToolConfig } from "../tools/types";
+/** Tool configuration stored on an agent record */
+export interface AgentToolConfig {
+  /** Whether this agent gets Anthropic web search */
+  webSearch: boolean;
+  /** Whether this agent gets Anthropic web fetch */
+  webFetch: boolean;
+  /** Whether this agent gets Exa search */
+  exa: boolean;
+  /** Whether this agent gets code execution (required for 20260209 web tool dynamic filtering) */
+  codeExecution?: boolean;
+  /** Exa-specific configuration from the interview */
+  exaConfig?: {
+    category?: string;       // "research_paper" | "news" | "company" | etc.
+    includeDomains?: string[];
+    excludeDomains?: string[];
+    searchType?: string;     // "neural" | "auto" | "deep"
+  };
+}
 
 /** Configuration for an agent in a team */
 export interface AgentTemplate {

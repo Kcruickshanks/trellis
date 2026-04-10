@@ -94,7 +94,7 @@ describe("createMemoryModule", () => {
       const initial = [makeMemoryRow({ id: "m1", status: "pending" })];
       const { db, memories } = createMockMemoryDb(initial);
       const mod = createMemoryModule(db, createMockEmbedding());
-      await mod.confirmMemory("m1");
+      await mod.confirmMemory("user-1", "m1");
       expect(memories[0].status).toBe("confirmed");
     });
   });
@@ -104,7 +104,7 @@ describe("createMemoryModule", () => {
       const initial = [makeMemoryRow({ id: "m1", status: "pending" })];
       const { db, memories } = createMockMemoryDb(initial);
       const mod = createMemoryModule(db, createMockEmbedding());
-      await mod.dismissMemory("m1");
+      await mod.dismissMemory("user-1", "m1");
       expect(memories[0].status).toBe("dismissed");
     });
   });
@@ -160,7 +160,7 @@ describe("createMemoryModule", () => {
       const initial = [makeMemoryRow({ id: "m1" })];
       const { db, memories } = createMockMemoryDb(initial);
       const mod = createMemoryModule(db, createMockEmbedding());
-      await mod.deleteMemory("m1");
+      await mod.deleteMemory("user-1", "m1");
       expect(memories).toHaveLength(0);
     });
   });
@@ -170,7 +170,7 @@ describe("createMemoryModule", () => {
       const initial = [makeMemoryRow({ id: "m1", pinned: false })];
       const { db, memories } = createMockMemoryDb(initial);
       const mod = createMemoryModule(db, createMockEmbedding());
-      await mod.pinMemory("m1", true);
+      await mod.pinMemory("user-1", "m1", true);
       expect(memories[0].pinned).toBe(true);
     });
 
@@ -178,7 +178,7 @@ describe("createMemoryModule", () => {
       const initial = [makeMemoryRow({ id: "m1", pinned: true })];
       const { db, memories } = createMockMemoryDb(initial);
       const mod = createMemoryModule(db, createMockEmbedding());
-      await mod.pinMemory("m1", false);
+      await mod.pinMemory("user-1", "m1", false);
       expect(memories[0].pinned).toBe(false);
     });
   });

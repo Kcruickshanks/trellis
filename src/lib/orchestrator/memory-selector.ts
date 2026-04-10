@@ -1,4 +1,4 @@
-import type { MemoryType, MemoryModule, ScoredMemory, RetrievalOptions } from '../memory/types';
+import type { MemoryType, MemoryModule, ScoredMemory } from '../memory/types';
 
 /**
  * Archetype-specific memory type priorities.

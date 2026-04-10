@@ -75,11 +75,11 @@ export interface MemoryModule {
     queryText: string,
     opts?: RetrievalOptions,
   ): Promise<ScoredMemory[]>;
-  confirmMemory(id: string): Promise<void>;
-  dismissMemory(id: string): Promise<void>;
+  confirmMemory(userId: string, id: string): Promise<void>;
+  dismissMemory(userId: string, id: string): Promise<void>;
   supersedeMemory(id: string, newContent: string): Promise<Memory>;
   listMemories(userId: string, opts?: ListOptions): Promise<Memory[]>;
   updateMemory(id: string, content: string): Promise<Memory>;
-  deleteMemory(id: string): Promise<void>;
-  pinMemory(id: string, pinned: boolean): Promise<void>;
+  deleteMemory(userId: string, id: string): Promise<void>;
+  pinMemory(userId: string, id: string, pinned: boolean): Promise<void>;
 }

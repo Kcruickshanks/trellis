@@ -111,29 +111,59 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
             },
           }),
         }),
-        update: (data: Partial<MemoryRow>) => ({
-          eq: (_col: string, val: string) => {
-            const idx = memories.findIndex((m) => m.id === val);
+        update: (data: Partial<MemoryRow>) => {
+          // Track filters as they chain; apply mutation on terminal resolution
+          const filters: Array<[string, string]> = [];
+          const applyUpdate = () => {
+            let idx = -1;
+            if (filters.length > 0) {
+              idx = memories.findIndex((m) =>
+                filters.every(([col, val]) => (m as unknown as Record<string, unknown>)[col] === val),
+              );
+            }
             if (idx !== -1) memories[idx] = { ...memories[idx], ...data };
-            return {
-              select: (_cols?: string) => ({
-                single: async () => ({
-                  data: memories.find((m) => m.id === val) ?? null,
+            return idx;
+          };
+          const chain: Record<string, unknown> = {
+            eq: (col: string, val: string) => {
+              filters.push([col, val]);
+              return chain;
+            },
+            select: (_cols?: string) => ({
+              single: async () => {
+                const idx = applyUpdate();
+                return {
+                  data: idx !== -1 ? memories[idx] : null,
                   error: null,
-                }),
-              }),
-              then: (cb: (r: { data: null; error: null }) => void) =>
-                Promise.resolve({ data: null, error: null }).then(cb),
-            };
-          },
-        }),
-        delete: () => ({
-          eq: (_col: string, val: string) => {
-            const idx = memories.findIndex((m) => m.id === val);
-            if (idx !== -1) memories.splice(idx, 1);
-            return Promise.resolve({ data: null, error: null });
-          },
-        }),
+                };
+              },
+            }),
+            then: (cb: (r: { data: null; error: null }) => void) => {
+              applyUpdate();
+              return Promise.resolve({ data: null, error: null }).then(cb);
+            },
+          };
+          return chain;
+        },
+        delete: () => {
+          const filters: Array<[string, string]> = [];
+          const chain = {
+            eq: (col: string, val: string) => {
+              filters.push([col, val]);
+              return chain;
+            },
+            then: (cb: (r: { data: null; error: null }) => void) => {
+              if (filters.length > 0) {
+                const idx = memories.findIndex((m) =>
+                  filters.every(([col, val]) => (m as unknown as Record<string, unknown>)[col] === val),
+                );
+                if (idx !== -1) memories.splice(idx, 1);
+              }
+              return Promise.resolve({ data: null, error: null }).then(cb);
+            },
+          };
+          return chain;
+        },
       };
     },
     rpc: async (fn: string, args: Record<string, unknown>) => {
@@ -205,8 +235,10 @@ export function createMockMemoryModule(): MemoryModule {
       };
     },
     getRelevantMemories: async () => [],
-    confirmMemory: async () => {},
-    dismissMemory: async () => {},
+    embedQuery: async () => new Array(1024).fill(0.1),
+    searchWithVector: async () => [],
+    confirmMemory: async (_userId: string) => {},
+    dismissMemory: async (_userId: string) => {},
     supersedeMemory: async (_id, content) => ({
       id: `mem-new`,
       userId: "user-1",
@@ -250,7 +282,7 @@ export function createMockMemoryModule(): MemoryModule {
       createdAt: new Date(),
       updatedAt: new Date(),
     }),
-    deleteMemory: async () => {},
-    pinMemory: async () => {},
+    deleteMemory: async (_userId: string) => {},
+    pinMemory: async (_userId: string) => {},
   };
 }

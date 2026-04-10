@@ -70,4 +70,5 @@ export interface AgentManagementModule {
   getAgent(agentId: string): Promise<Agent | null>;
   updateAgent(agentId: string, fields: Partial<Pick<Agent, "name" | "role" | "systemPrompt" | "archetype" | "avatarEmoji" | "personalitySummary" | "domain" | "triggerPhrases" | "contextRequirements" | "steps" | "outputExample" | "inputExamples" | "gotchas" | "isTeamLead" | "taskFamily" | "toolConfig">>): Promise<Agent>;
   deleteAgent(agentId: string): Promise<void>;
+  markAgentIntroduced(agentId: string): Promise<void>;
 }

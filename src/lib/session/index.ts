@@ -78,28 +78,31 @@ export function createSessionModule(db: Database): SessionModule {
   }
 
   async function touchSession(sessionId: string): Promise<void> {
-    await db
+    const { error } = await db
       .from('sessions')
       .update({ last_activity_at: new Date().toISOString() })
       .eq('id', sessionId);
+    if (error) console.warn('[session] touchSession failed:', error.message);
   }
 
   async function logTokens(sessionId: string, input: number, output: number): Promise<void> {
-    await db.rpc('increment_session_tokens', {
+    const { error } = await db.rpc('increment_session_tokens', {
       p_session_id: sessionId,
       p_input: input,
       p_output: output,
     });
+    if (error) console.warn('[session] logTokens failed:', error.message);
   }
 
   async function logPrecheckDecision(sessionId: string, confirmed: boolean): Promise<void> {
-    await db.rpc('increment_precheck_counter', {
+    const { error } = await db.rpc('increment_precheck_counter', {
       p_session_id: sessionId,
       p_confirmed: confirmed,
     });
+    if (error) console.warn('[session] logPrecheckDecision failed:', error.message);
   }
 
-  async function endSession(sessionId: string, summary?: string): Promise<void> {
+  async function endSession(sessionId: string, userId: string, summary?: string): Promise<void> {
     const updates: Record<string, unknown> = {
       status: 'completed',
       ended_at: new Date().toISOString(),
@@ -107,7 +110,12 @@ export function createSessionModule(db: Database): SessionModule {
     if (summary !== undefined) {
       updates.summary = summary;
     }
-    await db.from('sessions').update(updates).eq('id', sessionId);
+    const { error } = await db
+      .from('sessions')
+      .update(updates)
+      .eq('id', sessionId)
+      .eq('user_id', userId);
+    if (error) throw new Error(`endSession failed: ${error.message}`);
   }
 
   async function getExpiredSessions(timeoutMs = SESSION_TIMEOUT_MS): Promise<Session[]> {

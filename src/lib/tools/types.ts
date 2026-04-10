@@ -42,35 +42,12 @@ export type ToolExecutor = (
   input: Record<string, unknown>,
 ) => Promise<string>;
 
-/** Task family within an archetype (e.g., Researcher -> "competitor_research") */
-export interface TaskFamily {
-  id: string;
-  name: string;
-  description: string;
-  /** Questions specific to this task family (asked during interview) */
-  interviewQuestions: string[];
-  /** Default Exa/tool configuration for this task family */
-  defaultToolConfig?: Record<string, unknown>;
-}
+/** Import shared types for local use */
+import type { TaskFamily } from "../shared-types/task-family";
+import type { AgentToolConfig } from "../shared-types/team";
 
-/** Tool configuration stored on an agent record */
-export interface AgentToolConfig {
-  /** Whether this agent gets Anthropic web search */
-  webSearch: boolean;
-  /** Whether this agent gets Anthropic web fetch */
-  webFetch: boolean;
-  /** Whether this agent gets Exa search */
-  exa: boolean;
-  /** Whether this agent gets code execution (required for 20260209 web tool dynamic filtering) */
-  codeExecution?: boolean;
-  /** Exa-specific configuration from the interview */
-  exaConfig?: {
-    category?: string;       // "research_paper" | "news" | "company" | etc.
-    includeDomains?: string[];
-    excludeDomains?: string[];
-    searchType?: string;     // "neural" | "auto" | "deep"
-  };
-}
+/** Re-export shared types for backward compatibility */
+export type { TaskFamily, AgentToolConfig };
 
 /** Resolved tools ready to pass to agent-execution */
 export interface ResolvedTools {

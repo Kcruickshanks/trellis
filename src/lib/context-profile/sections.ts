@@ -1,6 +1,6 @@
 import type { SectionKey } from './types';
 
-export interface SectionDefinition {
+interface SectionDefinition {
   key: SectionKey;
   displayName: string;
   description: string;
@@ -9,7 +9,7 @@ export interface SectionDefinition {
   active: boolean; // false = V2 deferred
 }
 
-export const SECTION_DEFINITIONS: SectionDefinition[] = [
+const SECTION_DEFINITIONS: SectionDefinition[] = [
   {
     key: 'identity',
     displayName: 'Who You Are',

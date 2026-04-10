@@ -11,11 +11,12 @@ import { sessionModule } from "@/lib/modules";
  */
 export async function GET(req: NextRequest) {
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret) {
-    const authHeader = req.headers.get("authorization");
-    if (authHeader !== `Bearer ${cronSecret}`) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+  if (!cronSecret) {
+    return NextResponse.json({ error: "CRON_SECRET not configured" }, { status: 500 });
+  }
+  const authHeader = req.headers.get("authorization");
+  if (authHeader !== `Bearer ${cronSecret}`) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   const expired = await sessionModule.getExpiredSessions();
@@ -23,7 +24,7 @@ export async function GET(req: NextRequest) {
   let processed = 0;
   for (const session of expired) {
     try {
-      await sessionModule.endSession(session.id);
+      await sessionModule.endSession(session.id, session.userId);
       processed++;
     } catch {
       // Continue processing remaining sessions

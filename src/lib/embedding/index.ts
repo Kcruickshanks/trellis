@@ -39,7 +39,9 @@ export function createEmbeddingModule(): EmbeddingModule {
 
   async function embed(text: string): Promise<number[]> {
     const results = await callVoyage([text]);
-    return results[0];
+    const vector = results[0];
+    if (!vector) throw new Error("Voyage AI returned no embedding for the provided text");
+    return vector;
   }
 
   async function embedBatch(texts: string[]): Promise<number[][]> {

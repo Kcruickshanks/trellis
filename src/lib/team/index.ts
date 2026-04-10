@@ -1,7 +1,7 @@
 import type { Database } from "../db";
 import type { TeamModule } from "./types";
 import type { TeamTemplate } from "../shared-types/team";
-import type { AgentToolConfig } from "../tools/types";
+import type { AgentToolConfig } from "../shared-types/team";
 
 export function createTeamModule(db: Database): TeamModule {
   async function getTeamWithAgents(teamId: string): Promise<TeamTemplate | null> {

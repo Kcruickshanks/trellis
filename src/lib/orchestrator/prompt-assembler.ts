@@ -1,6 +1,6 @@
 import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult } from "./types";
 import type { ContextSection } from "../context-profile/types";
-import type { ScoredMemory } from "../memory/types";
+import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
 import type { Tool, ToolCall } from "../agent-execution/types";
 import { getArchetype } from "../agent-management/archetypes";
 
@@ -279,14 +279,14 @@ export function assembleAgentHandoff(
 
 // ─── Team Lead Review + Synthesis ────────────────────────────────────────────
 
-export type ReviewVerdict = "approve" | "revise" | "ask_user";
+type ReviewVerdict = "approve" | "revise" | "ask_user";
 
 /** Extracted memory candidate from the review step */
 export interface ExtractedMemory {
-  type: string;
+  type: MemoryType;
   content: string;
-  confidence: string;
-  source: string;
+  confidence: MemoryConfidence;
+  source: MemorySource;
   contextQualifier?: string;
 }
 
@@ -302,7 +302,7 @@ export interface ReviewResult {
  * The team lead has full context (history + PCP + memories) and can dispatch to a
  * specialist if it recognizes the message requires specialist work.
  */
-export const RESOLVE_INTENT_TOOL: Tool = {
+const RESOLVE_INTENT_TOOL: Tool = {
   name: "resolve_direct_intent",
   description: "Decide whether to answer this message directly or dispatch it to a specialist.",
   input_schema: {
@@ -331,7 +331,7 @@ export const RESOLVE_INTENT_TOOL: Tool = {
 };
 
 /** Tool definition for the task decomposition step */
-export const DECOMPOSE_TASK_TOOL: Tool = {
+const DECOMPOSE_TASK_TOOL: Tool = {
   name: "decompose_task",
   description: "Break down the user's request into scoped task briefs for each specialist.",
   input_schema: {
@@ -532,7 +532,7 @@ export function briefToUserMessage(brief: TaskBrief): string {
 }
 
 /** The tool definition used by the review step */
-export const REVIEW_TOOL: Tool = {
+const REVIEW_TOOL: Tool = {
   name: "submit_review",
   description: "Submit the review verdict and any memory candidates extracted from this interaction.",
   input_schema: {
@@ -618,10 +618,10 @@ export function parseReviewToolCall(toolCall: ToolCall | undefined): ReviewResul
         VALID_SOURCES.has(m.source),
     )
     .map((m) => ({
-      type: m.type as string,
+      type: m.type as MemoryType,
       content: (m.content as string).trim(),
-      confidence: m.confidence as string,
-      source: m.source as string,
+      confidence: m.confidence as MemoryConfidence,
+      source: m.source as MemorySource,
       contextQualifier: typeof m.contextQualifier === "string" ? m.contextQualifier : undefined,
     }));
 

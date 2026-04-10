@@ -332,13 +332,14 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
   }
 
   async function abandonInterview(sessionId: string): Promise<void> {
-    await db
+    const { error } = await db
       .from("interview_sessions")
       .update({
         status: "abandoned",
         updated_at: new Date().toISOString(),
       })
       .eq("id", sessionId);
+    if (error) throw new Error(`abandonInterview failed: ${error.message}`);
   }
 
   // ── Agent CRUD ──────────────────────────────────────────────────
@@ -388,7 +389,13 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
   }
 
   async function deleteAgent(agentId: string): Promise<void> {
-    await db.from("agents").delete().eq("id", agentId);
+    const { error } = await db.from("agents").delete().eq("id", agentId);
+    if (error) throw new Error(`deleteAgent failed: ${error.message}`);
+  }
+
+  async function markAgentIntroduced(agentId: string): Promise<void> {
+    const { error } = await db.from("agents").update({ introduced: true }).eq("id", agentId);
+    if (error) throw new Error(`markAgentIntroduced failed: ${error.message}`);
   }
 
   return {
@@ -400,6 +407,7 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
     getAgent,
     updateAgent,
     deleteAgent,
+    markAgentIntroduced,
   };
 }
 

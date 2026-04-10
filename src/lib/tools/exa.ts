@@ -67,7 +67,7 @@ export function createExaExecutor(exaConfig?: AgentToolConfig["exaConfig"]): Too
       return `Error: Unknown tool "${toolName}"`;
     };
   }
-  console.log(`[exa] Exa client initialized (config: ${JSON.stringify(exaConfig ?? {})})`);
+  console.warn(`[exa] Exa client initialized (config: ${JSON.stringify(exaConfig ?? {})})`);
 
   const exa = new Exa(apiKey);
 

@@ -1,5 +1,4 @@
 import type { AgentTemplate, TeamTemplate } from "../shared-types/team";
-import { ARCHETYPES } from "../agent-management/archetypes";
 
 const researcher: AgentTemplate = {
   id: "researcher",
@@ -97,8 +96,7 @@ You don't have any specialist teammates yet — it's just you for now. Answer ev
 
   const roster = specialists
     .map((a) => {
-      const archetype = a.archetype ? ARCHETYPES[a.archetype] : null;
-      const emoji = a.avatarEmoji ?? archetype?.emoji ?? "•";
+      const emoji = a.avatarEmoji ?? "•";
       let line = `  ${emoji} **${a.name}** (${a.role})`;
       if (a.domain) line += ` — specializes in ${a.domain}`;
       if (a.personalitySummary) line += `. ${a.personalitySummary}`;

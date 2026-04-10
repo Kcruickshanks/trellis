@@ -101,9 +101,9 @@ export function createAgentExecutionModule(): AgentExecutionModule {
     // ── Tool logging ──────────────────────────────────────────────────────
     if (tools.length > 0) {
       const toolNames = tools.map((t) => ("name" in t ? t.name : "unknown"));
-      console.log(`[agent-exec] Tools available: [${toolNames.join(", ")}] | executor: ${toolExecutor ? "yes" : "no"}`);
+      console.warn(`[agent-exec] Tools available: [${toolNames.join(", ")}] | executor: ${toolExecutor ? "yes" : "no"}`);
     } else {
-      console.log("[agent-exec] No tools passed to agent");
+      console.warn("[agent-exec] No tools passed to agent");
     }
 
     const sdkMessages: SdkMessageParam[] = messages.map((m) => ({
@@ -141,7 +141,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
             currentToolJson = "";
           } else if (block.type === "server_tool_use") {
             // Server tool starting (web_search, web_fetch, code_execution)
-            console.log(`[agent-exec] SERVER TOOL CALL: ${block.name}`);
+            console.warn(`[agent-exec] SERVER TOOL CALL: ${block.name}`);
             yield { type: "server_tool_start", toolName: block.name ?? "unknown" };
           }
         } else if (event.type === "content_block_delta") {
@@ -153,7 +153,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         } else if (event.type === "content_block_stop" && currentToolName) {
           try {
             const input = JSON.parse(currentToolJson) as Record<string, unknown>;
-            console.log(`[agent-exec] CUSTOM TOOL CALL: ${currentToolName} | input: ${JSON.stringify(input).slice(0, 200)}`);
+            console.warn(`[agent-exec] CUSTOM TOOL CALL: ${currentToolName} | input: ${JSON.stringify(input).slice(0, 200)}`);
             yield { type: "tool_call", name: currentToolName, input };
           } catch {
             // Malformed tool JSON — skip
@@ -210,10 +210,10 @@ export function createAgentExecutionModule(): AgentExecutionModule {
             });
           } else if (toolExecutor) {
             // Execute custom tool (Exa, etc.)
-            console.log(`[agent-exec] EXECUTING CUSTOM TOOL: ${block.name} | input: ${JSON.stringify(blockInput).slice(0, 200)}`);
+            console.warn(`[agent-exec] EXECUTING CUSTOM TOOL: ${block.name} | input: ${JSON.stringify(blockInput).slice(0, 200)}`);
             try {
               const result = await toolExecutor(block.name, blockInput);
-              console.log(`[agent-exec] TOOL RESULT (${block.name}): ${result.slice(0, 150)}...`);
+              console.warn(`[agent-exec] TOOL RESULT (${block.name}): ${result.slice(0, 150)}...`);
               toolResults.push({
                 type: "tool_result",
                 tool_use_id: block.id,

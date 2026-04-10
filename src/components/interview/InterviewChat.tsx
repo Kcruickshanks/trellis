@@ -2,6 +2,7 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type { InterviewEvent, CardUpdateData } from "@/lib/agent-management/types";
 
 interface Message {
@@ -75,7 +76,7 @@ export function InterviewChat({
       setBuildingPhraseIndex((prev) =>
         prev === null ? 0 : (prev + 1) % BUILDING_PHRASES.length,
       );
-    }, 15000);
+    }, 2500);
     return () => clearInterval(interval);
   }, [generatingPhase, isFinalized]);
 
@@ -206,6 +207,10 @@ export function InterviewChat({
                 ),
               );
               break;
+
+            default:
+              console.warn('[interview] unrecognized SSE event type:', (event as { type: string }).type);
+              break;
           }
         }
       }
@@ -261,7 +266,7 @@ export function InterviewChat({
                 }`}
               >
                 {msg.role === "assistant" ? (
-                  <Markdown>{msg.content}</Markdown>
+                  <Markdown remarkPlugins={[remarkGfm]}>{msg.content}</Markdown>
                 ) : (
                   msg.content
                 )}

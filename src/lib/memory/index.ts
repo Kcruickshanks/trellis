@@ -181,12 +181,14 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     return searchWithVector(userId, queryVector, query, opts);
   }
 
-  async function confirmMemory(id: string): Promise<void> {
-    await db.from('memories').update({ status: 'confirmed' }).eq('id', id);
+  async function confirmMemory(userId: string, id: string): Promise<void> {
+    const { error } = await db.from('memories').update({ status: 'confirmed' }).eq('id', id).eq('user_id', userId);
+    if (error) throw new Error(`confirmMemory failed: ${error.message}`);
   }
 
-  async function dismissMemory(id: string): Promise<void> {
-    await db.from('memories').update({ status: 'dismissed' }).eq('id', id);
+  async function dismissMemory(userId: string, id: string): Promise<void> {
+    const { error } = await db.from('memories').update({ status: 'dismissed' }).eq('id', id).eq('user_id', userId);
+    if (error) throw new Error(`dismissMemory failed: ${error.message}`);
   }
 
   async function supersedeMemory(id: string, newContent: string): Promise<Memory> {
@@ -218,10 +220,11 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     });
 
     // Mark old as superseded
-    await db
+    const { error: supersedeError } = await db
       .from('memories')
       .update({ status: 'superseded', superseded_by: newMemory.id })
       .eq('id', id);
+    if (supersedeError) throw new Error(`supersedeMemory failed: ${supersedeError.message}`);
 
     return newMemory;
   }
@@ -235,11 +238,12 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
       .eq('user_id', userId)
       .order('created_at', { ascending: false });
 
-    if (type) query = (query as unknown as { eq: (...args: unknown[]) => typeof query }).eq('type', type) as typeof query;
-    if (status) query = (query as unknown as { eq: (...args: unknown[]) => typeof query }).eq('status', status) as typeof query;
-    if (agentId) query = (query as unknown as { eq: (...args: unknown[]) => typeof query }).eq('agent_id', agentId) as typeof query;
+    if (type) query = query.eq('type', type);
+    if (status) query = query.eq('status', status);
+    if (agentId) query = query.eq('agent_id', agentId);
 
-    const { data } = await (query as unknown as { range: (a: number, b: number) => Promise<{ data: MemoryRow[] | null }> }).range(offset, offset + limit - 1);
+    const { data, error } = await query.range(offset, offset + limit - 1);
+    if (error) console.warn('[memory] listMemories error:', error.message);
 
     return (data ?? []).map(rowToMemory);
   }
@@ -265,12 +269,14 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     return rowToMemory(data as MemoryRow);
   }
 
-  async function deleteMemory(id: string): Promise<void> {
-    await db.from('memories').delete().eq('id', id);
+  async function deleteMemory(userId: string, id: string): Promise<void> {
+    const { error } = await db.from('memories').delete().eq('id', id).eq('user_id', userId);
+    if (error) throw new Error(`deleteMemory failed: ${error.message}`);
   }
 
-  async function pinMemory(id: string, pinned: boolean): Promise<void> {
-    await db.from('memories').update({ pinned }).eq('id', id);
+  async function pinMemory(userId: string, id: string, pinned: boolean): Promise<void> {
+    const { error } = await db.from('memories').update({ pinned }).eq('id', id).eq('user_id', userId);
+    if (error) throw new Error(`pinMemory failed: ${error.message}`);
   }
 
   return {

@@ -1,5 +1,5 @@
 // src/lib/agent-management/task-families.ts
-import type { TaskFamily } from "../tools/types";
+import type { TaskFamily } from "../shared-types/task-family";
 
 export const RESEARCHER_FAMILIES: TaskFamily[] = [
   {

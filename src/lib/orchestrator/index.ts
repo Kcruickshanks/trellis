@@ -12,7 +12,7 @@ import type { TeamTemplate } from "../shared-types/team";
 import type { ConversationModule } from "../conversation/types";
 import type { ContextProfileModule, ContextSection } from "../context-profile/types";
 import type { SessionModule } from "../session/types";
-import type { MemoryModule, MemoryType, MemorySource, MemoryConfidence } from "../memory/types";
+import type { MemoryModule } from "../memory/types";
 import { createRouter } from "./router";
 import {
   assembleAgentHandoff,
@@ -335,8 +335,8 @@ export function createOrchestrator({
       // Log review token usage
       session.logTokens(sessionId, reviewResponse.inputTokens, reviewResponse.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
       reviewResult = parseReviewToolCall(reviewResponse.toolCalls?.[0]);
-    } catch {
-      // Review failed — default to approve so the workflow continues
+    } catch (err) {
+      console.warn('[orchestrator] review failed, defaulting to approve:', err instanceof Error ? err.message : err);
     }
 
     // ── Process extracted memories (R1+R2) ────────────────────────────────
@@ -352,11 +352,11 @@ export function createOrchestrator({
             userId,
             sessionId,
             conversationId,
-            type: extracted.type as MemoryType,
+            type: extracted.type,
             content: extracted.content,
             contextQualifier: extracted.contextQualifier,
-            source: extracted.source as MemorySource,
-            confidence: extracted.confidence as MemoryConfidence,
+            source: extracted.source,
+            confidence: extracted.confidence,
             status: isAutoSave ? "confirmed" : "pending",
           });
 
@@ -370,8 +370,8 @@ export function createOrchestrator({
               memoryType: extracted.type,
             };
           }
-        } catch {
-          // Memory save is non-critical — continue
+        } catch (err) {
+          console.warn('[orchestrator] memory save failed (non-critical):', err instanceof Error ? err.message : err);
         }
       }
     }
@@ -444,8 +444,8 @@ export function createOrchestrator({
             agentId: lastAgent.id,
             content: revised.content,
           }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-        } catch {
-          // Revision failed — use original output
+        } catch (err) {
+          console.warn('[orchestrator] revision failed, using original output:', err instanceof Error ? err.message : err);
         }
       }
     }

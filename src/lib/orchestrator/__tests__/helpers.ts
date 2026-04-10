@@ -134,8 +134,8 @@ export function createMockMemory(): MemoryModule {
       updatedAt: new Date(),
     }),
     getRelevantMemories: async () => [],
-    confirmMemory: async () => {},
-    dismissMemory: async () => {},
+    confirmMemory: async (_userId: string) => {},
+    dismissMemory: async (_userId: string) => {},
     supersedeMemory: async (_id, content) => ({
       id: "mem-new",
       userId: "user-test",
@@ -179,8 +179,8 @@ export function createMockMemory(): MemoryModule {
       createdAt: new Date(),
       updatedAt: new Date(),
     }),
-    deleteMemory: async () => {},
-    pinMemory: async () => {},
+    deleteMemory: async (_userId: string) => {},
+    pinMemory: async (_userId: string) => {},
   };
 }
 

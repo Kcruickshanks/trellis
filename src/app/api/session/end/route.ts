@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { sessionModule } from "@/lib/modules";
+import { sessionModule, userModule } from "@/lib/modules";
 
 const BodySchema = z.object({
   sessionId: z.string().uuid(),
+  userId: z.string().min(1),
 });
 
 /**
@@ -11,6 +12,7 @@ const BodySchema = z.object({
  *
  * Called by navigator.sendBeacon on tab close. Marks the session as completed.
  * Returns minimal response since sendBeacon doesn't read the body.
+ * Requires userId in body (sendBeacon cannot send custom headers).
  */
 export async function POST(req: NextRequest) {
   try {
@@ -20,7 +22,8 @@ export async function POST(req: NextRequest) {
       return new NextResponse(null, { status: 400 });
     }
 
-    await sessionModule.endSession(parsed.data.sessionId);
+    const user = await userModule.ensureUser(parsed.data.userId);
+    await sessionModule.endSession(parsed.data.sessionId, user.id);
     return new NextResponse(null, { status: 200 });
   } catch {
     // Best-effort — sendBeacon doesn't retry

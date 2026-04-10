@@ -86,12 +86,12 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       if (!activeSessionId) return;
       navigator.sendBeacon(
         "/api/session/end",
-        JSON.stringify({ sessionId: activeSessionId }),
+        JSON.stringify({ sessionId: activeSessionId, userId: anonymousId }),
       );
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [activeSessionId]);
+  }, [activeSessionId, anonymousId]);
 
   // Load existing messages when conversationId changes.
   // Skip when the conversation was just created by the current send (streaming is in-flight).
@@ -148,7 +148,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
           method: "DELETE",
           headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
           body: JSON.stringify({ memoryId }),
-        }).catch(() => {});
+        }).catch(err => console.warn('[chat] memory action failed:', err?.message ?? err));
       }
       setMessages((prev) => prev.filter((m) => m.id !== msgId));
     },
@@ -162,7 +162,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
         method: "POST",
         headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
         body: JSON.stringify({ memoryId, action: "confirm" }),
-      }).catch(() => {});
+      }).catch(err => console.warn('[chat] memory action failed:', err?.message ?? err));
       setMessages((prev) =>
         prev.map((m) =>
           m.id === msgId ? { ...m, isMemorySuggestion: false, isMemoryBadge: true } : m,
@@ -179,7 +179,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
           method: "POST",
           headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
           body: JSON.stringify({ memoryId, action: "dismiss" }),
-        }).catch(() => {});
+        }).catch(err => console.warn('[chat] memory action failed:', err?.message ?? err));
       }
       setMessages((prev) => prev.filter((m) => m.id !== msgId));
     },

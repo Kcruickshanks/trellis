@@ -89,20 +89,29 @@ describe("createSessionModule", () => {
 
   describe("endSession", () => {
     it("sets status=completed and ended_at", async () => {
-      const row = makeSessionRow({ id: "sess-1" });
+      const row = makeSessionRow({ id: "sess-1", user_id: "user-1" });
       const { db, sessions } = createMockSessionDb([row]);
       const mod = createSessionModule(db);
-      await mod.endSession("sess-1");
+      await mod.endSession("sess-1", "user-1");
       expect(sessions[0].status).toBe("completed");
       expect(sessions[0].ended_at).not.toBeNull();
     });
 
     it("stores summary when provided", async () => {
-      const row = makeSessionRow({ id: "sess-1" });
+      const row = makeSessionRow({ id: "sess-1", user_id: "user-1" });
       const { db, sessions } = createMockSessionDb([row]);
       const mod = createSessionModule(db);
-      await mod.endSession("sess-1", "User worked on blog post");
+      await mod.endSession("sess-1", "user-1", "User worked on blog post");
       expect(sessions[0].summary).toBe("User worked on blog post");
+    });
+
+    it("does not end a session belonging to a different user", async () => {
+      const row = makeSessionRow({ id: "sess-1", user_id: "user-1" });
+      const { db, sessions } = createMockSessionDb([row]);
+      const mod = createSessionModule(db);
+      await mod.endSession("sess-1", "user-other");
+      expect(sessions[0].status).toBe("active");
+      expect(sessions[0].ended_at).toBeNull();
     });
   });
 

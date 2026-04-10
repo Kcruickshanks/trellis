@@ -2,14 +2,12 @@
 
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useAnonymousId } from "@/hooks/useAnonymousId";
 import { InterviewChat } from "@/components/interview/InterviewChat";
 import { LiveCardPreview } from "@/components/interview/LiveCardPreview";
 import { ArchetypePicker } from "@/components/interview/ArchetypePicker";
 import type { CardUpdateData } from "@/lib/agent-management/types";
 
 export default function InterviewPage() {
-  const anonymousId = useAnonymousId();
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -36,7 +34,7 @@ export default function InterviewPage() {
   // Start interview session on mount — ref guard prevents React Strict Mode double-fire
   const sessionStartedRef = useRef(false);
   useEffect(() => {
-    if (!anonymousId || sessionStartedRef.current) return;
+    if (sessionStartedRef.current) return;
     sessionStartedRef.current = true;
     setIsStarting(true);
 
@@ -44,7 +42,6 @@ export default function InterviewPage() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Anonymous-Id": anonymousId,
       },
       body: JSON.stringify({ type: interviewType, sourceConversationId: sourceConversationId || undefined }),
     })
@@ -71,15 +68,15 @@ export default function InterviewPage() {
         setIsStarting(false);
       });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anonymousId]);
+  }, []);
 
   // For specialist interviews, fetch the team lead's name so the interview shows "Indy" not "Trellis"
   const teamLeadFetchedRef = useRef(false);
   useEffect(() => {
-    if (isTeamLeadInterview || !anonymousId || teamLeadFetchedRef.current) return;
+    if (isTeamLeadInterview || teamLeadFetchedRef.current) return;
     teamLeadFetchedRef.current = true;
 
-    fetch("/api/team", { headers: { "X-Anonymous-Id": anonymousId } })
+    fetch("/api/team")
       .then(async (res) => {
         if (!res.ok) return;
         const data = await res.json();
@@ -88,7 +85,7 @@ export default function InterviewPage() {
       })
       .catch(() => { /* keep default "Trellis" */ });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anonymousId]);
+  }, []);
 
   const handleCardUpdate = useCallback((data: Partial<CardUpdateData>) => {
     setCardData((prev) => ({ ...prev, ...data }));
@@ -114,14 +111,6 @@ export default function InterviewPage() {
       router.push(returnPath);
     }, 2000);
   }, [router, returnToConversation]);
-
-  if (!anonymousId) {
-    return (
-      <div className="flex h-screen items-center justify-center bg-[var(--color-bg-primary)]">
-        <div className="text-[var(--color-text-secondary)]">Loading...</div>
-      </div>
-    );
-  }
 
   return (
     <div className="flex h-screen flex-col bg-[var(--color-bg-primary)]">
@@ -149,7 +138,6 @@ export default function InterviewPage() {
           {sessionId ? (
             <InterviewChat
               sessionId={sessionId}
-              anonymousId={anonymousId}
               teamLeadName={teamLeadName}
               chatContext={chatContext}
               chatHistory={chatHistory}

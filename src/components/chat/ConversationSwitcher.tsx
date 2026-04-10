@@ -9,7 +9,6 @@ interface ConversationItem {
 }
 
 interface ConversationSwitcherProps {
-  anonymousId: string;
   currentConversationId: string | null;
   onSelect: (conversationId: string) => void;
   onNewChat: () => void;
@@ -17,7 +16,6 @@ interface ConversationSwitcherProps {
 }
 
 export function ConversationSwitcher({
-  anonymousId,
   currentConversationId,
   onSelect,
   onNewChat,
@@ -29,11 +27,8 @@ export function ConversationSwitcher({
 
   useEffect(() => {
     async function load() {
-      if (!anonymousId) return;
       try {
-        const res = await fetch("/api/conversations", {
-          headers: { "X-Anonymous-Id": anonymousId },
-        });
+        const res = await fetch("/api/conversations");
         if (res.ok) {
           const data = await res.json();
           setConversations(data.conversations);
@@ -43,7 +38,7 @@ export function ConversationSwitcher({
       }
     }
     load();
-  }, [anonymousId, currentConversationId]);
+  }, [currentConversationId]);
 
   useEffect(() => {
     function handleClick(e: MouseEvent) {
@@ -60,7 +55,6 @@ export function ConversationSwitcher({
     try {
       const res = await fetch(`/api/conversations/${convId}`, {
         method: "DELETE",
-        headers: { "X-Anonymous-Id": anonymousId },
       });
       if (res.ok) {
         setConversations((prev) => prev.filter((c) => c.id !== convId));

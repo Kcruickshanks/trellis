@@ -5,10 +5,9 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { ConversationSwitcher } from "@/components/chat/ConversationSwitcher";
-import { useAnonymousId } from "@/hooks/useAnonymousId";
+import { createAuthBrowserClient } from "@/lib/supabase/client";
 
 export default function ChatPage() {
-  const anonymousId = useAnonymousId();
   const router = useRouter();
   const searchParams = useSearchParams();
   // Restore conversation if returning from interview (e.g., after creating a new agent)
@@ -20,12 +19,10 @@ export default function ChatPage() {
   // First-login detection: redirect to team lead interview if no team lead exists yet.
   // Chat UI is hidden until this check completes to avoid a 3-5s flash before redirect.
   useEffect(() => {
-    if (!anonymousId || onboardingCheckedRef.current) return;
+    if (onboardingCheckedRef.current) return;
     onboardingCheckedRef.current = true;
 
-    fetch("/api/team/has-team-lead", {
-      headers: { "X-Anonymous-Id": anonymousId },
-    })
+    fetch("/api/team/has-team-lead")
       .then(async (res) => {
         if (!res.ok) {
           setOnboardingResolved(true);
@@ -42,7 +39,7 @@ export default function ChatPage() {
         setOnboardingResolved(true);
       });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anonymousId]);
+  }, []);
 
   const handleNewChat = useCallback(() => {
     setConversationId(null);
@@ -84,7 +81,6 @@ export default function ChatPage() {
 
           <div className="flex items-center gap-3">
             <ConversationSwitcher
-              anonymousId={anonymousId}
               currentConversationId={conversationId}
               onSelect={setConversationId}
               onNewChat={handleNewChat}
@@ -102,6 +98,17 @@ export default function ChatPage() {
             >
               + Add Teammate
             </Link>
+            <button
+              onClick={async () => {
+                const supabase = createAuthBrowserClient();
+                await supabase.auth.signOut();
+                router.push("/login");
+              }}
+              className="text-xs text-text-secondary hover:text-text-primary transition-opacity"
+              style={{ transitionDuration: "var(--duration-micro)" }}
+            >
+              Sign Out
+            </button>
           </div>
         </div>
       </header>
@@ -109,7 +116,6 @@ export default function ChatPage() {
       <div className="flex-1 min-h-0">
         <ChatPanel
           conversationId={conversationId}
-          anonymousId={anonymousId}
           onConversationCreated={handleConversationCreated}
         />
       </div>

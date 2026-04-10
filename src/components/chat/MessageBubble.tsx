@@ -208,7 +208,6 @@ interface MessageBubbleProps {
   msg: MessageBubbleMsg;
   isLoading: boolean;
   isStreaming?: boolean;
-  anonymousId: string;
   conversationId: string | null;
   messages: MessageBubbleMsg[];
   onToggleCollapse: (id: string) => void;
@@ -262,7 +261,6 @@ function StyledMarkdown({ content, isStreaming }: { content: string; isStreaming
 function MessageBubbleInner({
   msg,
   isLoading,
-  anonymousId,
   conversationId,
   messages,
   onToggleCollapse,

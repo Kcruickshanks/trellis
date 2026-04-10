@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { userModule, teamModule, agentManagementModule, conversationModule } from "@/lib/modules";
+import { teamModule, agentManagementModule, conversationModule } from "@/lib/modules";
+import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
 const BodySchema = z.object({
   teamId: z.string().uuid().optional(),
@@ -10,17 +11,15 @@ const BodySchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const anonymousId = req.headers.get("x-anonymous-id");
-    if (!anonymousId) {
-      return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
     const parsed = BodySchema.safeParse(await req.json());
     if (!parsed.success) {
       return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
     }
-
-    const user = await userModule.ensureUser(anonymousId);
     const team = await teamModule.ensureDefaultTeam(user.id);
     const teamId = parsed.data.teamId ?? team.id;
     const sessionType = parsed.data.type ?? "agent";

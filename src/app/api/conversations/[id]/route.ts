@@ -1,18 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { userModule, conversationModule } from "@/lib/modules";
+import { conversationModule } from "@/lib/modules";
+import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
 export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
-    const anonymousId = req.headers.get("x-anonymous-id");
-    if (!anonymousId) {
-      return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
     const { id: conversationId } = await params;
-    const user = await userModule.ensureUser(anonymousId);
     const conv = await conversationModule.get(conversationId);
 
     if (!conv || conv.userId !== user.id) {

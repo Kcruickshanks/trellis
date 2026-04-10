@@ -116,8 +116,9 @@ A fusion of organic warmth, restrained elegance, and energetic trading card desi
 - **UI**: Tailwind CSS + shadcn/ui
 - **Animation**: Framer Motion
 - **State**: Zustand
+- **Auth**: Supabase Auth via `@supabase/ssr` (email/password, cookie-based sessions)
 - **Database**: Supabase PostgreSQL via `@supabase/supabase-js` (service role key server-side)
-- **LLM**: Claude Sonnet via `@anthropic-ai/sdk` (Haiku for intent classification)
+- **LLM**: Claude Sonnet via `@anthropic-ai/sdk` (Haiku for intent classification, Haiku as automatic fallback when Sonnet is overloaded)
 - **Streaming**: Server-Sent Events (SSE)
 - **Deploy**: Vercel
 
@@ -169,8 +170,9 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Phase 8a: Memory Intelligence + Token Budgeting + Pre-check Telemetry** — COMPLETE
 - **Phase 8b: UX Polish + Cost Reduction + Platform Identity** — COMPLETE
 - **Phase 8c: Task Decomposition** — COMPLETE
+- **Phase 9a: Authentication** — COMPLETE
 
-### What Phases 1-8c Delivered
+### What Phases 1-9a Delivered
 
 1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
 2. **Chat Shell** — Chat UI with message list + input ✅
@@ -185,6 +187,7 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 11. **Memory Intelligence + Token Budgeting + Pre-check Telemetry** — Per-agent archetype-aware memory type filtering (`memory-selector.ts`: each archetype gets only the memory types relevant to its job), hard 800-token budget on memory injection (`buildMemoryBlock` in `prompt-assembler.ts`: lessons first, low-confidence capped at 5, budget is a parameter for test overrides), parallel embed + just-in-time per-agent memory retrieval (embedding starts in parallel with Haiku routing; each agent fetches its own filtered memories immediately before execution), pre-check telemetry via two session counters (`precheck_confirmed`/`precheck_overridden` on `sessions` table, atomically incremented via SQL function), 12 new tests covering archetype mappings, fallback behavior, agentId passthrough, and token budget enforcement ✅
 12. **UX Polish + Cost Reduction + Platform Identity** — Trellis platform awareness injected into all agent system prompts (specialists now answer "what is this tool?" correctly), interview "training data" language replaced with Exa-focused capability descriptions, team lead review status ("is reviewing...") removed (no ghost status when review leads to approve), pipeline synthesis replaced with brief 1-2 sentence closing (~95% cost reduction for approved Researcher→Writer tasks), rotating fun building phrases during agent finalization (12 contextual messages cycle every 2.5s), interview chat gets `streaming-content` fade-in animation matching chat behavior ✅
 13. **Task Decomposition** — Team lead decomposes requests into scoped task briefs via Haiku before dispatching specialists. Each specialist receives ONLY their brief (no raw message, no full history). Review compares output against the brief. Replaces Phase 7c pipeline scoping notes. "No promises" guardrail prevents team lead from hallucinating re-dispatch. Exa 30s timeout prevents agent execution hangs. Pipeline closing no longer re-decomposes the task. Silent `.catch(() => {})` replaced with console.warn logging (~30 instances). ChatPanel event handler fallback for unrecognized events. 19 new tests ✅
+14. **Authentication** — Supabase Auth (email/password with email confirmation) via `@supabase/ssr`. Cookie-based sessions replace anonymous ID headers. Next.js middleware protects routes (redirects to `/login`). Login page with Greenhouse Minimal design. Auth callback route for email confirmation. `getAuthenticatedUser()` helper replaces `X-Anonymous-Id` header extraction in all 12 API routes. `ensureUserByAuthId()` on user module bridges auth identity → app identity. `useAnonymousId` hook deleted. Sign-out button in chat header. Automatic Haiku fallback when Sonnet is overloaded (retry with primary model, then fall back). User-friendly error messages for API overload. ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -417,6 +420,12 @@ Functional but rough. Consider better spacing, transitions, or a sidebar approac
 - **Review compares against task briefs**: `assembleReviewHandoff` accepts optional `briefs?: TaskBrief[]`. When present, each specialist's output is paired with their brief (Task/Focus/Boundaries) so the review step has explicit acceptance criteria. Raw user message is also included as "Original User Request" for context.
 - **Exa 30-second timeout**: `exa.search()` wrapped in `Promise.race` with 30s timeout. Prevents Exa API hangs from stalling the entire agent execution pipeline. Timeout error caught by existing catch block and returned as a message to the agent.
 - **Silent catch logging**: All `.catch(() => {})` in the orchestrator (~30 instances) replaced with `.catch(err => console.warn('[orchestrator]', err?.message ?? err))`. Non-blocking but visible during development.
+- **Supabase Auth via `@supabase/ssr`**: Two Supabase clients coexist — an auth client (anon key + cookies, for verifying identity) and the existing DB client (service role key, for data access). Auth client is created per-request in API routes and middleware. DB client is unchanged. The `userModule.ensureUserByAuthId(authId)` method bridges auth identity → app identity. `users.auth_id` column links to `auth.users.id`.
+- **Cookie-based auth replaces anonymous ID headers**: All API routes use `getAuthenticatedUser()` from `src/lib/supabase/get-user.ts` instead of extracting `X-Anonymous-Id` headers. Cookies are sent automatically with `fetch()` (same-origin) and `sendBeacon()`. No RLS — app-level authorization via service role key (sufficient for small beta).
+- **Next.js middleware for route protection**: `src/middleware.ts` refreshes auth tokens and redirects unauthenticated users to `/login`. Public routes: `/`, `/login`, `/auth/callback`, `/api/cron/*`. All other routes require a valid session.
+- **Automatic Haiku fallback on API overload**: When Sonnet returns 529/overloaded errors, the agent-execution module retries twice with the primary model (2s, 4s delays), then falls back to Haiku as a last resort. Applies to both streaming (`streamAgent`) and non-streaming (`executeAgent`) calls. Users get Sonnet quality when available but never get stuck. Fallback is logged: `[agent-exec] Succeeded with fallback model...`.
+- **Email confirmation required**: Beta testers must confirm their email before accessing the app. The `/auth/callback` route handles confirmation links. Login page shows "Check your email" after signup.
+- **Google OAuth deferred**: Login page and callback route are designed to support Google OAuth with minimal changes. Deferred until GCP credentials are configured.
 
 ---
 
@@ -437,7 +446,8 @@ src/
     templates/            → Hardcoded team/agent configs ✅
       content-team.ts     → Riley, Morgan, Casey + directAnswerPrompt
     shared-types/         → Types shared across modules (TeamTemplate, AgentTemplate) ✅
-    user/                 → Anonymous user identity (ensureUser) ✅
+    supabase/             → Auth client utilities (browser, server, middleware, get-user) ✅
+    user/                 → User identity (ensureUser, ensureUserByAuthId, linkAuthToAnonymous) ✅
     team/                 → Team CRUD + Content Team seeding ✅
     conversation/         → Message persistence + conversation CRUD ✅
     agent-management/     → Agent CRUD + Interview ✅
@@ -471,12 +481,13 @@ src/
     api/memories/         → Memory CRUD + confirmation/dismissal ✅
     api/session/end/      → End active session ✅
     api/cron/             → Session cleanup cron ✅
-    chat/page.tsx         → Chat page with conversation switcher ✅
+    auth/callback/route.ts → Supabase Auth callback (email confirmation + future OAuth) ✅
+    login/page.tsx        → Login page (email/password, Greenhouse Minimal design) ✅
+    chat/page.tsx         → Chat page with conversation switcher + sign-out ✅
     interview/page.tsx    → Interview page (split panel: chat + live card preview) ✅
     team/page.tsx         → Team roster (trading card grid + agent detail panel) ✅
-    page.tsx              → Landing page ✅
-  hooks/
-    useAnonymousId.ts     → Browser-generated anonymous ID (localStorage) ✅
+    page.tsx              → Landing page (public) ✅
+  middleware.ts           → Route protection + auth token refresh ✅
   components/
     chat/                 → ChatPanel, MessageInput, ConversationSwitcher ✅
     interview/            → InterviewChat, LiveCardPreview, ArchetypePicker ✅

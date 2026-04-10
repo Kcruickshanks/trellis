@@ -29,7 +29,6 @@ const BUILDING_PHRASES = [
 
 interface InterviewChatProps {
   sessionId: string;
-  anonymousId: string;
   teamLeadName: string;
   chatContext?: string;
   chatHistory?: string;
@@ -41,7 +40,6 @@ interface InterviewChatProps {
 
 export function InterviewChat({
   sessionId,
-  anonymousId,
   teamLeadName,
   chatContext,
   chatHistory,
@@ -112,7 +110,6 @@ export function InterviewChat({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Anonymous-Id": anonymousId,
         },
         body: JSON.stringify({ sessionId, message: text }),
       });

@@ -19,7 +19,6 @@ type Message = MessageBubbleMsg;
 
 interface ChatPanelProps {
   conversationId: string | null;
-  anonymousId: string;
   onConversationCreated: (id: string) => void;
 }
 
@@ -41,7 +40,7 @@ function friendlyError(error: unknown): string {
   return "Something went wrong. Try sending your message again.";
 }
 
-export function ChatPanel({ conversationId, anonymousId, onConversationCreated }: ChatPanelProps) {
+export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
@@ -86,17 +85,17 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       if (!activeSessionId) return;
       navigator.sendBeacon(
         "/api/session/end",
-        JSON.stringify({ sessionId: activeSessionId, userId: anonymousId }),
+        JSON.stringify({ sessionId: activeSessionId }),
       );
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [activeSessionId, anonymousId]);
+  }, [activeSessionId]);
 
   // Load existing messages when conversationId changes.
   // Skip when the conversation was just created by the current send (streaming is in-flight).
   useEffect(() => {
-    if (!conversationId || !anonymousId) {
+    if (!conversationId) {
       setMessages([]);
       return;
     }
@@ -109,9 +108,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
 
     async function loadMessages() {
       try {
-        const res = await fetch(`/api/conversations/${conversationId}/messages`, {
-          headers: { "X-Anonymous-Id": anonymousId },
-        });
+        const res = await fetch(`/api/conversations/${conversationId}/messages`);
         if (res.ok) {
           const data = await res.json();
           setMessages(
@@ -132,7 +129,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
     }
 
     loadMessages();
-  }, [conversationId, anonymousId]);
+  }, [conversationId]);
 
   // Stable callback handlers for MessageBubble — defined once, never change
   const toggleCollapse = useCallback((id: string) => {
@@ -146,13 +143,13 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       if (memoryId) {
         fetch("/api/memories", {
           method: "DELETE",
-          headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ memoryId }),
         }).catch(err => console.warn('[chat] memory action failed:', err?.message ?? err));
       }
       setMessages((prev) => prev.filter((m) => m.id !== msgId));
     },
-    [anonymousId],
+    [],
   );
 
   const handleMemoryConfirm = useCallback(
@@ -160,7 +157,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       if (!memoryId) return;
       fetch("/api/memories", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ memoryId, action: "confirm" }),
       }).catch(err => console.warn('[chat] memory action failed:', err?.message ?? err));
       setMessages((prev) =>
@@ -169,7 +166,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
         ),
       );
     },
-    [anonymousId],
+    [],
   );
 
   const handleMemoryDismiss = useCallback(
@@ -177,13 +174,13 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       if (memoryId) {
         fetch("/api/memories", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "x-anonymous-id": anonymousId },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ memoryId, action: "dismiss" }),
         }).catch(err => console.warn('[chat] memory action failed:', err?.message ?? err));
       }
       setMessages((prev) => prev.filter((m) => m.id !== msgId));
     },
-    [anonymousId],
+    [],
   );
 
   const handleSend = useCallback(
@@ -252,7 +249,6 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-Anonymous-Id": anonymousId,
           },
           body: JSON.stringify({
             message: content,
@@ -495,7 +491,7 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
         setMessages((prev) => prev.filter((m) => !m.isToolActivity));
       }
     },
-    [conversationId, anonymousId, onConversationCreated],
+    [conversationId, onConversationCreated],
   );
 
   // Keep the ref in sync so the intro effect always calls the latest handleSend
@@ -505,13 +501,11 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
   // Immune to URL params, back navigation, and React Strict Mode — the DB flag
   // ensures the intro fires exactly once per agent.
   useEffect(() => {
-    if (!anonymousId || introSentRef.current) return;
+    if (introSentRef.current) return;
 
     async function checkForNewAgents() {
       try {
-        const res = await fetch("/api/team", {
-          headers: { "X-Anonymous-Id": anonymousId },
-        });
+        const res = await fetch("/api/team");
         if (!res.ok) return;
         const data = await res.json() as { team?: { agents?: Array<{ id: string; name: string; role: string; domain?: string; personalitySummary?: string; introduced: boolean; isTeamLead: boolean }> } };
         const agents = data.team?.agents ?? [];
@@ -525,7 +519,6 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
           );
           await fetch(`/api/team/introduce/${unintroducedLead.id}`, {
             method: "POST",
-            headers: { "X-Anonymous-Id": anonymousId },
           });
           return;
         }
@@ -543,7 +536,6 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
         // Mark as introduced so this doesn't fire again
         await fetch(`/api/team/introduce/${unintroduced.id}`, {
           method: "POST",
-          headers: { "X-Anonymous-Id": anonymousId },
         });
       } catch {
         // Non-critical — skip intro silently
@@ -555,7 +547,8 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
       clearTimeout(timer);
       introSentRef.current = false;
     };
-  }, [anonymousId]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <div className="flex flex-col h-full">
@@ -577,7 +570,6 @@ export function ChatPanel({ conversationId, anonymousId, onConversationCreated }
               <MessageBubble
                 msg={msg}
                 isLoading={isLoading}
-                anonymousId={anonymousId}
                 conversationId={conversationId}
                 messages={messages}
                 onToggleCollapse={toggleCollapse}

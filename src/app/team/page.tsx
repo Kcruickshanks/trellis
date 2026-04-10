@@ -2,27 +2,22 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
-import { useAnonymousId } from "@/hooks/useAnonymousId";
 import { AgentCard } from "@/components/team/AgentCard";
 import { AgentDetailPanel } from "@/components/team/AgentDetailPanel";
 import type { AgentTemplate, TeamTemplate } from "@/lib/shared-types/team";
 
 export default function TeamPage() {
-  const anonymousId = useAnonymousId();
   const [team, setTeam] = useState<TeamTemplate | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedAgent, setSelectedAgent] = useState<AgentTemplate | null>(null);
 
   useEffect(() => {
-    if (!anonymousId) return;
-    fetch("/api/team", {
-      headers: { "X-Anonymous-Id": anonymousId },
-    })
+    fetch("/api/team")
       .then((r) => r.json())
       .then((data: { team: TeamTemplate }) => setTeam(data.team))
       .catch(console.error)
       .finally(() => setLoading(false));
-  }, [anonymousId]);
+  }, []);
 
   return (
     <div className="min-h-screen bg-[var(--color-bg-primary)]">

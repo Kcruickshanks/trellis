@@ -16,8 +16,11 @@ type SdkMessageParam = Anthropic.MessageParam;
 type SdkToolUnion = Anthropic.Messages.ToolUnion;
 
 const DEFAULT_MODEL = "claude-sonnet-4-20250514";
+const FALLBACK_MODEL = "claude-haiku-4-5-20251001";
 const DEFAULT_MAX_TOKENS = 8192;
 const MAX_TOOL_CONTINUATIONS = 10;
+const STREAM_RETRY_BASE_MS = 2000;
+const MAX_STREAM_RETRIES = 2;
 
 /**
  * Prepare tools for the SDK. Both server tools and custom tools are included
@@ -41,8 +44,10 @@ export function createAgentExecutionModule(): AgentExecutionModule {
   ): Promise<AgentResult> {
     const sdkTools = config.tools ? prepareSdkTools(config.tools) : undefined;
 
-    const makeParams = (msgs: SdkMessageParam[]) => ({
-      model: config.model ?? DEFAULT_MODEL,
+    const primaryModel = config.model ?? DEFAULT_MODEL;
+
+    const makeParams = (msgs: SdkMessageParam[], modelOverride?: string) => ({
+      model: modelOverride ?? primaryModel,
       max_tokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
       system: [
         {
@@ -61,7 +66,19 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       content: m.content,
     }));
 
-    let response = await client.messages.create(makeParams(currentMessages));
+    let response: Anthropic.Message;
+    try {
+      response = await client.messages.create(makeParams(currentMessages));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isOverloaded = /overload/i.test(msg) || msg.includes("529");
+      if (isOverloaded && primaryModel !== FALLBACK_MODEL) {
+        console.warn(`[agent-exec] ${primaryModel} overloaded — falling back to ${FALLBACK_MODEL}`);
+        response = await client.messages.create(makeParams(currentMessages, FALLBACK_MODEL));
+      } else {
+        throw err;
+      }
+    }
 
     // Handle pause_turn continuation (server tools may pause the turn)
     while (response.stop_reason === "pause_turn") {
@@ -115,57 +132,101 @@ export function createAgentExecutionModule(): AgentExecutionModule {
     let totalOutputTokens = 0;
 
     for (let turn = 0; turn <= MAX_TOOL_CONTINUATIONS; turn++) {
-      const stream = client.messages.stream({
-        model,
-        max_tokens: maxTokens,
-        system: [
-          {
-            type: "text" as const,
-            text: config.systemPrompt,
-            cache_control: { type: "ephemeral" as const },
-          },
-        ],
-        messages: sdkMessages,
-        ...(sdkTools && { tools: sdkTools }),
-        ...(toolChoice && turn === 0 && { tool_choice: toolChoice }),
-      });
-
       let currentToolName: string | null = null;
       let currentToolJson = "";
+      let stream: ReturnType<typeof client.messages.stream>;
+      let streamSucceeded = false;
+      let activeModel = model;
 
-      for await (const event of stream) {
-        if (event.type === "content_block_start") {
-          const block = event.content_block as { type: string; name?: string };
-          if (block.type === "tool_use") {
-            currentToolName = block.name ?? null;
-            currentToolJson = "";
-          } else if (block.type === "server_tool_use") {
-            // Server tool starting (web_search, web_fetch, code_execution)
-            console.warn(`[agent-exec] SERVER TOOL CALL: ${block.name}`);
-            yield { type: "server_tool_start", toolName: block.name ?? "unknown" };
+      // Build attempt schedule: retry primary model, then fall back to Haiku.
+      // Haiku handles interviews/extraction well — users keep Sonnet quality when
+      // available but don't get stuck when the API is overloaded.
+      const canFallback = model !== FALLBACK_MODEL;
+      const attempts: Array<{ attemptModel: string; delay: number }> = [];
+      for (let i = 0; i <= MAX_STREAM_RETRIES; i++) {
+        attempts.push({ attemptModel: model, delay: i > 0 ? STREAM_RETRY_BASE_MS * i : 0 });
+      }
+      if (canFallback) {
+        attempts.push({ attemptModel: FALLBACK_MODEL, delay: STREAM_RETRY_BASE_MS });
+      }
+
+      for (let idx = 0; idx < attempts.length; idx++) {
+        const { attemptModel, delay } = attempts[idx];
+        if (delay > 0) {
+          await new Promise((r) => setTimeout(r, delay));
+        }
+        activeModel = attemptModel;
+        let yieldedContent = false;
+        try {
+          stream = client.messages.stream({
+            model: activeModel,
+            max_tokens: maxTokens,
+            system: [
+              {
+                type: "text" as const,
+                text: config.systemPrompt,
+                cache_control: { type: "ephemeral" as const },
+              },
+            ],
+            messages: sdkMessages,
+            ...(sdkTools && { tools: sdkTools }),
+            ...(toolChoice && turn === 0 && { tool_choice: toolChoice }),
+          });
+
+          for await (const event of stream) {
+            if (event.type === "content_block_start") {
+              const block = event.content_block as { type: string; name?: string };
+              if (block.type === "tool_use") {
+                currentToolName = block.name ?? null;
+                currentToolJson = "";
+              } else if (block.type === "server_tool_use") {
+                console.warn(`[agent-exec] SERVER TOOL CALL: ${block.name}`);
+                yield { type: "server_tool_start", toolName: block.name ?? "unknown" };
+                yieldedContent = true;
+              }
+            } else if (event.type === "content_block_delta") {
+              if (event.delta.type === "text_delta") {
+                yield { type: "text", content: event.delta.text };
+                yieldedContent = true;
+              } else if (event.delta.type === "input_json_delta") {
+                currentToolJson += event.delta.partial_json;
+              }
+            } else if (event.type === "content_block_stop" && currentToolName) {
+              try {
+                const input = JSON.parse(currentToolJson) as Record<string, unknown>;
+                console.warn(`[agent-exec] CUSTOM TOOL CALL: ${currentToolName} | input: ${JSON.stringify(input).slice(0, 200)}`);
+                yield { type: "tool_call", name: currentToolName, input };
+              } catch {
+                // Malformed tool JSON — skip
+              }
+              currentToolName = null;
+              currentToolJson = "";
+            }
           }
-        } else if (event.type === "content_block_delta") {
-          if (event.delta.type === "text_delta") {
-            yield { type: "text", content: event.delta.text };
-          } else if (event.delta.type === "input_json_delta") {
-            currentToolJson += event.delta.partial_json;
+
+          streamSucceeded = true;
+          if (activeModel !== model) {
+            console.warn(`[agent-exec] Succeeded with fallback model ${activeModel} (primary ${model} was overloaded)`);
           }
-        } else if (event.type === "content_block_stop" && currentToolName) {
-          try {
-            const input = JSON.parse(currentToolJson) as Record<string, unknown>;
-            console.warn(`[agent-exec] CUSTOM TOOL CALL: ${currentToolName} | input: ${JSON.stringify(input).slice(0, 200)}`);
-            yield { type: "tool_call", name: currentToolName, input };
-          } catch {
-            // Malformed tool JSON — skip
+          break; // Stream completed successfully
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isOverloaded = /overload/i.test(msg) || msg.includes("529");
+          if (isOverloaded && !yieldedContent && idx < attempts.length - 1) {
+            const next = attempts[idx + 1];
+            const label = next.attemptModel !== model
+              ? `falling back to ${next.attemptModel}`
+              : `retry ${idx + 1}/${MAX_STREAM_RETRIES}`;
+            console.warn(`[agent-exec] ${activeModel} overloaded — ${label}`);
+            continue;
           }
-          currentToolName = null;
-          currentToolJson = "";
+          throw err;
         }
       }
 
       let finalMessage: Anthropic.Message;
       try {
-        finalMessage = await stream.finalMessage();
+        finalMessage = await stream!.finalMessage();
       } catch {
         break;
       }

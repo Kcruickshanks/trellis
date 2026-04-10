@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { userModule, memoryModule } from "@/lib/modules";
+import { memoryModule } from "@/lib/modules";
+import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
 const ActionSchema = z.object({
   memoryId: z.string().uuid(),
@@ -14,12 +15,11 @@ const DeleteSchema = z.object({
 /** GET /api/memories — list user memories (filterable by type, status) */
 export async function GET(req: NextRequest) {
   try {
-    const anonymousId = req.headers.get("x-anonymous-id");
-    if (!anonymousId) {
-      return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
-    const user = await userModule.ensureUser(anonymousId);
     const { searchParams } = new URL(req.url);
     const type = searchParams.get("type") ?? undefined;
     const status = searchParams.get("status") ?? undefined;
@@ -39,9 +39,9 @@ export async function GET(req: NextRequest) {
 /** POST /api/memories — confirm or dismiss a pending memory */
 export async function POST(req: NextRequest) {
   try {
-    const anonymousId = req.headers.get("x-anonymous-id");
-    if (!anonymousId) {
-      return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
     const parsed = ActionSchema.safeParse(await req.json());
@@ -49,7 +49,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid request" }, { status: 400 });
     }
 
-    const user = await userModule.ensureUser(anonymousId);
     const { memoryId, action } = parsed.data;
 
     if (action === "confirm") {
@@ -68,9 +67,9 @@ export async function POST(req: NextRequest) {
 /** DELETE /api/memories — delete a memory */
 export async function DELETE(req: NextRequest) {
   try {
-    const anonymousId = req.headers.get("x-anonymous-id");
-    if (!anonymousId) {
-      return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
     }
 
     const parsed = DeleteSchema.safeParse(await req.json());
@@ -78,7 +77,6 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: "Invalid request" }, { status: 400 });
     }
 
-    const user = await userModule.ensureUser(anonymousId);
     await memoryModule.deleteMemory(user.id, parsed.data.memoryId);
     return NextResponse.json({ ok: true });
   } catch (error) {

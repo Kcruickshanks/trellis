@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import {
-  userModule,
   teamModule,
   conversationModule,
   sessionModule,
   createOrchestratorForTeam,
 } from "@/lib/modules";
+import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
 const BodySchema = z.object({
   message: z.string().min(1),
@@ -14,10 +14,9 @@ const BodySchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
-  // Validate anonymous user identity
-  const anonymousId = req.headers.get("x-anonymous-id");
-  if (!anonymousId) {
-    return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+  const user = await getAuthenticatedUser();
+  if (!user) {
+    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
 
   const parsed = BodySchema.safeParse(await req.json());
@@ -26,9 +25,6 @@ export async function POST(req: NextRequest) {
   }
 
   const { message, conversationId: providedConvId } = parsed.data;
-
-  // User must be first (others depend on user.id)
-  const user = await userModule.ensureUser(anonymousId);
 
   // Team and session are independent of each other — run in parallel
   const [team, activeSession] = await Promise.all([
@@ -75,7 +71,7 @@ export async function POST(req: NextRequest) {
           if (msg.includes("401")) errMsg = "authentication";
           else if (msg.includes("402") || msg.includes("Could not resolve")) errMsg = "billing";
           else if (msg.includes("429")) errMsg = "rate";
-          else if (msg.includes("500") || msg.includes("529")) errMsg = "500";
+          else if (msg.includes("500") || msg.includes("529") || /overload/i.test(msg)) errMsg = "500";
           else errMsg = msg;
         }
         const payload = JSON.stringify({ type: "error", content: errMsg });

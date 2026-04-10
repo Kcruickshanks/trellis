@@ -1,18 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import { userModule, agentManagementModule, teamModule } from "@/lib/modules";
+import { agentManagementModule, teamModule } from "@/lib/modules";
+import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ agentId: string }> },
 ) {
   const { agentId } = await params;
-  const anonymousId = req.headers.get("x-anonymous-id");
-  if (!anonymousId) {
-    return NextResponse.json({ error: "Missing anonymous ID" }, { status: 400 });
-  }
 
   try {
-    const user = await userModule.ensureUser(anonymousId);
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
     const team = await teamModule.ensureDefaultTeam(user.id);
     const teamData = await teamModule.getTeamWithAgents(team.id);
     const agentBelongsToUser = teamData?.agents.some((a) => a.id === agentId);

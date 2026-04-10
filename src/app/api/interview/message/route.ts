@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { agentManagementModule, userModule, contextProfileModule } from "@/lib/modules";
+import { agentManagementModule, contextProfileModule } from "@/lib/modules";
+import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import type { SectionKey } from "@/lib/context-profile/types";
 
 const VALID_SECTION_KEYS = new Set<string>([
@@ -19,9 +20,9 @@ const BodySchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
-  const anonymousId = req.headers.get("x-anonymous-id");
-  if (!anonymousId) {
-    return NextResponse.json({ error: "Missing user identity" }, { status: 401 });
+  const user = await getAuthenticatedUser();
+  if (!user) {
+    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
 
   const parsed = BodySchema.safeParse(await req.json());
@@ -31,8 +32,7 @@ export async function POST(req: NextRequest) {
 
   const { sessionId, message } = parsed.data;
 
-  // Resolve user and verify session ownership before streaming
-  const user = await userModule.ensureUser(anonymousId);
+  // Verify session ownership before streaming
   const interviewSession = await agentManagementModule.getInterviewSession(sessionId);
   if (!interviewSession || interviewSession.userId !== user.id) {
     return NextResponse.json({ error: "Session not found" }, { status: 403 });
@@ -71,7 +71,7 @@ export async function POST(req: NextRequest) {
         }
       } catch (error) {
         console.warn('[api] interview stream error:', error instanceof Error ? error.message : error);
-        const payload = JSON.stringify({ type: "error", content: "Interview message failed" });
+        const payload = JSON.stringify({ type: "error", content: "Our AI is a bit busy right now. Try sending your message again in a moment." });
         controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         const done = JSON.stringify({ type: "done" });
         controller.enqueue(encoder.encode(`data: ${done}\n\n`));

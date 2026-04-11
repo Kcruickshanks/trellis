@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { AgentCard } from "@/components/team/AgentCard";
 import { AgentDetailPanel } from "@/components/team/AgentDetailPanel";
@@ -13,12 +13,24 @@ export default function TeamPage() {
   const [loading, setLoading] = useState(true);
   const [selectedAgent, setSelectedAgent] = useState<AgentTemplate | null>(null);
 
-  useEffect(() => {
+  const fetchTeam = useCallback(() => {
     fetch("/api/team")
       .then((r) => r.json())
-      .then((data: { team: TeamTemplate }) => setTeam(data.team))
+      .then((data: { team: TeamTemplate }) => {
+        setTeam(data.team);
+        // If an agent is selected, update it with fresh data
+        if (selectedAgent) {
+          const fresh = data.team.agents.find((a) => a.id === selectedAgent.id);
+          setSelectedAgent(fresh ?? null);
+        }
+      })
       .catch(console.error)
       .finally(() => setLoading(false));
+  }, [selectedAgent]);
+
+  useEffect(() => {
+    fetchTeam();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (
@@ -84,6 +96,8 @@ export default function TeamPage() {
         <AgentDetailPanel
           agent={selectedAgent}
           onClose={() => setSelectedAgent(null)}
+          onAgentUpdated={fetchTeam}
+          onAgentDeleted={() => { setSelectedAgent(null); fetchTeam(); }}
         />
       </div>
     </SidebarLayout>

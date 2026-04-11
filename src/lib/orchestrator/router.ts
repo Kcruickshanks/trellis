@@ -73,8 +73,14 @@ Roles available: ${roleList}
 
 First: is the message CONVERSATION or a TASK?
 
-CONVERSATION (greeting, question, thinking out loud, vague/unclear request):
+CONVERSATION (greeting, meta-question about the tool, thinking out loud, vague/unclear request):
   intent = "direct", missingRole = "none"
+  Meta-questions: "What can you do?", "How does this work?", "Who's on my team?"
+
+IMPORTANT: Questions that need real research or expertise are TASKS, not conversation.
+  If the answer would benefit from web search, source investigation, or domain expertise —
+  it's a TASK even if phrased as a question.
+  Examples: "What are the side effects of X?", "How do I safely do Y?", "What should I know about Z?"
 
 TASK (user wants concrete work done):
   Match on TASK TYPE using the archetype reference above, not topic.
@@ -97,13 +103,24 @@ When unsure, default to "direct".
 - "Analyze Q3 revenue" (Analyst exists) → single_agent, missingRole="none"
 - "Hi, what can you do?" → direct, missingRole="none"
 - "How should I approach this project?" → direct, missingRole="none"
+- "What are the side effects of Yaz?" (no Researcher) → direct, missingRole="researcher"
+- "How do I safely come off birth control?" (no Researcher) → direct, missingRole="researcher"
+- "What are people saying about this product?" (no Researcher) → direct, missingRole="researcher"
 - "Research X then write a report" (both exist) → team, missingRole="none"
 
 ## Follow-ups (when lastAgentId is present)
 
-- Revision of that agent's work → single_agent
-- Different task type → reclassify by new task type
-- Conversational ("thanks", "great") → direct
+When a specialist just produced output and the user responds:
+
+- Revision or redirection → single_agent (use lastAgentId)
+  Includes: disagreement, pushback, "I want X not Y", "that's not what I meant",
+  "focus more on...", "include real experiences", "don't just give me...",
+  asking for a different angle/approach/perspective, dissatisfaction with output
+- Different task type entirely → reclassify by new task type
+- Pure conversational ("thanks", "great", "interesting") → direct
+
+Key: if the user is reacting TO the specialist's output and wants it changed or
+redone differently, that is ALWAYS single_agent — even if phrased as a question.
 
 ## Confirmations
 

@@ -390,8 +390,9 @@ Use "dispatch" ONLY when:
 - The message is clearly requesting work a specialist should do (research, writing, analysis, planning, coding)
 - OR the user is approving/confirming work that was previously discussed ("yes", "do it", "go ahead", "ya lets do it")
 - OR a previous specialist dispatch failed or got confused and needs to be retried with the correct task
+- OR the user is pushing back on, disagreeing with, or redirecting prior specialist output (e.g., "I want real experiences not just data", "that's not what I asked for", "focus on X instead")
 
-Use "answer" for everything else — questions, conversation, clarification, casual chat, meta-questions about capabilities.
+Use "answer" for casual conversation, meta-questions about capabilities, and greetings. Do NOT classify feedback on specialist output as just "conversation."
 
 If answering directly because the user wants concrete work but no specialist on the team matches, set missingRole to the archetype that would handle it.`;
 

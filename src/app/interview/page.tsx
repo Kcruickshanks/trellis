@@ -158,7 +158,7 @@ function InterviewContent() {
               onCardUpdate={handleCardUpdate}
               onPhaseChange={handlePhaseChange}
               onFinalized={handleFinalized}
-              onShowArchetypePicker={() => setShowArchetypePicker(true)}
+              onShowArchetypePicker={() => { if (!cardData.archetype) setShowArchetypePicker(true); }}
             />
           ) : startError ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8">

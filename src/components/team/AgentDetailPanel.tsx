@@ -31,7 +31,6 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
   const [editTriggers, setEditTriggers] = useState("");
   const [editInputExamples, setEditInputExamples] = useState("");
 
-  // Reset state when agent changes
   useEffect(() => {
     setEditing(false);
     setPromptExpanded(false);
@@ -50,7 +49,6 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
     setEditTriggers((agent.triggerPhrases ?? []).join(", "));
     setEditInputExamples((agent.inputExamples ?? []).join("\n"));
     setEditing(true);
-    setPromptExpanded(true);
   }
 
   async function handleSave() {
@@ -68,18 +66,15 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
         triggerPhrases: editTriggers.split(",").map((s) => s.trim()).filter(Boolean),
         inputExamples: editInputExamples.split("\n").map((s) => s.trim()).filter(Boolean),
       };
-
       const res = await fetch(`/api/team/${agent.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-
       if (!res.ok) {
         const data = await res.json();
         throw new Error(data.error ?? "Failed to update");
       }
-
       toast.success(`${editName} updated`);
       setEditing(false);
       onAgentUpdated?.();
@@ -115,11 +110,37 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
   const emoji = agent?.avatarEmoji ?? archetype?.emoji ?? "✦";
   const isTeamLead = agent?.isTeamLead ?? false;
 
+  // Edit mode renders as a wide centered overlay
+  if (editing && agent) {
+    return <AgentEditor
+      agent={agent}
+      color={color}
+      emoji={emoji}
+      archetype={archetype}
+      isTeamLead={isTeamLead}
+      editName={editName} setEditName={setEditName}
+      editRole={editRole} setEditRole={setEditRole}
+      editDomain={editDomain} setEditDomain={setEditDomain}
+      editPersonality={editPersonality} setEditPersonality={setEditPersonality}
+      editPrompt={editPrompt} setEditPrompt={setEditPrompt}
+      editSteps={editSteps} setEditSteps={setEditSteps}
+      editGotchas={editGotchas} setEditGotchas={setEditGotchas}
+      editTriggers={editTriggers} setEditTriggers={setEditTriggers}
+      editInputExamples={editInputExamples} setEditInputExamples={setEditInputExamples}
+      saving={saving}
+      confirmDelete={confirmDelete} setConfirmDelete={setConfirmDelete}
+      deleting={deleting}
+      onSave={handleSave}
+      onDelete={handleDelete}
+      onCancel={() => { setEditing(false); setConfirmDelete(false); }}
+    />;
+  }
+
+  // Read-only mode renders as the original slide-in panel
   return (
     <AnimatePresence>
       {agent && (
         <>
-          {/* Backdrop */}
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -128,8 +149,6 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
             className="fixed inset-0 z-40 bg-black/20 backdrop-blur-[2px]"
             onClick={onClose}
           />
-
-          {/* Panel */}
           <motion.div
             initial={{ x: "100%" }}
             animate={{ x: 0 }}
@@ -137,7 +156,7 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
             transition={{ type: "spring", damping: 30, stiffness: 300 }}
             className="fixed right-0 top-0 z-50 flex h-full w-full max-w-[440px] flex-col overflow-hidden bg-[var(--color-bg-primary)] shadow-2xl"
           >
-            {/* Panel Header */}
+            {/* Header */}
             <div
               className="relative flex flex-col items-center pb-8 pt-10 text-center"
               style={{ backgroundColor: color }}
@@ -149,297 +168,112 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
                 ✕
               </button>
               <div className="mb-3 text-[56px] leading-none">{emoji}</div>
-              {editing ? (
-                <input
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="bg-white/20 text-white text-center font-[family-name:var(--font-display)] text-2xl font-bold rounded-lg px-3 py-1 border border-white/30 outline-none placeholder:text-white/50"
-                  placeholder="Agent name"
-                />
-              ) : (
-                <div className="font-[family-name:var(--font-display)] text-2xl font-bold text-white">
-                  {agent.name}
-                </div>
-              )}
+              <div className="font-[family-name:var(--font-display)] text-2xl font-bold text-white">
+                {agent.name}
+              </div>
               {archetype && (
                 <div className="mt-1.5 text-[11px] uppercase tracking-[0.2em] text-white/70">
                   {archetype.name}
                 </div>
               )}
-              {editing ? (
-                <input
-                  value={editRole}
-                  onChange={(e) => setEditRole(e.target.value)}
-                  className="mt-2 bg-white/20 text-white text-center text-[11px] font-medium rounded-full px-3 py-1 border border-white/30 outline-none placeholder:text-white/50"
-                  placeholder="Role"
-                />
-              ) : (
-                <div className="mt-2 rounded-full bg-white/20 px-3 py-1 text-[11px] font-medium text-white">
-                  {agent.role}
-                </div>
-              )}
+              <div className="mt-2 rounded-full bg-white/20 px-3 py-1 text-[11px] font-medium text-white">
+                {agent.role}
+              </div>
             </div>
 
-            {/* Panel Body */}
+            {/* Body */}
             <div className="flex-1 overflow-y-auto p-6">
-              {/* Domain */}
-              <Section label="Domain" color={color}>
-                {editing ? (
-                  <input
-                    value={editDomain}
-                    onChange={(e) => setEditDomain(e.target.value)}
-                    className="w-full rounded-lg border border-border-subtle bg-bg-elevated px-3 py-2 text-sm text-text-primary outline-none focus:ring-2 focus:ring-accent-primary/20"
-                    placeholder="e.g., healthcare, marketing, finance"
-                  />
-                ) : agent.domain ? (
-                  <p className="text-sm leading-relaxed text-[var(--color-text-primary)]">
-                    {agent.domain}
-                  </p>
-                ) : (
-                  <p className="text-sm italic text-text-secondary">Not set</p>
-                )}
-              </Section>
-
-              {/* Personality */}
-              <Section label="Personality" color={color}>
-                {editing ? (
-                  <textarea
-                    value={editPersonality}
-                    onChange={(e) => setEditPersonality(e.target.value)}
-                    rows={2}
-                    className="w-full rounded-lg border border-border-subtle bg-bg-elevated px-3 py-2 text-sm text-text-primary outline-none focus:ring-2 focus:ring-accent-primary/20 resize-none"
-                    placeholder="How this agent communicates"
-                  />
-                ) : agent.personalitySummary ? (
-                  <p className="text-sm italic leading-relaxed text-[var(--color-text-secondary)]">
-                    {agent.personalitySummary}
-                  </p>
-                ) : (
-                  <p className="text-sm italic text-text-secondary">Not set</p>
-                )}
-              </Section>
-
-              {/* Archetype work pattern */}
-              {archetype && !editing && (
-                <Section label="How They Work" color={color}>
-                  <p className="text-sm leading-relaxed text-[var(--color-text-secondary)]">
-                    {archetype.workPattern}
-                  </p>
-                </Section>
+              {agent.domain && (
+                <ReadSection label="Domain" color={color}>
+                  <p className="text-sm leading-relaxed text-text-primary">{agent.domain}</p>
+                </ReadSection>
+              )}
+              {agent.personalitySummary && (
+                <ReadSection label="Personality" color={color}>
+                  <p className="text-sm italic leading-relaxed text-text-secondary">{agent.personalitySummary}</p>
+                </ReadSection>
+              )}
+              {archetype && (
+                <ReadSection label="How They Work" color={color}>
+                  <p className="text-sm leading-relaxed text-text-secondary">{archetype.workPattern}</p>
+                </ReadSection>
               )}
 
-              {/* Structured Fields */}
-              {(agent.triggerPhrases?.length || agent.steps || agent.gotchas || agent.inputExamples?.length || editing) && (
-                <>
-                  {/* Trigger Phrases */}
-                  <Section label="Trigger Phrases" color={color}>
-                    {editing ? (
-                      <input
-                        value={editTriggers}
-                        onChange={(e) => setEditTriggers(e.target.value)}
-                        className="w-full rounded-lg border border-border-subtle bg-bg-elevated px-3 py-2 text-sm text-text-primary outline-none focus:ring-2 focus:ring-accent-primary/20"
-                        placeholder="research, investigate, look into (comma-separated)"
-                      />
-                    ) : agent.triggerPhrases?.length ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {agent.triggerPhrases.map((phrase, i) => (
-                          <span
-                            key={i}
-                            className="rounded-full px-2.5 py-0.5 text-[12px] font-medium"
-                            style={{ backgroundColor: `${color}15`, color }}
-                          >
-                            {phrase}
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-sm italic text-text-secondary">None defined</p>
-                    )}
-                  </Section>
-
-                  {/* Steps */}
-                  {(agent.steps || editing) && (
-                    <Section label="Work Process" color={color}>
-                      {editing ? (
-                        <textarea
-                          value={editSteps}
-                          onChange={(e) => setEditSteps(e.target.value)}
-                          rows={4}
-                          className="w-full rounded-lg border border-border-subtle bg-bg-elevated px-3 py-2 text-sm text-text-primary outline-none focus:ring-2 focus:ring-accent-primary/20 resize-none font-mono text-[12px]"
-                          placeholder="1. First step&#10;2. Second step&#10;3. Third step"
-                        />
-                      ) : (
-                        <pre className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-secondary)] font-[family-name:var(--font-body)]">
-                          {agent.steps}
-                        </pre>
-                      )}
-                    </Section>
-                  )}
-
-                  {/* Gotchas */}
-                  {(agent.gotchas || editing) && (
-                    <Section label="Gotchas" color={color}>
-                      {editing ? (
-                        <textarea
-                          value={editGotchas}
-                          onChange={(e) => setEditGotchas(e.target.value)}
-                          rows={3}
-                          className="w-full rounded-lg border border-border-subtle bg-bg-elevated px-3 py-2 text-sm text-text-primary outline-none focus:ring-2 focus:ring-accent-primary/20 resize-none"
-                          placeholder="Things this agent should avoid"
-                        />
-                      ) : (
-                        <p className="text-sm leading-relaxed text-[var(--color-text-secondary)]">
-                          {agent.gotchas}
-                        </p>
-                      )}
-                    </Section>
-                  )}
-
-                  {/* Input Examples */}
-                  {(agent.inputExamples?.length || editing) && (
-                    <Section label="Example Requests" color={color}>
-                      {editing ? (
-                        <textarea
-                          value={editInputExamples}
-                          onChange={(e) => setEditInputExamples(e.target.value)}
-                          rows={3}
-                          className="w-full rounded-lg border border-border-subtle bg-bg-elevated px-3 py-2 text-sm text-text-primary outline-none focus:ring-2 focus:ring-accent-primary/20 resize-none font-mono text-[12px]"
-                          placeholder="One example per line"
-                        />
-                      ) : (
-                        <ul className="space-y-1">
-                          {(agent.inputExamples ?? []).map((ex, i) => (
-                            <li key={i} className="text-sm text-[var(--color-text-secondary)] before:content-['•_']">
-                              {ex}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </Section>
-                  )}
-                </>
-              )}
-
-              {/* Origin badge (read-only) */}
-              {!editing && (
-                <Section label="Created Via" color={color}>
-                  <div
-                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium"
-                    style={{ backgroundColor: `${color}15`, color }}
-                  >
-                    {agent.id === "researcher" || agent.id === "writer" || agent.id === "reviewer"
-                      ? "🌱 Default Template"
-                      : "🎤 Interview"}
+              {/* Structured fields */}
+              {agent.triggerPhrases && agent.triggerPhrases.length > 0 && (
+                <ReadSection label="Trigger Phrases" color={color}>
+                  <div className="flex flex-wrap gap-1.5">
+                    {agent.triggerPhrases.map((phrase, i) => (
+                      <span key={i} className="rounded-full px-2.5 py-0.5 text-[12px] font-medium" style={{ backgroundColor: `${color}15`, color }}>
+                        {phrase}
+                      </span>
+                    ))}
                   </div>
-                </Section>
+                </ReadSection>
               )}
+              {agent.steps && (
+                <ReadSection label="Work Process" color={color}>
+                  <pre className="whitespace-pre-wrap text-sm leading-relaxed text-text-secondary font-[family-name:var(--font-body)]">{agent.steps}</pre>
+                </ReadSection>
+              )}
+              {agent.gotchas && (
+                <ReadSection label="Gotchas" color={color}>
+                  <p className="text-sm leading-relaxed text-text-secondary">{agent.gotchas}</p>
+                </ReadSection>
+              )}
+              {agent.inputExamples && agent.inputExamples.length > 0 && (
+                <ReadSection label="Example Requests" color={color}>
+                  <ul className="space-y-1">
+                    {agent.inputExamples.map((ex, i) => (
+                      <li key={i} className="text-sm text-text-secondary before:content-['•_']">{ex}</li>
+                    ))}
+                  </ul>
+                </ReadSection>
+              )}
+
+              {/* Origin */}
+              <ReadSection label="Created Via" color={color}>
+                <div className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium" style={{ backgroundColor: `${color}15`, color }}>
+                  {agent.id === "researcher" || agent.id === "writer" || agent.id === "reviewer"
+                    ? "🌱 Default Template"
+                    : "🎤 Interview"}
+                </div>
+              </ReadSection>
 
               {/* System Prompt */}
-              <Section label="System Prompt" color={color}>
-                {!editing && (
-                  <button
-                    onClick={() => setPromptExpanded((v) => !v)}
-                    className="mb-2 flex items-center gap-2 text-[12px] font-medium transition-colors"
-                    style={{ color }}
-                  >
-                    <span>{promptExpanded ? "▼" : "▶"}</span>
-                    {promptExpanded ? "Hide prompt" : "View full prompt"}
-                  </button>
-                )}
+              <ReadSection label="System Prompt" color={color}>
+                <button
+                  onClick={() => setPromptExpanded((v) => !v)}
+                  className="mb-2 flex items-center gap-2 text-[12px] font-medium transition-colors"
+                  style={{ color }}
+                >
+                  <span>{promptExpanded ? "▼" : "▶"}</span>
+                  {promptExpanded ? "Hide prompt" : "View full prompt"}
+                </button>
                 <AnimatePresence>
-                  {(promptExpanded || editing) && (
-                    <motion.div
+                  {promptExpanded && (
+                    <motion.pre
                       initial={{ opacity: 0, height: 0 }}
                       animate={{ opacity: 1, height: "auto" }}
                       exit={{ opacity: 0, height: 0 }}
                       transition={{ duration: 0.25 }}
-                      className="overflow-hidden"
+                      className="overflow-hidden rounded-xl bg-bg-surface p-4 font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-text-secondary whitespace-pre-wrap"
                     >
-                      {editing ? (
-                        <textarea
-                          value={editPrompt}
-                          onChange={(e) => setEditPrompt(e.target.value)}
-                          rows={12}
-                          className="w-full rounded-xl bg-[var(--color-bg-surface)] p-4 font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--color-text-secondary)] border border-border-subtle outline-none focus:ring-2 focus:ring-accent-primary/20 resize-y"
-                        />
-                      ) : (
-                        <pre className="rounded-xl bg-[var(--color-bg-surface)] p-4 font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--color-text-secondary)] whitespace-pre-wrap">
-                          {agent.systemPrompt}
-                        </pre>
-                      )}
-                    </motion.div>
+                      {agent.systemPrompt}
+                    </motion.pre>
                   )}
                 </AnimatePresence>
-              </Section>
-
-              {/* Delete section (edit mode, non-team-lead only) */}
-              {editing && !isTeamLead && (
-                <div className="mt-4 pt-4 border-t border-border-subtle">
-                  {confirmDelete ? (
-                    <div className="space-y-3">
-                      <p className="text-sm text-text-primary">
-                        Delete <strong>{agent.name}</strong>? This cannot be undone.
-                      </p>
-                      <div className="flex gap-2">
-                        <button
-                          onClick={handleDelete}
-                          disabled={deleting}
-                          className="rounded-lg bg-accent-energy px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                        >
-                          {deleting ? "Deleting..." : "Yes, delete"}
-                        </button>
-                        <button
-                          onClick={() => setConfirmDelete(false)}
-                          className="rounded-lg border border-border-subtle px-4 py-2 text-sm text-text-secondary hover:text-text-primary transition-colors"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      onClick={() => setConfirmDelete(true)}
-                      className="text-sm font-medium text-accent-energy hover:opacity-80 transition-opacity"
-                    >
-                      Delete this agent
-                    </button>
-                  )}
-                </div>
-              )}
+              </ReadSection>
             </div>
 
-            {/* Panel Footer */}
-            <div className="border-t border-[var(--color-border-subtle)] p-4">
-              {editing ? (
-                <div className="flex gap-2">
-                  <button
-                    onClick={handleSave}
-                    disabled={saving}
-                    className="flex-1 rounded-lg bg-accent-primary px-4 py-2.5 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                  >
-                    {saving ? "Saving..." : "Save Changes"}
-                  </button>
-                  <button
-                    onClick={() => { setEditing(false); setConfirmDelete(false); }}
-                    className="rounded-lg border border-border-subtle px-4 py-2.5 text-sm text-text-secondary hover:text-text-primary transition-colors"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center justify-between">
-                  <div className="text-[11px] text-[var(--color-text-secondary)]">
-                    Level 1 · New Teammate
-                  </div>
-                  <button
-                    onClick={enterEditMode}
-                    className="text-[12px] font-medium transition-colors hover:opacity-80"
-                    style={{ color }}
-                  >
-                    Edit Agent
-                  </button>
-                </div>
-              )}
+            {/* Footer */}
+            <div className="border-t border-border-subtle p-4">
+              <div className="flex items-center justify-between">
+                <div className="text-[11px] text-text-secondary">Level 1 · New Teammate</div>
+                <button onClick={enterEditMode} className="text-[12px] font-medium transition-colors hover:opacity-80" style={{ color }}>
+                  Edit Agent
+                </button>
+              </div>
             </div>
           </motion.div>
         </>
@@ -448,23 +282,273 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
   );
 }
 
-function Section({
-  label,
-  color,
-  children,
-}: {
-  label: string;
+/* ────────────────────────────────────────────────────────────────────────────
+ * Agent Editor — full-screen modal overlay with spacious two-column layout
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+interface ArchetypeDef { name: string; color: string; emoji: string; workPattern: string }
+
+interface AgentEditorProps {
+  agent: AgentTemplate;
   color: string;
-  children: React.ReactNode;
-}) {
+  emoji: string;
+  archetype: ArchetypeDef | null;
+  isTeamLead: boolean;
+  editName: string; setEditName: (v: string) => void;
+  editRole: string; setEditRole: (v: string) => void;
+  editDomain: string; setEditDomain: (v: string) => void;
+  editPersonality: string; setEditPersonality: (v: string) => void;
+  editPrompt: string; setEditPrompt: (v: string) => void;
+  editSteps: string; setEditSteps: (v: string) => void;
+  editGotchas: string; setEditGotchas: (v: string) => void;
+  editTriggers: string; setEditTriggers: (v: string) => void;
+  editInputExamples: string; setEditInputExamples: (v: string) => void;
+  saving: boolean;
+  confirmDelete: boolean; setConfirmDelete: (v: boolean) => void;
+  deleting: boolean;
+  onSave: () => void;
+  onDelete: () => void;
+  onCancel: () => void;
+}
+
+function AgentEditor({
+  agent, color, emoji, archetype, isTeamLead,
+  editName, setEditName, editRole, setEditRole,
+  editDomain, setEditDomain, editPersonality, setEditPersonality,
+  editPrompt, setEditPrompt, editSteps, setEditSteps,
+  editGotchas, setEditGotchas, editTriggers, setEditTriggers,
+  editInputExamples, setEditInputExamples,
+  saving, confirmDelete, setConfirmDelete, deleting,
+  onSave, onDelete, onCancel,
+}: AgentEditorProps) {
+  return (
+    <>
+      {/* Backdrop */}
+      <motion.div
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        transition={{ duration: 0.2 }}
+        className="fixed inset-0 z-40 bg-black/30 backdrop-blur-[3px]"
+        onClick={onCancel}
+      />
+
+      {/* Editor modal */}
+      <motion.div
+        initial={{ opacity: 0, y: 24, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.3, ease: [0.25, 0.1, 0.25, 1.0] }}
+        className="fixed inset-4 z-50 mx-auto flex max-w-[900px] flex-col overflow-hidden rounded-2xl bg-bg-primary shadow-2xl"
+        style={{ boxShadow: `0 24px 80px rgba(0,0,0,0.12), 0 0 0 1px ${color}20` }}
+      >
+        {/* Header bar */}
+        <div className="flex items-center justify-between border-b border-border-subtle px-8 py-5">
+          <div className="flex items-center gap-4">
+            <div
+              className="w-12 h-12 rounded-full flex items-center justify-center"
+              style={{ backgroundColor: color }}
+            >
+              <span className="text-2xl">{emoji}</span>
+            </div>
+            <div>
+              <div className="font-[family-name:var(--font-display)] text-lg font-bold text-text-primary">
+                Editing {agent.name}
+              </div>
+              {archetype && (
+                <div className="text-[11px] text-text-secondary mt-0.5">
+                  {archetype.name} · {agent.role}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={onCancel}
+              className="rounded-lg border border-border-subtle px-4 py-2 text-sm text-text-secondary hover:text-text-primary transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={onSave}
+              disabled={saving}
+              className="rounded-lg px-5 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+              style={{ backgroundColor: color }}
+            >
+              {saving ? "Saving..." : "Save Changes"}
+            </button>
+          </div>
+        </div>
+
+        {/* Scrollable body */}
+        <div className="flex-1 overflow-y-auto px-8 py-6">
+          {/* Identity section — two columns */}
+          <SectionHeading label="Identity" color={color} />
+          <div className="grid grid-cols-2 gap-4 mb-8">
+            <FieldGroup label="Name">
+              <input
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="editor-input"
+                placeholder="Agent name"
+              />
+            </FieldGroup>
+            <FieldGroup label="Role">
+              <input
+                value={editRole}
+                onChange={(e) => setEditRole(e.target.value)}
+                className="editor-input"
+                placeholder="e.g., Research Specialist"
+              />
+            </FieldGroup>
+            <FieldGroup label="Domain">
+              <input
+                value={editDomain}
+                onChange={(e) => setEditDomain(e.target.value)}
+                className="editor-input"
+                placeholder="e.g., healthcare, marketing, finance"
+              />
+            </FieldGroup>
+            <FieldGroup label="Trigger Phrases">
+              <input
+                value={editTriggers}
+                onChange={(e) => setEditTriggers(e.target.value)}
+                className="editor-input"
+                placeholder="research, investigate, look into (comma-separated)"
+              />
+            </FieldGroup>
+            <div className="col-span-2">
+              <FieldGroup label="Personality">
+                <textarea
+                  value={editPersonality}
+                  onChange={(e) => setEditPersonality(e.target.value)}
+                  rows={2}
+                  className="editor-input resize-none"
+                  placeholder="How this agent communicates — tone, style, approach"
+                />
+              </FieldGroup>
+            </div>
+          </div>
+
+          {/* Behavior section — two columns for steps and gotchas */}
+          <SectionHeading label="Behavior" color={color} />
+          <div className="grid grid-cols-2 gap-4 mb-8">
+            <FieldGroup label="Work Process" hint="Step-by-step methodology">
+              <textarea
+                value={editSteps}
+                onChange={(e) => setEditSteps(e.target.value)}
+                rows={6}
+                className="editor-input resize-y font-[family-name:var(--font-mono)] text-[12px]"
+                placeholder={"1. Understand the request\n2. Research with web search\n3. Synthesize findings\n4. Present with sources"}
+              />
+            </FieldGroup>
+            <FieldGroup label="Gotchas" hint="Things to avoid">
+              <textarea
+                value={editGotchas}
+                onChange={(e) => setEditGotchas(e.target.value)}
+                rows={6}
+                className="editor-input resize-y"
+                placeholder="Don't make claims without sources. Avoid medical advice. Always cite where information came from."
+              />
+            </FieldGroup>
+            <div className="col-span-2">
+              <FieldGroup label="Example Requests" hint="One per line — what kind of messages trigger this agent">
+                <textarea
+                  value={editInputExamples}
+                  onChange={(e) => setEditInputExamples(e.target.value)}
+                  rows={3}
+                  className="editor-input resize-y font-[family-name:var(--font-mono)] text-[12px]"
+                  placeholder={"Research the side effects of medication X\nWhat are people saying about product Y?\nFind me recent studies on topic Z"}
+                />
+              </FieldGroup>
+            </div>
+          </div>
+
+          {/* System Prompt — full width, large textarea */}
+          <SectionHeading label="System Prompt" color={color} />
+          <p className="text-[12px] text-text-secondary mb-3">
+            The full instruction set for this agent. Edit with care — this controls how the agent thinks and responds.
+          </p>
+          <textarea
+            value={editPrompt}
+            onChange={(e) => setEditPrompt(e.target.value)}
+            rows={16}
+            className="editor-input resize-y font-[family-name:var(--font-mono)] text-[12px] leading-relaxed mb-8"
+          />
+
+          {/* Danger zone */}
+          {!isTeamLead && (
+            <div className="border-t border-border-subtle pt-6 mb-4">
+              <div className="text-[10px] font-semibold uppercase tracking-[0.15em] text-accent-energy mb-3">
+                Danger Zone
+              </div>
+              {confirmDelete ? (
+                <div className="flex items-center gap-3">
+                  <p className="text-sm text-text-primary">
+                    Delete <strong>{agent.name}</strong>? This cannot be undone.
+                  </p>
+                  <button
+                    onClick={onDelete}
+                    disabled={deleting}
+                    className="shrink-0 rounded-lg bg-accent-energy px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                  >
+                    {deleting ? "Deleting..." : "Yes, delete"}
+                  </button>
+                  <button
+                    onClick={() => setConfirmDelete(false)}
+                    className="shrink-0 text-sm text-text-secondary hover:text-text-primary transition-colors"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={() => setConfirmDelete(true)}
+                  className="text-sm font-medium text-accent-energy hover:opacity-80 transition-opacity"
+                >
+                  Delete this agent
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </motion.div>
+    </>
+  );
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Shared sub-components
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+function ReadSection({ label, color, children }: { label: string; color: string; children: React.ReactNode }) {
   return (
     <div className="mb-6">
-      <div
-        className="mb-2 text-[10px] font-semibold uppercase tracking-[0.15em]"
-        style={{ color }}
-      >
+      <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.15em]" style={{ color }}>
         {label}
       </div>
+      {children}
+    </div>
+  );
+}
+
+function SectionHeading({ label, color }: { label: string; color: string }) {
+  return (
+    <div className="flex items-center gap-3 mb-4">
+      <div className="w-1 h-5 rounded-full" style={{ backgroundColor: color }} />
+      <h3 className="font-[family-name:var(--font-display)] text-base font-semibold text-text-primary">
+        {label}
+      </h3>
+    </div>
+  );
+}
+
+function FieldGroup({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <div>
+      <label className="block text-[12px] font-medium text-text-primary mb-1.5">
+        {label}
+        {hint && <span className="font-normal text-text-secondary ml-1.5">— {hint}</span>}
+      </label>
       {children}
     </div>
   );

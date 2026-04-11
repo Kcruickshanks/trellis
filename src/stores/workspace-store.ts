@@ -8,10 +8,12 @@ interface WorkspaceState {
   defaultProjectId: string | null;
   sidebarExpanded: boolean;
   sidebarSections: { chats: boolean; team: boolean };
+  teamVersion: number;
   setActiveProject: (id: string) => void;
   setDefaultProjectId: (id: string) => void;
   toggleSidebar: () => void;
   toggleSection: (section: "chats" | "team") => void;
+  bumpTeamVersion: () => void;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>()(
@@ -21,9 +23,11 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       defaultProjectId: null,
       sidebarExpanded: true,
       sidebarSections: { chats: true, team: true },
+      teamVersion: 0,
 
       setActiveProject: (id) => set({ activeProjectId: id }),
       setDefaultProjectId: (id) => set({ defaultProjectId: id }),
+      bumpTeamVersion: () => set((state) => ({ teamVersion: state.teamVersion + 1 })),
 
       toggleSidebar: () =>
         set((state) => ({ sidebarExpanded: !state.sidebarExpanded })),

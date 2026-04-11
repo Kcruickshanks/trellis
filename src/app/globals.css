@@ -162,3 +162,26 @@ body::before {
   overflow-wrap: break-word;
   word-break: break-all;
 }
+
+/* Agent editor input fields */
+.editor-input {
+  width: 100%;
+  border-radius: 0.5rem;
+  border: 1px solid var(--color-border-subtle);
+  background-color: var(--color-bg-elevated);
+  padding: 0.625rem 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--color-text-primary);
+  outline: none;
+  transition: border-color var(--duration-micro) var(--ease-default),
+              box-shadow var(--duration-micro) var(--ease-default);
+}
+.editor-input::placeholder {
+  color: var(--color-text-secondary);
+  opacity: 0.5;
+}
+.editor-input:focus {
+  border-color: var(--color-accent-primary);
+  box-shadow: 0 0 0 3px rgba(27, 67, 50, 0.08);
+}

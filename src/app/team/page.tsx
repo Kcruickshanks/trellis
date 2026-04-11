@@ -1,17 +1,49 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { Suspense, useState, useEffect, useCallback, useRef } from "react";
+import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { AgentCard } from "@/components/team/AgentCard";
 import { AgentDetailPanel } from "@/components/team/AgentDetailPanel";
 import { SidebarLayout } from "@/components/sidebar/SidebarLayout";
 import { SkeletonCard } from "@/components/ui/Skeleton";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import type { AgentTemplate, TeamTemplate } from "@/lib/shared-types/team";
 
 export default function TeamPage() {
+  return (
+    <Suspense
+      fallback={
+        <SidebarLayout>
+          <div className="min-h-full bg-bg-primary">
+            <div className="border-b border-border-subtle px-6 py-4">
+              <h1 className="font-[family-name:var(--font-display)] text-xl font-bold text-text-primary">
+                Your Team
+              </h1>
+            </div>
+            <main className="px-6 py-8">
+              <div className="flex flex-wrap gap-5">
+                {[1, 2, 3].map((i) => <SkeletonCard key={i} />)}
+              </div>
+            </main>
+          </div>
+        </SidebarLayout>
+      }
+    >
+      <TeamContent />
+    </Suspense>
+  );
+}
+
+function TeamContent() {
+  const searchParams = useSearchParams();
+  const agentIdFromUrl = searchParams.get("agent");
+  const bumpTeamVersion = useWorkspaceStore((s) => s.bumpTeamVersion);
+
   const [team, setTeam] = useState<TeamTemplate | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedAgent, setSelectedAgent] = useState<AgentTemplate | null>(null);
+  const deepLinkHandledRef = useRef(false);
 
   const fetchTeam = useCallback(() => {
     fetch("/api/team")
@@ -23,33 +55,47 @@ export default function TeamPage() {
           const fresh = data.team.agents.find((a) => a.id === selectedAgent.id);
           setSelectedAgent(fresh ?? null);
         }
+        // Handle deep-link: ?agent=<id> opens that agent's detail panel
+        if (agentIdFromUrl && !deepLinkHandledRef.current) {
+          deepLinkHandledRef.current = true;
+          const linked = data.team.agents.find((a) => a.id === agentIdFromUrl);
+          if (linked) setSelectedAgent(linked);
+        }
       })
       .catch(console.error)
       .finally(() => setLoading(false));
-  }, [selectedAgent]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedAgent?.id, agentIdFromUrl]);
 
   useEffect(() => {
     fetchTeam();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  function handleAgentUpdated() {
+    fetchTeam();
+    bumpTeamVersion();
+  }
+
+  function handleAgentDeleted() {
+    setSelectedAgent(null);
+    fetchTeam();
+    bumpTeamVersion();
+  }
+
   return (
     <SidebarLayout>
       <div className="min-h-full bg-bg-primary">
-        {/* Page title */}
         <div className="border-b border-border-subtle px-6 py-4">
           <h1 className="font-[family-name:var(--font-display)] text-xl font-bold text-text-primary">
             Your Team
           </h1>
         </div>
 
-        {/* Content */}
         <main className="px-6 py-8">
           {loading ? (
             <div className="flex flex-wrap gap-5">
-              {[1, 2, 3].map((i) => (
-                <SkeletonCard key={i} />
-              ))}
+              {[1, 2, 3].map((i) => <SkeletonCard key={i} />)}
             </div>
           ) : !team || team.agents.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-24 text-center">
@@ -69,15 +115,12 @@ export default function TeamPage() {
             </div>
           ) : (
             <>
-              {/* Team summary */}
               <div className="mb-8">
                 <p className="text-sm text-text-secondary">
                   {team.agents.length} teammate{team.agents.length !== 1 ? "s" : ""} on{" "}
                   <span className="font-medium text-text-primary">{team.name}</span>
                 </p>
               </div>
-
-              {/* Card grid */}
               <div className="flex flex-wrap gap-5">
                 {team.agents.map((agent, i) => (
                   <AgentCard
@@ -92,12 +135,11 @@ export default function TeamPage() {
           )}
         </main>
 
-        {/* Detail panel */}
         <AgentDetailPanel
           agent={selectedAgent}
           onClose={() => setSelectedAgent(null)}
-          onAgentUpdated={fetchTeam}
-          onAgentDeleted={() => { setSelectedAgent(null); fetchTeam(); }}
+          onAgentUpdated={handleAgentUpdated}
+          onAgentDeleted={handleAgentDeleted}
         />
       </div>
     </SidebarLayout>

@@ -1,12 +1,30 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { Suspense, useState, useEffect } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { createAuthBrowserClient } from "@/lib/supabase/client";
 
 type Mode = "sign-in" | "sign-up";
 
 export default function LoginPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="min-h-screen flex items-center justify-center px-6 bg-[var(--color-bg-primary)]">
+          <div className="max-w-md w-full text-center">
+            <h1 className="font-[family-name:var(--font-display)] text-4xl font-semibold text-accent-primary">
+              Welcome to Trellis
+            </h1>
+          </div>
+        </main>
+      }
+    >
+      <LoginContent />
+    </Suspense>
+  );
+}
+
+function LoginContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const [mode, setMode] = useState<Mode>("sign-in");

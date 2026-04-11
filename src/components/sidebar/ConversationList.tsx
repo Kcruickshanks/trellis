@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import { useWorkspaceStore } from "@/stores/workspace-store";
@@ -15,6 +15,22 @@ interface ConversationItem {
 const MAX_VISIBLE = 5;
 
 export function ConversationList() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex flex-col gap-2 px-2 py-1">
+          <SkeletonLine className="h-3 w-[80%]" />
+          <SkeletonLine className="h-3 w-[60%]" />
+          <SkeletonLine className="h-3 w-[70%]" />
+        </div>
+      }
+    >
+      <ConversationListInner />
+    </Suspense>
+  );
+}
+
+function ConversationListInner() {
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const defaultProjectId = useWorkspaceStore((s) => s.defaultProjectId);
   const router = useRouter();

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { Suspense, useState, useCallback, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { InterviewChat } from "@/components/interview/InterviewChat";
 import { LiveCardPreview } from "@/components/interview/LiveCardPreview";
@@ -8,6 +8,20 @@ import { ArchetypePicker } from "@/components/interview/ArchetypePicker";
 import type { CardUpdateData } from "@/lib/agent-management/types";
 
 export default function InterviewPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="min-h-screen flex items-center justify-center bg-[var(--color-bg-primary)]">
+          <div className="animate-pulse text-text-secondary">Loading interview...</div>
+        </main>
+      }
+    >
+      <InterviewContent />
+    </Suspense>
+  );
+}
+
+function InterviewContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
 

@@ -1,12 +1,28 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { Suspense, useState, useCallback, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { SidebarLayout } from "@/components/sidebar/SidebarLayout";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 
 export default function ChatPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex h-screen items-center justify-center bg-[var(--color-bg-primary)]">
+          <p className="font-[family-name:var(--font-display)] text-2xl font-semibold text-accent-primary animate-pulse">
+            Trellis
+          </p>
+        </div>
+      }
+    >
+      <ChatContent />
+    </Suspense>
+  );
+}
+
+function ChatContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);

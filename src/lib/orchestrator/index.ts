@@ -148,6 +148,7 @@ export function createOrchestrator({
       : undefined;
 
     const decision = await router.classifyIntent(message, history, lastAgentTemplateId);
+    console.log(`[orchestrator] router: intent=${decision.intent}, missingRole=${decision.missingRole ?? 'none'}`);
     // Log router token usage
     if (decision.inputTokens !== undefined) {
       session.logTokens(sessionId, decision.inputTokens, decision.outputTokens ?? 0).catch(err => console.warn('[orchestrator]', err?.message ?? err));
@@ -169,7 +170,7 @@ export function createOrchestrator({
 
     try {
       if (decision.intent === "direct") {
-        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock);
+        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock, decision.missingRole);
       } else if (decision.intent === "single_agent") {
         yield* handleSingleAgent(decision.agentId, message, history, conversationId, baseSections, allSections, userId, sessionId, getAgentMemoryBlock);
       } else {
@@ -200,6 +201,7 @@ export function createOrchestrator({
     sessionId: string,
     userId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    routerMissingRole?: string,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
@@ -211,7 +213,10 @@ export function createOrchestrator({
     // ── Team lead pre-check: confirm or override the router's "direct" decision ──
     // The team lead has full context and can dispatch to a specialist if the router
     // got it wrong (e.g., contextual follow-ups like "Ya lets do it" or "What?").
-    try {
+    // Skip when there are no specialists — pre-check can't dispatch to anyone, so it's pure latency.
+    const hasSpecialists = team.agents.some(a => !a.isTeamLead);
+    let precheckMissingRole: string | undefined;
+    if (hasSpecialists) try {
       const intentEnvelope = assembleDirectIntentCheck(
         directAnswerPrompt, message, history, contextSections, memoryBlock,
       );
@@ -229,8 +234,9 @@ export function createOrchestrator({
 
       const toolCall = intentResult.toolCalls?.[0];
       if (toolCall?.name === "resolve_direct_intent") {
-        const input = toolCall.input as { action: string; agentName?: string; task?: string };
+        const input = toolCall.input as { action: string; agentName?: string; task?: string; missingRole?: string };
         const confirmed = input.action === "answer";
+        precheckMissingRole = input.missingRole;
         session.logPrecheckDecision(sessionId, confirmed).catch(err => console.warn('[orchestrator]', err?.message ?? err));
         console.log(`[orchestrator] pre-check: ${confirmed ? 'confirmed direct' : `overridden → ${input.agentName ?? 'unknown'}`}`);
         if (input.action === "dispatch" && input.agentName && input.task) {
@@ -243,6 +249,16 @@ export function createOrchestrator({
               baseSections, contextSections, userId, sessionId, getAgentMemoryBlock,
             );
             return;
+          }
+          // Dispatch to nonexistent specialist — the failed dispatch IS evidence of a gap.
+          // Infer archetype from the name the pre-check tried to dispatch to.
+          if (!precheckMissingRole && !routerMissingRole) {
+            const knownArchetypes = ["researcher", "writer", "analyst", "strategist", "engineer", "reviewer"];
+            const inferred = knownArchetypes.find(a => input.agentName!.toLowerCase().includes(a));
+            if (inferred) {
+              precheckMissingRole = inferred;
+              console.log(`[orchestrator] pre-check gap inferred from failed dispatch: ${inferred}`);
+            }
           }
         }
       }
@@ -288,6 +304,12 @@ export function createOrchestrator({
     }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
     yield { type: "agent_done", agent: leadName };
+
+    // Pre-check safety net: if the pre-check detected a gap the router missed, emit it.
+    // The router's own gap_suggestion fires in handleMessage (line ~187); this covers pre-check only.
+    if (precheckMissingRole && !routerMissingRole) {
+      yield { type: "gap_suggestion", archetype: precheckMissingRole };
+    }
   }
 
   /**
@@ -532,6 +554,14 @@ export function createOrchestrator({
     // Decompose the request into a scoped brief for this specialist
     const decomposition = await decomposeTask(message, history, [agent], memoryBlock, false, sessionId);
     const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
+
+    // Stream the team lead's kickoff message (work breakdown) before specialist execution
+    if (decomposition?.kickoffMessage) {
+      const leadName = team.agents.find(a => a.isTeamLead)?.name ?? "Trellis";
+      yield { type: "agent_start", agent: leadName, role: "Team Lead" };
+      yield { type: "text", content: decomposition.kickoffMessage };
+      yield { type: "agent_done", agent: leadName };
+    }
 
     const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock, brief);
     const verb = ROLE_VERBS[agent.role] ?? "working";

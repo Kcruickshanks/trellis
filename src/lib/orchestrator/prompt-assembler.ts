@@ -325,6 +325,11 @@ const RESOLVE_INTENT_TOOL: Tool = {
         type: "string",
         description: "Brief explanation of the decision.",
       },
+      missingRole: {
+        type: "string",
+        enum: ["researcher", "writer", "analyst", "strategist", "engineer", "reviewer"],
+        description: "When answering directly because no specialist matches a concrete task. The archetype that WOULD handle this.",
+      },
     },
     required: ["action", "reasoning"],
   },
@@ -386,7 +391,9 @@ Use "dispatch" ONLY when:
 - OR the user is approving/confirming work that was previously discussed ("yes", "do it", "go ahead", "ya lets do it")
 - OR a previous specialist dispatch failed or got confused and needs to be retried with the correct task
 
-Use "answer" for everything else — questions, conversation, clarification, casual chat, meta-questions about capabilities.`;
+Use "answer" for everything else — questions, conversation, clarification, casual chat, meta-questions about capabilities.
+
+If answering directly because the user wants concrete work but no specialist on the team matches, set missingRole to the archetype that would handle it.`;
 
   if (memoryBlock) {
     systemPrompt += memoryBlock;
@@ -659,6 +666,7 @@ Evaluate the specialist output against what they asked for:
 2. Is anything important missing or clearly wrong?
 3. Is the response an appropriate length? (Walls of text need to be flagged.)
 4. Short follow-ups like "yes", "do it", "go ahead", "ya lets do it" that clearly reference something from the conversation ARE the request — approve them, don't ask for clarification.
+5. Does the output cover the FULL scope of what they asked? If they asked for multiple things (e.g., "research X and then write a brief") and only part was done, note what's still needed in your feedback to the user.
 
 Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.`;
 

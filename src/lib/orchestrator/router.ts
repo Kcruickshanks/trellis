@@ -25,11 +25,11 @@ const CLASSIFY_TOOL: Tool = {
       },
       missingRole: {
         type: "string",
-        enum: ["researcher", "writer", "analyst", "strategist", "engineer", "reviewer"],
-        description: "When routing 'direct' because no specialist matches the task type, set this to the archetype that WOULD handle this task. For example: user asks to write content but no Writer exists → missingRole='writer'. Omit for greetings, questions, casual conversation, or when a specialist IS handling the task.",
+        enum: ["none", "researcher", "writer", "analyst", "strategist", "engineer", "reviewer"],
+        description: "The specialist archetype that WOULD handle this task — or part of it — if one existed. Use 'none' only for conversation or when ALL needed roles exist on the team.",
       },
     },
-    required: ["intent", "reasoning"],
+    required: ["intent", "reasoning", "missingRole"],
   },
 };
 
@@ -37,63 +37,83 @@ export function createRouter(agentExecution: AgentExecutionModule, team: TeamTem
   // Only include specialist agents in the router — the team lead handles direct answers, not routing
   const specialists = team.agents.filter((a) => !a.isTeamLead);
 
-  const agentDescriptions = specialists
-    .map((a) => {
-      let desc = `- ${a.id} (${a.name}): ${a.role}`;
-      if (a.domain) desc += ` [${a.domain}]`;
-      if (a.personalitySummary) desc += ` — ${a.personalitySummary}`;
-      if (a.triggerPhrases && a.triggerPhrases.length > 0) {
-        desc += `\n  Triggers: ${a.triggerPhrases.map((p) => `"${p}"`).join(', ')}`;
-      }
-      return desc;
-    })
-    .join("\n");
+  const agentDescriptions = specialists.length > 0
+    ? specialists
+        .map((a) => {
+          let desc = `- ${a.id} (${a.name}): ${a.role}`;
+          if (a.domain) desc += ` [${a.domain}]`;
+          if (a.personalitySummary) desc += ` — ${a.personalitySummary}`;
+          if (a.triggerPhrases && a.triggerPhrases.length > 0) {
+            desc += `\n  Triggers: ${a.triggerPhrases.map((p) => `"${p}"`).join(', ')}`;
+          }
+          return desc;
+        })
+        .join("\n")
+    : "(No specialists on this team yet)";
 
   const availableRoles = [...new Set(specialists.map((a) => a.role))];
-  const roleList = availableRoles.join(", ");
+  const roleList = availableRoles.length > 0 ? availableRoles.join(", ") : "(none)";
 
-  const systemPrompt = `You are an intent classifier for a multi-agent AI team. Classify the user's message using the classify_intent tool.
+  const systemPrompt = `You are an intent classifier for a multi-agent AI team.
 
-The team consists of these specialists:
+## Team
 ${agentDescriptions}
 
-Available roles on this team: ${roleList}
+Roles available: ${roleList}
 
-Classification rules:
-- "direct": The team lead handles these. Use for ANY of:
-  * Greetings, casual conversation, simple factual questions
-  * Questions about the team, its capabilities, or how to use it ("how can you help me?", "what can you do?")
-  * Planning or strategy discussions where the user is thinking out loud or asking for meta-advice ("how should I approach this?", "what would you suggest?") — but NOT when issuing a concrete task to a Planner/Strategist specialist
-  * Open-ended or vague requests that need clarification before assigning to a specialist
-  * Conversations about process, workflow, or next steps
-  * Any message that is NOT a clear, specific task assignment for a specialist
-  * Requests where no specialist's ROLE matches the TASK TYPE
+## Archetype Reference
+- researcher → research, investigate, look into, find information, study
+- writer → write, draft, compose, blog, content, brief, document
+- analyst → analyze, data, metrics, numbers, evaluate, assess
+- strategist → strategy, plan, roadmap, launch plan, approach
+- engineer → build, create, code, implement, develop, design (technical)
+- reviewer → review, proofread, check, edit, critique
 
-- "single_agent": ONLY when the message is a clear, actionable task that maps to ONE specialist's specific skill. The user must be asking the specialist to DO something concrete (research X, write Y, analyze Z), not just discussing the topic.
+## How to Classify
 
-- "team": Complex requests that benefit from MULTIPLE specialists collaborating. Only use when you can identify at least 2 specialists whose ROLES match different parts of the task.
+First: is the message CONVERSATION or a TASK?
 
-DEFAULT RULE: When in doubt, use "direct". The team lead is the conversational partner — specialists are tools called for specific jobs. Most messages should be "direct".
+CONVERSATION (greeting, question, thinking out loud, vague/unclear request):
+  intent = "direct", missingRole = "none"
 
-CRITICAL — Match on task type, not topic. "Write content about X" routes to Writer, not Researcher, even if Researcher knows about X. If no specialist's role matches the task type, use "direct" — the team lead will handle it (including suggesting the user create a new specialist for the gap).
+TASK (user wants concrete work done):
+  Match on TASK TYPE using the archetype reference above, not topic.
 
-Follow-up handling: If lastAgentId is provided in the message prefix:
-- Revision requests that match the agent's ROLE ("make the research more detailed", "add more sources") → route back to that agent as single_agent
-- But if the follow-up is actually a DIFFERENT task type (e.g., "now write content based on this", "make this sound less AI-like", "can you draft a patient handout?"), that's a new task — classify it by task type, not by who last worked. If no specialist matches the new task type, use "direct".
-- Conversational responses ("thanks", "ok great", "how should I use this?", "what else can you do?") → use "direct" (the user is talking to the team lead, not assigning a new task)
+  - Specialist's ROLE matches the task type → "single_agent" (one) or "team" (2+ for distinct parts)
+  - No specialist's role matches the task type → "direct" + set missingRole
+  - Specialist exists but their role does NOT match the task → "direct" + set missingRole. Do NOT route to a mismatched specialist.
+  - Task needs MULTIPLE roles but only some exist → route to the matching specialist + set missingRole for the missing one
 
-Task-plan approval: If the conversation history shows the team lead just described work for specialists to do (e.g., "Ruby should research X", "Crystal will write Y", "Let me get them working on that") and the user responds with a short approval or confirmation ("ok", "go ahead", "do it", "yes", "sounds good", "start"), treat this as a team or single_agent dispatch — not as "direct". The user is confirming they want the described work to actually happen. Use the conversation context to determine which specialists should be involved.`;
+When unsure, default to "direct".
+
+## Examples
+
+- "Research side effects of Yaz" (no Researcher) → direct, missingRole="researcher"
+- "Write me a blog post" (no Writer) → direct, missingRole="writer"
+- "Build me a landing page" (no Engineer) → direct, missingRole="engineer"
+- "Help me plan my product launch" (no Strategist) → direct, missingRole="strategist"
+- "Build me a landing page" (only Researcher exists) → direct, missingRole="engineer" (Researcher cannot build)
+- "Research X then write a brief" (only Researcher exists) → single_agent (Researcher), missingRole="writer"
+- "Analyze Q3 revenue" (Analyst exists) → single_agent, missingRole="none"
+- "Hi, what can you do?" → direct, missingRole="none"
+- "How should I approach this project?" → direct, missingRole="none"
+- "Research X then write a report" (both exist) → team, missingRole="none"
+
+## Follow-ups (when lastAgentId is present)
+
+- Revision of that agent's work → single_agent
+- Different task type → reclassify by new task type
+- Conversational ("thanks", "great") → direct
+
+## Confirmations
+
+If the team lead just proposed specialist work and the user confirms ("ok", "go ahead", "yes"), dispatch to those specialists — not "direct".`;
 
   async function classifyIntent(
     message: string,
     history: Array<{ role: "user" | "assistant"; content: string }>,
     lastAgentId?: string,
   ): Promise<RouteDecision> {
-    // No specialists → always direct
-    if (specialists.length === 0) {
-      return { intent: "direct", reasoning: "No specialist agents available" };
-    }
-
     try {
       const userContent = lastAgentId
         ? `[lastAgentId: ${lastAgentId}]\n${message}`
@@ -124,18 +144,28 @@ Task-plan approval: If the conversation history shows the team lead just describ
 
       const intent = input.intent as "direct" | "single_agent" | "team";
 
+      // Structural guard: "single_agent" requires at least 1 specialist
+      if (intent === "single_agent" && specialists.length === 0) {
+        const guardMissingRole = input.missingRole && input.missingRole !== "none" ? input.missingRole : undefined;
+        return { intent: "direct", reasoning: "No specialists — overridden from single_agent", missingRole: guardMissingRole, inputTokens: result.inputTokens, outputTokens: result.outputTokens };
+      }
+
       // Structural guard: "team" requires at least 2 specialists
       if (intent === "team" && specialists.length < 2) {
+        const guardMissingRole = input.missingRole && input.missingRole !== "none" ? input.missingRole : undefined;
         return specialists.length === 1
-          ? { intent: "single_agent", agentId: specialists[0].id, reasoning: "Only one specialist — downgraded from team", inputTokens: result.inputTokens, outputTokens: result.outputTokens }
-          : { intent: "direct", reasoning: "No specialists — downgraded from team", inputTokens: result.inputTokens, outputTokens: result.outputTokens };
+          ? { intent: "single_agent", agentId: specialists[0].id, reasoning: "Only one specialist — downgraded from team", missingRole: guardMissingRole, inputTokens: result.inputTokens, outputTokens: result.outputTokens }
+          : { intent: "direct", reasoning: "No specialists — downgraded from team", missingRole: guardMissingRole, inputTokens: result.inputTokens, outputTokens: result.outputTokens };
       }
+
+      // Filter "none" → undefined so downstream code sees missingRole only when a real gap exists
+      const missingRole = input.missingRole && input.missingRole !== "none" ? input.missingRole : undefined;
 
       return {
         intent,
         agentId: input.agentId ?? undefined,
         reasoning: input.reasoning ?? "",
-        missingRole: input.missingRole ?? undefined,
+        missingRole,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
       };

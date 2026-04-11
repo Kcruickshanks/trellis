@@ -4,13 +4,13 @@ import { contentTeam } from "../../templates/content-team";
 import { createMockAgentExecution } from "./helpers";
 import type { TeamTemplate } from "../types";
 
-function mockRouterResponse(intent: string, agentId?: string) {
+function mockRouterResponse(intent: string, agentId?: string, missingRole?: string) {
   return createMockAgentExecution({
     executeAgent: async () => ({
       content: "",
       inputTokens: 10,
       outputTokens: 10,
-      toolCalls: [{ name: "classify_intent", input: { intent, agentId, reasoning: "test" } }],
+      toolCalls: [{ name: "classify_intent", input: { intent, agentId, reasoning: "test", missingRole } }],
     }),
   });
 }
@@ -96,6 +96,31 @@ describe("router", () => {
     expect(Array.isArray(capturedTools)).toBe(true);
     expect((capturedTools as { name: string }[])[0].name).toBe("classify_intent");
     expect(capturedToolChoice).toEqual({ type: "tool", name: "classify_intent" });
+  });
+
+  it("returns missingRole when LLM sets it", async () => {
+    const router = createRouter(mockRouterResponse("direct", undefined, "researcher"), contentTeam);
+    const result = await router.classifyIntent("Research competitor pricing", []);
+    expect(result.intent).toBe("direct");
+    expect(result.missingRole).toBe("researcher");
+  });
+
+  it("returns undefined missingRole when LLM does not set it", async () => {
+    const router = createRouter(mockRouterResponse("direct"), contentTeam);
+    const result = await router.classifyIntent("Hi there!", []);
+    expect(result.intent).toBe("direct");
+    expect(result.missingRole).toBeUndefined();
+  });
+
+  it("preserves missingRole on team→single_agent downgrade (1 specialist)", async () => {
+    const singleSpecialistTeam: TeamTemplate = {
+      ...contentTeam,
+      agents: [contentTeam.agents[0]],
+    };
+    const router = createRouter(mockRouterResponse("team", undefined, "writer"), singleSpecialistTeam);
+    const result = await router.classifyIntent("Research and write a report", []);
+    expect(result.intent).toBe("single_agent");
+    expect(result.missingRole).toBe("writer");
   });
 });
 

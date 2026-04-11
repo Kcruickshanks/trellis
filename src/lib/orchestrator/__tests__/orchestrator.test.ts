@@ -120,12 +120,13 @@ describe("orchestrator — single_agent intent", () => {
     });
     const events = await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // Specialist (Casey) runs
+    // Team lead kickoff + specialist (Casey) runs
     const agentStarts = events.filter((e) => e.type === "agent_start");
-    expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
+    expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" }); // kickoff
+    expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
 
-    // No team lead synthesis bubble — single-agent approve skips it
-    expect(agentStarts).toHaveLength(1);
+    // Kickoff + specialist only — single-agent approve skips synthesis bubble
+    expect(agentStarts).toHaveLength(2);
 
     // Specialist text appears
     const textEvents = events.filter((e) => e.type === "text");

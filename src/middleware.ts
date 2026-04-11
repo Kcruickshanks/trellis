@@ -2,7 +2,7 @@ import { type NextRequest, NextResponse } from "next/server";
 import { updateSession } from "@/lib/supabase/middleware";
 
 /** Routes that do not require authentication. */
-const PUBLIC_PATHS = ["/", "/login", "/auth/callback"];
+const PUBLIC_PATHS = ["/", "/login", "/auth/callback", "/pricing", "/blog", "/help", "/about"];
 const PUBLIC_PREFIXES = ["/api/cron"];
 
 function isPublicRoute(pathname: string): boolean {

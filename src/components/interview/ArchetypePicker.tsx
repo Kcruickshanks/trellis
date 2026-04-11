@@ -30,7 +30,7 @@ export function ArchetypePicker({
               <button
                 key={archetype.id}
                 onClick={() => onSelect(archetype.id)}
-                className="w-[130px] rounded-xl border-2 bg-white p-4 text-center transition-all duration-150 hover:-translate-y-0.5"
+                className="w-[130px] rounded-xl border-2 bg-bg-elevated p-4 text-center transition-all duration-150 hover:-translate-y-0.5"
                 style={{
                   borderColor: archetype.color,
                   backgroundColor: isSelected ? `${archetype.color}10` : "white",

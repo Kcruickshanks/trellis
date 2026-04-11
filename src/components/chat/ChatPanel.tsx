@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import { toast } from "sonner";
 import { MessageInput } from "./MessageInput";
 import { MessageBubble, type MessageBubbleMsg } from "./MessageBubble";
 import { uuid } from "@/lib/uuid";
@@ -20,6 +21,7 @@ type Message = MessageBubbleMsg;
 interface ChatPanelProps {
   conversationId: string | null;
   onConversationCreated: (id: string) => void;
+  projectId?: string;
 }
 
 /** Turn raw API/HTTP errors into friendly messages */
@@ -40,7 +42,7 @@ function friendlyError(error: unknown): string {
   return "Something went wrong. Try sending your message again.";
 }
 
-export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelProps) {
+export function ChatPanel({ conversationId, onConversationCreated, projectId }: ChatPanelProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
@@ -253,6 +255,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           body: JSON.stringify({
             message: content,
             conversationId: conversationId ?? undefined,
+            projectId: conversationId ? undefined : projectId,
           }),
         });
 
@@ -473,13 +476,15 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           currentAgentId = null;
         }
       } catch (error) {
+        const msg = friendlyError(error);
+        toast.error(msg);
         if (!currentAgentId) {
           setMessages((prev) => [
             ...prev,
             {
               id: uuid(),
               role: "assistant",
-              content: friendlyError(error),
+              content: msg,
               agent: "System",
             },
           ]);

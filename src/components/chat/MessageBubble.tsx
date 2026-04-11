@@ -128,7 +128,7 @@ const markdownComponents: Components = {
   // Code blocks — dark charcoal background, cream text, monospace
   pre: ({ children, ...props }) => (
     <pre
-      className="my-3 rounded-xl bg-[#2D2D2D] text-[#FAF6F1] px-4 py-3 text-sm leading-relaxed overflow-x-auto"
+      className="my-3 rounded-xl bg-text-primary text-bg-primary px-4 py-3 text-sm leading-relaxed overflow-x-auto"
       style={{ fontFamily: "var(--font-mono)" }}
       {...props}
     >
@@ -277,7 +277,7 @@ function MessageBubbleInner({
 
     return (
       <div className="flex items-start gap-2 py-1 pl-1">
-        <div className="flex-1 bg-[#F5F0E8] border border-[#E8E4DF] rounded-xl px-3 py-2.5 text-sm">
+        <div className="flex-1 bg-bg-surface border border-border-subtle rounded-xl px-3 py-2.5 text-sm">
           <p className="text-text-primary mb-2">
             A <span className="font-medium">{archetypeName}</span> agent would handle this better — they specialize in this kind of work and would improve over time.
           </p>
@@ -296,7 +296,7 @@ function MessageBubbleInner({
   if (msg.role === "status" && msg.isMemoryBadge) {
     return (
       <div className="flex items-center gap-2 py-1 pl-1">
-        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#A3B18A]/20 text-[#1B4332] text-xs font-medium">
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-accent-soft/20 text-accent-primary text-xs font-medium">
           <span>✓</span>
           <span>Remembered: &ldquo;{msg.content}&rdquo;</span>
           {msg.memoryId && (
@@ -315,7 +315,7 @@ function MessageBubbleInner({
   if (msg.role === "status" && msg.isMemorySuggestion) {
     return (
       <div className="flex items-start gap-2 py-1 pl-1">
-        <div className="flex-1 bg-[#F5F0E8] border border-[#E8E4DF] rounded-xl px-3 py-2 text-sm">
+        <div className="flex-1 bg-bg-surface border border-border-subtle rounded-xl px-3 py-2 text-sm">
           <span className="text-text-secondary text-xs font-medium uppercase tracking-wide mr-2">
             {msg.memoryType}
           </span>

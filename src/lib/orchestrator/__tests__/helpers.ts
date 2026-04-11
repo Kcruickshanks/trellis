@@ -52,12 +52,14 @@ export function createMockConversation(): ConversationModule {
       id: "conv-test",
       userId: "user-test",
       teamId: "team-test",
+      projectId: null,
       title,
       lastAgentId,
       createdAt: new Date(),
       updatedAt: new Date(),
     }),
     list: async () => [],
+    listByProject: async () => [],
     getMessages: async () => [...storedMessages],
     addMessage: async (conversationId, msg) => {
       const id = `msg-${storedMessages.length + 1}`;
@@ -77,6 +79,7 @@ export function createMockConversation(): ConversationModule {
     updateTitle: async (_convId, t) => {
       title = t;
     },
+    updateProjectId: async () => {},
     deleteConversation: async () => {},
   };
 }

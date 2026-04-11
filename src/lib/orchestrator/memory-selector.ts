@@ -51,14 +51,17 @@ export async function selectMemoriesForAgent(
   queryText: string,
   archetype: string | undefined,
   agentId?: string,
+  projectId?: string,
 ): Promise<ScoredMemory[]> {
   // Look up the priority order for this archetype, fall back to default
   const priorityTypes = ARCHETYPE_MEMORY_PRIORITIES[archetype ?? ''] ?? DEFAULT_PRIORITY;
 
   // Delegate to the memory module's vector search with the filtered types
+  // Project ID enables soft scoping: current project's memories get a boost
   const memories = await memory.searchWithVector(userId, queryVector, queryText, {
     types: priorityTypes,
     agentId,
+    projectId,
     limit: 8,
   });
 

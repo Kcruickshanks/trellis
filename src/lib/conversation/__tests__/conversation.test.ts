@@ -7,10 +7,12 @@ describe("conversation module types", () => {
       create: async () => ({ id: "conv-1" }),
       get: async () => null,
       list: async () => [],
+      listByProject: async () => [],
       getMessages: async () => [],
       addMessage: async () => ({ id: "msg-1" }),
       updateLastAgent: async () => {},
       updateTitle: async () => {},
+      updateProjectId: async () => {},
       deleteConversation: async () => {},
     };
 

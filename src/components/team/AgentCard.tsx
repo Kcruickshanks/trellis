@@ -22,7 +22,7 @@ export function AgentCard({ agent, index, onClick }: AgentCardProps) {
       transition={{ duration: 0.4, delay: index * 0.07, ease: "easeOut" }}
       whileHover={{ y: -6, transition: { duration: 0.2, ease: "easeOut" } }}
       onClick={() => onClick(agent)}
-      className="group relative w-[220px] cursor-pointer overflow-hidden rounded-2xl border-2 bg-white text-left shadow-sm"
+      className="group relative w-[220px] cursor-pointer overflow-hidden rounded-2xl border-2 bg-bg-elevated text-left shadow-sm"
       style={{
         borderColor: color,
         boxShadow: `0 2px 8px ${color}18`,

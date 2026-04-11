@@ -124,7 +124,7 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     queryText: string,
     opts: RetrievalOptions = {},
   ): Promise<ScoredMemory[]> {
-    const { agentId, types, limit = 15 } = opts;
+    const { agentId, projectId, types, limit = 15 } = opts;
 
     const { data, error } = await db.rpc('hybrid_memory_search', {
       p_user_id: userId,
@@ -133,6 +133,7 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
       p_limit: limit,
       p_agent_id: agentId ?? null,
       p_types: types ?? null,
+      p_project_id: projectId ?? null,
     });
 
     if (error) {

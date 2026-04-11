@@ -171,8 +171,10 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Phase 8b: UX Polish + Cost Reduction + Platform Identity** — COMPLETE
 - **Phase 8c: Task Decomposition** — COMPLETE
 - **Phase 9a: Authentication** — COMPLETE
+- **Phase 9b: Projects + Sidebar Navigation** — COMPLETE
+- **Phase 9c: UI Polish (Toasts, Errors, Skeletons, Consistency)** — COMPLETE
 
-### What Phases 1-9a Delivered
+### What Phases 1-9c Delivered
 
 1. **Skeleton + Design Tokens** — Next.js + Greenhouse Minimal colors/fonts ✅
 2. **Chat Shell** — Chat UI with message list + input ✅
@@ -188,6 +190,8 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 12. **UX Polish + Cost Reduction + Platform Identity** — Trellis platform awareness injected into all agent system prompts (specialists now answer "what is this tool?" correctly), interview "training data" language replaced with Exa-focused capability descriptions, team lead review status ("is reviewing...") removed (no ghost status when review leads to approve), pipeline synthesis replaced with brief 1-2 sentence closing (~95% cost reduction for approved Researcher→Writer tasks), rotating fun building phrases during agent finalization (12 contextual messages cycle every 2.5s), interview chat gets `streaming-content` fade-in animation matching chat behavior ✅
 13. **Task Decomposition** — Team lead decomposes requests into scoped task briefs via Haiku before dispatching specialists. Each specialist receives ONLY their brief (no raw message, no full history). Review compares output against the brief. Replaces Phase 7c pipeline scoping notes. "No promises" guardrail prevents team lead from hallucinating re-dispatch. Exa 30s timeout prevents agent execution hangs. Pipeline closing no longer re-decomposes the task. Silent `.catch(() => {})` replaced with console.warn logging (~30 instances). ChatPanel event handler fallback for unrecognized events. 19 new tests ✅
 14. **Authentication** — Supabase Auth (email/password with email confirmation) via `@supabase/ssr`. Cookie-based sessions replace anonymous ID headers. Next.js middleware protects routes (redirects to `/login`). Login page with Greenhouse Minimal design. Auth callback route for email confirmation. `getAuthenticatedUser()` helper replaces `X-Anonymous-Id` header extraction in all 12 API routes. `ensureUserByAuthId()` on user module bridges auth identity → app identity. `useAnonymousId` hook deleted. Sign-out button in chat header. Automatic Haiku fallback when Sonnet is overloaded (retry with primary model, then fall back). User-friendly error messages for API overload. ✅
+15. **Projects + Sidebar** — Projects system (topic-based grouping for conversations/memories). `project` module with CRUD + `getOrCreateDefaultProject`. Collapsible sidebar (220px expanded, 56px icon rail) with project switcher, conversation list, team agent list, user area. Zustand workspace store persisted to localStorage. Soft memory scoping (+0.3 RRF boost for current project memories, cross-project still accessible). `ConversationSwitcher` retired. Chat and team pages wrapped in `SidebarLayout`. Interview stays full-screen. ✅
+16. **UI Polish** — `sonner` toast notifications on key actions (delete, create, errors). Error boundaries (`error.tsx`) for chat, team, interview with Greenhouse Minimal design. Loading skeleton components for sidebar and team page. Design consistency: standardized focus rings (`/20` opacity), replaced hardcoded hex colors with design tokens (`bg-bg-elevated`, `bg-text-primary`, `bg-accent-soft/20`). ARIA labels on sidebar (`role="navigation"`, `aria-current`, `aria-expanded`). Page fade-in transitions (300ms). ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -360,9 +364,9 @@ Research agents with loosened limits can cost $0.08-0.12 per deep query. Per-ses
 
 Every LLM call sends the full conversation history. Performance degrades as conversations grow long. **Prompt caching** is already implemented (Phase 7b). Next step: auto-summarize older messages after N turns. The session system's `context` field was designed for this.
 
-### 6. Conversation switcher dropdown UI polish — LOW
+### 6. ~~Conversation switcher dropdown UI polish~~ — RESOLVED (Phase 9b)
 
-Functional but rough. Consider better spacing, transitions, or a sidebar approach in a future polish pass.
+Resolved in Phase 9b. `ConversationSwitcher.tsx` retired and replaced by sidebar `ConversationList` with project-aware filtering, hover-to-delete, and skeleton loading states.
 
 ---
 
@@ -436,6 +440,14 @@ Functional but rough. Consider better spacing, transitions, or a sidebar approac
 - **Router decision logging**: Orchestrator logs `[orchestrator] router: intent=..., missingRole=...` after every classification for debugging.
 - **Failed-dispatch gap inference**: When the pre-check tries to dispatch to a specialist that doesn't exist, the orchestrator infers the gap from the agent name (e.g., "researcher" → missingRole="researcher") and emits a gap_suggestion. Safety net for when the router misses the gap.
 - **Partial gap detection on single_agent**: Router can now set missingRole on `single_agent` and `team` intents, not just `direct`. If a user asks for research AND writing but only a Researcher exists, the router routes to the Researcher and sets missingRole="writer".
+- **Projects as topic-based grouping**: Projects group conversations and memories by topic/endeavor (consumer-oriented, not "client"). Team is shared across all projects. Default "General" project auto-created on first login. Conversations with null `project_id` (pre-9b) show under General via `includeUnassigned` flag. Projects table already existed in migrations; Phase 9b added `updated_at` column and the `project` module.
+- **Soft memory scoping by project**: `hybrid_memory_search` v2 adds `p_project_id` parameter. Current project's memories get +0.3 RRF boost. Cross-project memories still appear — no hard walls. "Scoped by default, global when needed."
+- **Collapsible sidebar replaces per-page headers**: 220px expanded, 56px collapsed icon rail. Warm cream background (#FFFBF5). Sections (Chats, Team) independently collapsible. Both expanded and collapsed views always mounted in DOM (CSS `display:none` toggle) so components keep fetched data — no re-fetch on toggle. `ConversationSwitcher.tsx` retired.
+- **Zustand for workspace state**: `workspace-store.ts` tracks `activeProjectId`, `defaultProjectId`, `sidebarExpanded`, `sidebarSections`. Persisted to localStorage via `zustand/middleware/persist`. First Zustand store in the project.
+- **Interview stays full-screen**: Sidebar hides on `/interview`. Full-screen 60/40 split preserved. Back button returns to sidebar layout.
+- **Sonner for toast notifications**: Styled with Greenhouse Minimal tokens. Success (sage), error (terracotta), info (forest green). `<Toaster />` in root layout.
+- **Error boundaries per route**: `error.tsx` in chat, team, interview. Friendly Greenhouse design with leaf emoji, "Try again" button, and optional "Back to Chat" link.
+- **Frontend passes `includeUnassigned` flag**: Instead of the server looking up the default project on every conversation list request (extra DB round trip), the frontend knows which project is default and passes `includeUnassigned=true` only for General.
 
 ---
 
@@ -481,26 +493,42 @@ src/
       types.ts            → ServerTool, CustomTool, AgentToolConfig, TaskFamily, ToolsModule
       registry.ts         → resolveTools(), buildDefaultConfig() — allowed_callers: ["direct"] set here
       exa.ts              → Exa SDK client wrapper + tool executor
+    project/              → Project CRUD + default "General" project ✅
+      index.ts            → createProjectModule() factory
+      types.ts            → Project, ProjectModule interfaces
     realtime/             → SSE for Execution Theater — future
     db/                   → Supabase client connection + reference schema ✅
+  stores/
+    workspace-store.ts    → Zustand store for sidebar/project state (persisted to localStorage) ✅
   app/                    → Next.js pages + API routes (routes ARE the adapter)
     api/chat/route.ts     → Chat endpoint — SSE adapter, user/team/conversation setup ✅
     api/interview/        → Interview start, message, finalize endpoints ✅
-    api/conversations/    → Conversation list, create, delete, messages ✅
+    api/conversations/    → Conversation list, create, delete, move between projects ✅
     api/team/             → Team endpoints + has-team-lead check + introduce agent ✅
+    api/projects/         → Project CRUD (list, create, rename, delete) ✅
     api/memories/         → Memory CRUD + confirmation/dismissal ✅
     api/session/end/      → End active session ✅
     api/cron/             → Session cleanup cron ✅
     auth/callback/route.ts → Supabase Auth callback (email confirmation + future OAuth) ✅
     login/page.tsx        → Login page (email/password, Greenhouse Minimal design) ✅
-    chat/page.tsx         → Chat page with conversation switcher + sign-out ✅
-    interview/page.tsx    → Interview page (split panel: chat + live card preview) ✅
-    team/page.tsx         → Team roster (trading card grid + agent detail panel) ✅
+    chat/page.tsx         → Chat page with sidebar layout ✅
+    chat/error.tsx        → Error boundary for chat ✅
+    interview/page.tsx    → Interview page (full-screen, split panel: chat + live card preview) ✅
+    interview/error.tsx   → Error boundary for interview ✅
+    team/page.tsx         → Team roster with sidebar layout (trading card grid + detail panel) ✅
+    team/error.tsx        → Error boundary for team ✅
     page.tsx              → Landing page (public) ✅
   middleware.ts           → Route protection + auth token refresh ✅
   components/
-    chat/                 → ChatPanel, MessageInput, ConversationSwitcher ✅
+    sidebar/              → Collapsible sidebar navigation ✅
+      Sidebar.tsx         → Main sidebar (expanded + collapsed views, always-mounted)
+      SidebarLayout.tsx   → Layout wrapper for authenticated pages
+      ProjectSwitcher.tsx → Project dropdown with inline create
+      ConversationList.tsx → Recent conversations with delete, skeletons
+      TeamList.tsx        → Agent list with archetype colors, skeletons
+      UserArea.tsx        → User initials + sign out
+    chat/                 → ChatPanel, MessageInput, MessageBubble ✅
     interview/            → InterviewChat, LiveCardPreview, ArchetypePicker ✅
-    ui/                   → shadcn/ui components ✅
+    ui/                   → shadcn/ui components + Skeleton ✅
 docs/                     → Historical only (all active docs consolidated in this CLAUDE.md)
 ```

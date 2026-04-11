@@ -8,10 +8,10 @@ import type {
 } from "./types";
 
 export function createConversationModule(db: Database): ConversationModule {
-  async function create(userId: string, teamId: string): Promise<{ id: string }> {
+  async function create(userId: string, teamId: string, projectId?: string): Promise<{ id: string }> {
     const { data, error } = await db
       .from("conversations")
-      .insert({ user_id: userId, team_id: teamId })
+      .insert({ user_id: userId, team_id: teamId, project_id: projectId ?? null })
       .select("id")
       .single();
 
@@ -22,7 +22,7 @@ export function createConversationModule(db: Database): ConversationModule {
   async function get(conversationId: string): Promise<ConversationRecord | null> {
     const { data } = await db
       .from("conversations")
-      .select("id, user_id, team_id, title, last_agent_id, created_at, updated_at")
+      .select("id, user_id, team_id, project_id, title, last_agent_id, created_at, updated_at")
       .eq("id", conversationId)
       .maybeSingle();
 
@@ -32,6 +32,7 @@ export function createConversationModule(db: Database): ConversationModule {
       id: data.id,
       userId: data.user_id,
       teamId: data.team_id,
+      projectId: data.project_id,
       title: data.title,
       lastAgentId: data.last_agent_id,
       createdAt: new Date(data.created_at),
@@ -42,13 +43,38 @@ export function createConversationModule(db: Database): ConversationModule {
   async function list(userId: string): Promise<ConversationSummary[]> {
     const { data } = await db
       .from("conversations")
-      .select("id, title, created_at, updated_at")
+      .select("id, title, project_id, created_at, updated_at")
       .eq("user_id", userId)
       .order("updated_at", { ascending: false });
 
     return (data ?? []).map((row) => ({
       id: row.id,
       title: row.title,
+      projectId: row.project_id,
+      createdAt: new Date(row.created_at),
+      updatedAt: new Date(row.updated_at),
+    }));
+  }
+
+  async function listByProject(userId: string, projectId: string, includeUnassigned = false): Promise<ConversationSummary[]> {
+    let query = db
+      .from("conversations")
+      .select("id, title, project_id, created_at, updated_at")
+      .eq("user_id", userId);
+
+    // Only include null-project conversations for the default project (pre-9b conversations)
+    if (includeUnassigned) {
+      query = query.or(`project_id.eq.${projectId},project_id.is.null`);
+    } else {
+      query = query.eq("project_id", projectId);
+    }
+
+    const { data } = await query.order("updated_at", { ascending: false });
+
+    return (data ?? []).map((row) => ({
+      id: row.id,
+      title: row.title,
+      projectId: row.project_id,
       createdAt: new Date(row.created_at),
       updatedAt: new Date(row.updated_at),
     }));
@@ -111,6 +137,14 @@ export function createConversationModule(db: Database): ConversationModule {
       .eq("id", conversationId);
   }
 
+  async function updateProjectId(conversationId: string, projectId: string): Promise<void> {
+    const { error } = await db
+      .from("conversations")
+      .update({ project_id: projectId, updated_at: new Date().toISOString() })
+      .eq("id", conversationId);
+    if (error) throw new Error(`Failed to update project: ${error.message}`);
+  }
+
   async function deleteConversation(conversationId: string): Promise<void> {
     const { error: msgError } = await db
       .from("messages")
@@ -127,5 +161,5 @@ export function createConversationModule(db: Database): ConversationModule {
     if (convError) throw new Error(`Failed to delete conversation: ${convError.message}`);
   }
 
-  return { create, get, list, getMessages, addMessage, updateLastAgent, updateTitle, deleteConversation };
+  return { create, get, list, listByProject, getMessages, addMessage, updateLastAgent, updateTitle, updateProjectId, deleteConversation };
 }

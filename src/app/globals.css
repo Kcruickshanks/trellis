@@ -146,6 +146,11 @@ body::before {
   to { opacity: 1; }
 }
 
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 /* Prevent bottom margin jump on last element during streaming */
 .streaming-content > :last-child {
   margin-bottom: 0;

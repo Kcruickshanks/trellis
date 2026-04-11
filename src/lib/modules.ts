@@ -9,6 +9,7 @@ import { createEmbeddingModule } from "./embedding";
 import { createSessionModule } from "./session";
 import { createMemoryModule } from "./memory";
 import { createToolsModule } from "./tools";
+import { createProjectModule } from "./project";
 import { createOrchestrator } from "./orchestrator";
 import { buildDirectAnswerPrompt } from "./templates/content-team";
 import type { TeamTemplate } from "./shared-types/team";
@@ -25,6 +26,7 @@ const embeddingModule = createEmbeddingModule();
 const sessionModule = createSessionModule(db);
 const memoryModule = createMemoryModule(db, embeddingModule);
 const toolsModule = createToolsModule();
+const projectModule = createProjectModule(db);
 
 /**
  * Create an orchestrator for a specific team.
@@ -54,5 +56,6 @@ export {
   sessionModule,
   memoryModule,
   toolsModule,
+  projectModule,
   createOrchestratorForTeam,
 };

@@ -16,6 +16,7 @@ export interface NewMessage {
 export interface ConversationSummary {
   id: string;
   title: string | null;
+  projectId: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -24,6 +25,7 @@ export interface ConversationRecord {
   id: string;
   userId: string;
   teamId: string;
+  projectId: string | null;
   title: string | null;
   lastAgentId: string | null;
   createdAt: Date;
@@ -32,13 +34,16 @@ export interface ConversationRecord {
 
 export interface ConversationModule {
   /** Create a new conversation. Title defaults to null (set after first message). */
-  create(userId: string, teamId: string): Promise<{ id: string }>;
+  create(userId: string, teamId: string, projectId?: string): Promise<{ id: string }>;
 
   /** Get conversation metadata (for lastAgentId, team, etc). */
   get(conversationId: string): Promise<ConversationRecord | null>;
 
   /** List conversations for a user, most recent first. */
   list(userId: string): Promise<ConversationSummary[]>;
+
+  /** List conversations for a user within a specific project. Pass includeUnassigned=true for the default project to capture pre-9b conversations with null project_id. */
+  listByProject(userId: string, projectId: string, includeUnassigned?: boolean): Promise<ConversationSummary[]>;
 
   /** Get all messages in a conversation, ordered by creation time. */
   getMessages(conversationId: string): Promise<StoredMessage[]>;
@@ -51,6 +56,9 @@ export interface ConversationModule {
 
   /** Set the conversation title. */
   updateTitle(conversationId: string, title: string): Promise<void>;
+
+  /** Move a conversation to a different project. */
+  updateProjectId(conversationId: string, projectId: string): Promise<void>;
 
   /** Delete a conversation and all its messages. */
   deleteConversation(conversationId: string): Promise<void>;

@@ -51,6 +51,7 @@ export interface NewMemory {
 
 export interface RetrievalOptions {
   agentId?: string;
+  projectId?: string;
   types?: MemoryType[];
   limit?: number;
 }

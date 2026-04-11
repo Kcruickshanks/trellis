@@ -157,11 +157,14 @@ export function createOrchestrator({
     // Await the embedding (started above, likely finished during router call)
     const queryVector = await embedPromise;
 
+    // Extract project ID from the conversation for project-aware memory scoping
+    const conversationProjectId = conv?.projectId ?? undefined;
+
     // Helper: retrieve and format memories for a specific agent just before it executes
     async function getAgentMemoryBlock(archetype: string | undefined, agentId?: string): Promise<string> {
       if (!queryVector) return '';
       try {
-        const memories = await selectMemoriesForAgent(memory, userId, queryVector, message, archetype, agentId);
+        const memories = await selectMemoriesForAgent(memory, userId, queryVector, message, archetype, agentId, conversationProjectId);
         return buildMemoryBlock(memories, MEMORY_TOKEN_BUDGET);
       } catch {
         return '';

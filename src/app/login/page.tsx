@@ -139,7 +139,7 @@ export default function LoginPage() {
                 onChange={(e) => setEmail(e.target.value)}
                 required
                 autoComplete="email"
-                className="w-full rounded-lg border border-border-subtle bg-[var(--color-bg-primary)] px-4 py-2.5 text-text-primary placeholder:text-text-secondary/50 focus:outline-none focus:ring-2 focus:ring-accent-primary/30 focus:border-accent-primary transition-colors"
+                className="w-full rounded-lg border border-border-subtle bg-[var(--color-bg-primary)] px-4 py-2.5 text-text-primary placeholder:text-text-secondary/50 focus:outline-none focus:ring-2 focus:ring-accent-primary/20 focus:border-accent-primary transition-colors"
                 style={{ transitionDuration: "var(--duration-micro)" }}
                 placeholder="you@example.com"
               />
@@ -160,7 +160,7 @@ export default function LoginPage() {
                 required
                 autoComplete={mode === "sign-up" ? "new-password" : "current-password"}
                 minLength={6}
-                className="w-full rounded-lg border border-border-subtle bg-[var(--color-bg-primary)] px-4 py-2.5 text-text-primary placeholder:text-text-secondary/50 focus:outline-none focus:ring-2 focus:ring-accent-primary/30 focus:border-accent-primary transition-colors"
+                className="w-full rounded-lg border border-border-subtle bg-[var(--color-bg-primary)] px-4 py-2.5 text-text-primary placeholder:text-text-secondary/50 focus:outline-none focus:ring-2 focus:ring-accent-primary/20 focus:border-accent-primary transition-colors"
                 style={{ transitionDuration: "var(--duration-micro)" }}
                 placeholder="At least 6 characters"
               />

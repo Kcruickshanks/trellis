@@ -33,7 +33,7 @@ export function LiveCardPreview({
     <div className="flex flex-col items-center justify-center p-8">
       {/* The Trading Card */}
       <motion.div
-        className="w-[240px] overflow-hidden rounded-2xl border-2 bg-white"
+        className="w-[240px] overflow-hidden rounded-2xl border-2 bg-bg-elevated"
         style={{ borderColor: color }}
         animate={{
           boxShadow: finalized

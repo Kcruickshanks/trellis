@@ -317,7 +317,7 @@ export function InterviewChat({
                 placeholder="Type your answer..."
                 disabled={isLoading}
                 rows={1}
-                className="flex-1 resize-none rounded-xl border border-[var(--color-border-subtle)] bg-white px-4 py-3 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)] focus:border-[var(--color-accent-primary)] focus:outline-none disabled:opacity-50"
+                className="flex-1 resize-none rounded-xl border border-border-subtle bg-bg-elevated px-4 py-3 text-sm text-text-primary placeholder:text-text-secondary focus:border-accent-primary/40 focus:outline-none focus:ring-2 focus:ring-accent-primary/20 disabled:opacity-50"
                 style={{ maxHeight: "120px" }}
                 onInput={(e) => {
                   const target = e.target as HTMLTextAreaElement;

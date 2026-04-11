@@ -11,6 +11,7 @@ import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 const BodySchema = z.object({
   message: z.string().min(1),
   conversationId: z.string().uuid().optional(),
+  projectId: z.string().uuid().optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -24,7 +25,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Message is required" }, { status: 400 });
   }
 
-  const { message, conversationId: providedConvId } = parsed.data;
+  const { message, conversationId: providedConvId, projectId } = parsed.data;
 
   // Team and session are independent of each other — run in parallel
   const [team, activeSession] = await Promise.all([
@@ -41,7 +42,7 @@ export async function POST(req: NextRequest) {
     }
     conversationId = providedConvId;
   } else {
-    const newConv = await conversationModule.create(user.id, team.id);
+    const newConv = await conversationModule.create(user.id, team.id, projectId);
     conversationId = newConv.id;
   }
 

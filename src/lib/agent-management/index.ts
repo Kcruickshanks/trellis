@@ -389,6 +389,12 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
   }
 
   async function deleteAgent(agentId: string): Promise<void> {
+    // Clear foreign key references before deleting
+    await Promise.all([
+      db.from("conversations").update({ last_agent_id: null }).eq("last_agent_id", agentId),
+      db.from("messages").update({ agent_id: null }).eq("agent_id", agentId),
+      db.from("interview_sessions").update({ resulting_agent_id: null }).eq("resulting_agent_id", agentId),
+    ]);
     const { error } = await db.from("agents").delete().eq("id", agentId);
     if (error) throw new Error(`deleteAgent failed: ${error.message}`);
   }

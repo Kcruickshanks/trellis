@@ -13,6 +13,45 @@ import { isServerTool } from "./types";
 
 type SdkToolChoice = Anthropic.ToolChoice;
 type SdkMessageParam = Anthropic.MessageParam;
+
+/**
+ * Extract primary source URLs from a tool result string.
+ * For structured results (Exa), extracts only the main **URL:** lines — not every
+ * URL in content excerpts. For unstructured results, extracts all valid URLs.
+ * Validates each URL with the URL constructor to reject garbage.
+ */
+function extractSourceUrls(text: string): { url: string; title?: string }[] {
+  const seen = new Set<string>();
+  const results: { url: string; title?: string }[] = [];
+
+  function addUrl(url: string, title?: string) {
+    const clean = url.replace(/[.,;:!?]+$/, "");
+    if (seen.has(clean)) return;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.hostname.includes(".")) {
+        seen.add(clean);
+        results.push({ url: clean, title });
+      }
+    } catch { /* invalid URL — skip */ }
+  }
+
+  // First: extract structured Exa-style results (### Result N: Title\n**URL:** url)
+  const exaRe = /### Result \d+:\s*(.+)\n\*\*URL:\*\*\s*(https?:\/\/\S+)/g;
+  let hasStructured = false;
+  for (const match of text.matchAll(exaRe)) {
+    addUrl(match[2], match[1].trim());
+    hasStructured = true;
+  }
+  if (hasStructured) return results;
+
+  // Fallback: extract all valid URLs from unstructured text
+  const urlRe = /https?:\/\/[^\s)>\]"'*{}]+/g;
+  for (const match of text.matchAll(urlRe)) {
+    addUrl(match[0]);
+  }
+  return results;
+}
 type SdkToolUnion = Anthropic.Messages.ToolUnion;
 
 const DEFAULT_MODEL = "claude-sonnet-4-20250514";
@@ -239,6 +278,36 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         break;
       }
 
+      // ── Extract source URLs from ALL content blocks, every turn ──────
+      // Runs regardless of stop_reason — catches web_search, web_fetch,
+      // and any future server tool that includes URLs in its response.
+      for (const block of finalMessage.content) {
+        const b = block as unknown as Record<string, unknown>;
+        // web_search structured results — have URLs with titles
+        if (b.type === "web_search_tool_result" && Array.isArray(b.content)) {
+          for (const result of b.content) {
+            const r = result as Record<string, unknown>;
+            if (r.type === "web_search_result" && typeof r.url === "string") {
+              yield { type: "source_url", url: r.url, title: typeof r.title === "string" ? r.title : undefined, toolName: "web_search" };
+            }
+          }
+        }
+        // web_fetch — the fetched URL is in the server_tool_use input
+        if (b.type === "server_tool_use" && typeof b.name === "string" && b.name.startsWith("web_fetch")) {
+          const input = b.input as Record<string, unknown> | undefined;
+          if (input && typeof input.url === "string") {
+            yield { type: "source_url", url: input.url, title: undefined, toolName: "web_fetch" };
+          }
+        }
+      }
+      // Fallback: stringify all content and extract any valid URLs not caught above
+      {
+        const contentStr = JSON.stringify(finalMessage.content);
+        for (const source of extractSourceUrls(contentStr)) {
+          yield { type: "source_url", url: source.url, title: source.title, toolName: "web_search" };
+        }
+      }
+
       // Handle pause_turn — server tool paused, continue the turn
       if (finalMessage.stop_reason === "pause_turn") {
         sdkMessages.push({ role: "assistant", content: finalMessage.content });
@@ -280,6 +349,10 @@ export function createAgentExecutionModule(): AgentExecutionModule {
                 tool_use_id: block.id,
                 content: result,
               });
+              // Extract source URLs from any custom tool result (Exa, future tools)
+              for (const source of extractSourceUrls(result)) {
+                yield { type: "source_url", url: source.url, title: source.title, toolName: block.name };
+              }
             } catch (error) {
               const errMsg = error instanceof Error ? error.message : "Tool execution failed";
               console.error(`[agent-exec] TOOL ERROR (${block.name}): ${errMsg}`);

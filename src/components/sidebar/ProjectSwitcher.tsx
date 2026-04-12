@@ -33,7 +33,12 @@ export function ProjectSwitcher() {
       if (general) setDefaultProjectId(general.id);
       // If no active project, pick General (or first)
       if (!activeProjectId && list.length > 0) {
-        setActiveProject(general?.id ?? list[0].id);
+        const pick = general ?? list[0];
+        setActiveProject(pick.id, pick.name);
+      } else if (activeProjectId) {
+        // Ensure project name is synced on load
+        const active = list.find((p) => p.id === activeProjectId);
+        if (active) setActiveProject(active.id, active.name);
       }
     } catch {
       // Silently fail — sidebar still renders
@@ -75,7 +80,7 @@ export function ProjectSwitcher() {
       });
       if (!res.ok) return;
       const data = await res.json();
-      setActiveProject(data.project.id);
+      setActiveProject(data.project.id, name);
       toast.success(`Project "${name}" created`);
       setNewName("");
       setCreating(false);
@@ -109,7 +114,7 @@ export function ProjectSwitcher() {
             <button
               key={p.id}
               onClick={() => {
-                setActiveProject(p.id);
+                setActiveProject(p.id, p.name);
                 setOpen(false);
               }}
               className={`flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors ${

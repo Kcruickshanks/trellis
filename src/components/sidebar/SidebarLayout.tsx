@@ -4,6 +4,7 @@ import { type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { Sidebar } from "./Sidebar";
+import { WorkspacePanel } from "@/components/workspace/WorkspacePanel";
 
 interface SidebarLayoutProps {
   children: ReactNode;
@@ -12,6 +13,8 @@ interface SidebarLayoutProps {
 export function SidebarLayout({ children }: SidebarLayoutProps) {
   const expanded = useWorkspaceStore((s) => s.sidebarExpanded);
   const pathname = usePathname();
+
+  const isChat = pathname === "/chat";
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -33,6 +36,7 @@ export function SidebarLayout({ children }: SidebarLayoutProps) {
       >
         {children}
       </main>
+      {isChat && <WorkspacePanel />}
     </div>
   );
 }

@@ -1,0 +1,357 @@
+"use client";
+
+import { useState } from "react";
+import Markdown from "react-markdown";
+import { toast } from "sonner";
+import { usePanelStore, type ToolActivity, type SourceUrl } from "@/stores/panel-store";
+import { ARCHETYPES } from "@/lib/agent-management/archetypes";
+import { remarkPlugins, markdownComponents } from "@/components/chat/markdown-config";
+
+/* ── Tool display config ──────────────────────────────────────────── */
+
+const TOOL_INFO: Record<string, { icon: string; label: string }> = {
+  exa_search: { icon: "🧬", label: "Deep Research" },
+  web_search: { icon: "🔍", label: "Web Search" },
+  web_fetch: { icon: "📄", label: "Pages Read" },
+};
+
+function getToolCounts(activities: ToolActivity[]): { icon: string; label: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const a of activities) {
+    counts.set(a.toolName, (counts.get(a.toolName) ?? 0) + 1);
+  }
+  return Array.from(counts.entries()).map(([name, count]) => {
+    const info = TOOL_INFO[name] ?? { icon: "🔧", label: name };
+    return { ...info, count };
+  });
+}
+
+/* ── Helpers ───────────────────────────────────────────────────────── */
+
+function urlHostname(url: string): string {
+  try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url; }
+}
+
+/** Group source URLs by the tool that retrieved them */
+function groupByTool(sources: SourceUrl[]): { toolName: string; icon: string; label: string; urls: SourceUrl[] }[] {
+  const groups = new Map<string, SourceUrl[]>();
+  for (const s of sources) {
+    const key = s.toolName ?? "unknown";
+    const arr = groups.get(key) ?? [];
+    arr.push(s);
+    groups.set(key, arr);
+  }
+  return Array.from(groups.entries()).map(([name, urls]) => {
+    const info = TOOL_INFO[name] ?? { icon: "🔗", label: name };
+    return { toolName: name, ...info, urls };
+  });
+}
+
+/* ── Expandable tool group pill ────────────────────────────────────── */
+
+function ToolGroupPill({
+  icon,
+  label,
+  urls,
+  allSourceUrls,
+}: {
+  icon: string;
+  label: string;
+  urls: SourceUrl[];
+  allSourceUrls: SourceUrl[];
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div>
+      <button
+        onClick={() => setOpen(!open)}
+        className="w-full flex items-center gap-2 px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface text-left transition-colors hover:border-accent-soft/40"
+        style={{ transitionDuration: "var(--duration-micro)" }}
+      >
+        <span className="text-sm">{icon}</span>
+        <span className="text-[11px] font-medium text-text-primary flex-1">{label}</span>
+        <span className="text-[10px] text-text-secondary/50 tabular-nums">{urls.length}</span>
+        <svg
+          width="10"
+          height="10"
+          viewBox="0 0 10 10"
+          fill="none"
+          className="text-text-secondary/40 shrink-0 transition-transform"
+          style={{ transform: open ? "rotate(90deg)" : "rotate(0deg)", transitionDuration: "var(--duration-micro)" }}
+        >
+          <path d="M3 1.5L6.5 5L3 8.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+
+      {open && urls.length > 0 && (
+        <div className="mt-1 ml-2 rounded-lg border border-border-subtle overflow-hidden divide-y divide-border-subtle">
+          {urls.map((source, i) => (
+            <a
+              key={`${source.url}-${i}`}
+              href={source.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-2 px-3 py-1.5 hover:bg-accent-soft/5 transition-colors group"
+              style={{ transitionDuration: "var(--duration-micro)" }}
+              title={source.url}
+            >
+              {/* Numbered reference */}
+              <span className="shrink-0 w-4 h-4 rounded-full bg-border-subtle/40 flex items-center justify-center text-[8px] font-medium text-text-secondary/50 group-hover:bg-accent-primary/10 group-hover:text-accent-primary transition-colors">
+                {allSourceUrls.indexOf(source) + 1}
+              </span>
+
+              <div className="min-w-0 flex-1">
+                {source.title ? (
+                  <>
+                    <span className="text-[11px] text-text-primary block truncate group-hover:text-accent-primary transition-colors">{source.title}</span>
+                    <span className="text-[10px] text-text-secondary/40 block truncate">{urlHostname(source.url)}</span>
+                  </>
+                ) : (
+                  <span className="text-[11px] text-text-primary block truncate group-hover:text-accent-primary transition-colors">{urlHostname(source.url)}</span>
+                )}
+              </div>
+
+              <svg width="9" height="9" viewBox="0 0 10 10" fill="none" className="shrink-0 text-text-secondary/20 group-hover:text-accent-primary/50 transition-colors">
+                <path d="M6 1H9V4M9 1L4.5 5.5M5 1H2C1.45 1 1 1.45 1 2V8C1 8.55 1.45 9 2 9H8C8.55 9 9 8.55 9 8V5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── Sources section ──────────────────────────────────────────────── */
+
+function SourcesSection({
+  activities,
+  isDone,
+  sourceUrls,
+}: {
+  activities: ToolActivity[];
+  isDone: boolean;
+  sourceUrls: SourceUrl[];
+}) {
+  const toolCounts = getToolCounts(activities);
+  const totalCalls = toolCounts.reduce((s, t) => s + t.count, 0);
+  const toolGroups = groupByTool(sourceUrls);
+
+  // Also include tool groups that have calls but no URLs yet
+  const allToolNames = new Set([
+    ...toolGroups.map((g) => g.toolName),
+    ...toolCounts.map((t) => {
+      // Reverse-map from label to tool name
+      const entry = Object.entries(TOOL_INFO).find(([, v]) => v.label === t.label);
+      return entry?.[0] ?? t.label;
+    }),
+  ]);
+
+  if (totalCalls === 0 && sourceUrls.length === 0) return null;
+
+  const callSummary = toolCounts.map((t) => `${t.count} ${t.label}`).join(", ");
+
+  return (
+    <div className="mt-5">
+      {/* Section header */}
+      <div className="flex items-center gap-2 mb-2 px-1">
+        <span className="text-[11px] font-semibold text-text-secondary uppercase tracking-wider"
+          style={{ fontFamily: "var(--font-display)" }}
+        >
+          Sources
+        </span>
+        {!isDone && (
+          <span className="text-[10px] text-text-secondary/40">gathering...</span>
+        )}
+      </div>
+
+      {/* Summary line */}
+      <p className="text-[10px] text-text-secondary/60 mb-2.5 px-1">
+        {callSummary}
+        {sourceUrls.length > 0 && ` · ${sourceUrls.length} source${sourceUrls.length !== 1 ? "s" : ""} retrieved`}
+      </p>
+
+      {/* Tool group pills — each independently expandable */}
+      <div className="space-y-1.5">
+        {toolGroups.map((group) => (
+          <ToolGroupPill
+            key={group.toolName}
+            icon={group.icon}
+            label={group.label}
+            urls={group.urls}
+            allSourceUrls={sourceUrls}
+          />
+        ))}
+
+        {/* Tool groups with calls but no URLs yet */}
+        {toolCounts
+          .filter((t) => {
+            const entry = Object.entries(TOOL_INFO).find(([, v]) => v.label === t.label);
+            const name = entry?.[0] ?? t.label;
+            return !toolGroups.some((g) => g.toolName === name);
+          })
+          .map((tool) => (
+            <div
+              key={tool.label}
+              className="flex items-center gap-2 px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface"
+            >
+              <span className="text-sm">{tool.icon}</span>
+              <span className="text-[11px] font-medium text-text-primary flex-1">{tool.label}</span>
+              <span className="text-[10px] text-text-secondary/40">&times;{tool.count}</span>
+            </div>
+          ))}
+      </div>
+    </div>
+  );
+}
+
+/* ── Toolbar ──────────────────────────────────────────────────────── */
+
+function Toolbar({
+  agentName,
+  role,
+  archetype,
+  content,
+}: {
+  agentName: string;
+  role: string;
+  archetype?: string;
+  content: string;
+}) {
+  const archetypeData = archetype ? ARCHETYPES[archetype] : null;
+  const color = archetypeData?.color ?? "var(--color-accent-soft)";
+  const emoji = archetypeData?.emoji ?? "✦";
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(content).then(() => {
+      toast.success("Copied to clipboard");
+    });
+  };
+
+  const handleExport = () => {
+    const blob = new Blob([content], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${agentName.toLowerCase().replace(/\s+/g, "-")}-output.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success("Downloaded as markdown");
+  };
+
+  return (
+    <div className="flex items-center gap-2 px-4 py-2.5 border-b border-border-subtle bg-bg-elevated sticky top-0 z-10">
+      <span className="text-base">{emoji}</span>
+      <span
+        className="text-sm font-semibold text-text-primary truncate"
+        style={{ fontFamily: "var(--font-display)" }}
+      >
+        {agentName}
+      </span>
+      <span
+        className="text-[10px] uppercase tracking-wider font-medium"
+        style={{ color }}
+      >
+        {archetypeData?.name ?? role}
+      </span>
+
+      <div className="ml-auto flex items-center gap-1">
+        <button
+          onClick={handleCopy}
+          disabled={!content}
+          className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors disabled:opacity-30"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+          title="Copy markdown"
+          aria-label="Copy output as markdown"
+        >
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+            <rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" strokeWidth="1.2" />
+            <path d="M9.5 4.5V3.5C9.5 2.95 9.05 2.5 8.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V8.5C2.5 9.05 2.95 9.5 3.5 9.5H4.5" stroke="currentColor" strokeWidth="1.2" />
+          </svg>
+        </button>
+        <button
+          onClick={handleExport}
+          disabled={!content}
+          className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors disabled:opacity-30"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+          title="Export as .md file"
+          aria-label="Export output as markdown file"
+        >
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+            <path d="M7 2.5V9.5M7 9.5L4.5 7M7 9.5L9.5 7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M2.5 11.5H11.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ── Empty state ──────────────────────────────────────────────────── */
+
+function EmptySpecialistState() {
+  return (
+    <div className="flex-1 flex items-center justify-center px-6">
+      <div className="text-center space-y-2.5">
+        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" className="mx-auto text-text-secondary/30">
+          <path d="M9 12H15M9 16H15M17 21H7C5.89543 21 5 20.1046 5 19V5C5 3.89543 5.89543 3 7 3H12.5858C12.851 3 13.1054 3.10536 13.2929 3.29289L18.7071 8.70711C18.8946 8.89464 19 9.149 19 9.41421V19C19 20.1046 18.1046 21 17 21Z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+        <p className="text-sm text-text-secondary leading-relaxed">
+          Select a specialist tab to view<br />their work output.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ── Main content component ───────────────────────────────────────── */
+
+export function SpecialistTabContent() {
+  const specialistTabs = usePanelStore((s) => s.specialistTabs);
+  const activeSpecialistTab = usePanelStore((s) => s.activeSpecialistTab);
+
+  const activeTab = specialistTabs.find((t) => t.agentId === activeSpecialistTab);
+
+  if (!activeTab) {
+    return <EmptySpecialistState />;
+  }
+
+  const isRunning = activeTab.status === "running";
+  const isDone = activeTab.status === "done";
+
+  return (
+    <div className="flex-1 flex flex-col overflow-hidden">
+      <Toolbar
+        agentName={activeTab.agentName}
+        role={activeTab.role}
+        archetype={activeTab.archetype}
+        content={activeTab.content}
+      />
+
+      <div className="flex-1 overflow-y-auto px-4 py-4">
+        {activeTab.content ? (
+          <div className="prose prose-sm max-w-none text-text-primary streaming-content">
+            <Markdown remarkPlugins={remarkPlugins} components={markdownComponents}>
+              {activeTab.content}
+            </Markdown>
+            {isRunning && (
+              <span className="inline-block w-[5px] h-[1.1em] ml-0.5 bg-accent-primary/60 animate-pulse rounded-sm align-text-bottom" />
+            )}
+          </div>
+        ) : isRunning ? (
+          <div className="flex items-center gap-2 text-sm text-text-secondary">
+            <span className="relative flex h-2 w-2">
+              <span className="absolute inline-flex h-full w-full rounded-full bg-accent-soft opacity-60 animate-[task-pulse_2s_ease-in-out_infinite]" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-accent-soft" />
+            </span>
+            Working...
+          </div>
+        ) : null}
+
+        {/* Source transparency section */}
+        <SourcesSection activities={activeTab.toolActivities} isDone={isDone} sourceUrls={activeTab.sourceUrls} />
+      </div>
+    </div>
+  );
+}

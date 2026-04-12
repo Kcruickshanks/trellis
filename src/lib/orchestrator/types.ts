@@ -55,7 +55,7 @@ export interface DecompositionResult {
 /** Events yielded by the orchestrator for streaming */
 export type OrchestratorEvent =
   | { type: "status"; content: string; agent?: string }
-  | { type: "agent_start"; agent: string; role: string }
+  | { type: "agent_start"; agent: string; role: string; agentId?: string }
   | { type: "text"; content: string }
   | { type: "agent_done"; agent: string }
   | { type: "done" }
@@ -69,7 +69,20 @@ export type OrchestratorEvent =
    * identified that the task needed a specialist role that doesn't exist on the team.
    * The frontend renders this as a persistent suggestion card with a [Create teammate] button.
    */
-  | { type: "gap_suggestion"; archetype: string };
+  | { type: "gap_suggestion"; archetype: string }
+  /**
+   * Emitted once per request when decomposeTask() succeeds. Carries all specialist briefs
+   * and the team lead's kickoff summary. The frontend uses this to populate the workspace
+   * panel with task cards.
+   */
+  | { type: "decomposition"; briefs: TaskBrief[]; kickoffMessage: string; agentMeta?: Record<string, { archetype?: string; role?: string }> }
+  /**
+   * Emitted at agent execution boundaries to update individual task card status in the
+   * workspace panel. Transitions: pending → running (at agent_start), running → done
+   * (at agent_done). Future phases add skipped/cancelled via TaskController.
+   */
+  | { type: "task_status"; agentId: string; agentName: string; status: "pending" | "running" | "done" | "skipped" | "cancelled" }
+  | { type: "source_url"; url: string; title?: string; toolName?: string; agentId?: string };
 
 /** The orchestrator module interface */
 export interface OrchestratorModule {

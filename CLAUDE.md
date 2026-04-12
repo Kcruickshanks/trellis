@@ -173,6 +173,7 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Phase 9a: Authentication** — COMPLETE
 - **Phase 9b: Projects + Sidebar Navigation** — COMPLETE
 - **Phase 9c: UI Polish (Toasts, Errors, Skeletons, Consistency)** — COMPLETE
+- **Phase 10a.1: Workspace Panel Shell** — COMPLETE
 
 ### What Phases 1-9c Delivered
 
@@ -192,6 +193,7 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 14. **Authentication** — Supabase Auth (email/password with email confirmation) via `@supabase/ssr`. Cookie-based sessions replace anonymous ID headers. Next.js middleware protects routes (redirects to `/login`). Login page with Greenhouse Minimal design. Auth callback route for email confirmation. `getAuthenticatedUser()` helper replaces `X-Anonymous-Id` header extraction in all 12 API routes. `ensureUserByAuthId()` on user module bridges auth identity → app identity. `useAnonymousId` hook deleted. Sign-out button in chat header. Automatic Haiku fallback when Sonnet is overloaded (retry with primary model, then fall back). User-friendly error messages for API overload. ✅
 15. **Projects + Sidebar** — Projects system (topic-based grouping for conversations/memories). `project` module with CRUD + `getOrCreateDefaultProject`. Collapsible sidebar (220px expanded, 56px icon rail) with project switcher, conversation list, team agent list, user area. Zustand workspace store persisted to localStorage. Soft memory scoping (+0.3 RRF boost for current project memories, cross-project still accessible). `ConversationSwitcher` retired. Chat and team pages wrapped in `SidebarLayout`. Interview stays full-screen. ✅
 16. **UI Polish** — `sonner` toast notifications on key actions (delete, create, errors). Error boundaries (`error.tsx`) for chat, team, interview with Greenhouse Minimal design. Loading skeleton components for sidebar and team page. Design consistency: standardized focus rings (`/20` opacity), replaced hardcoded hex colors with design tokens (`bg-bg-elevated`, `bg-text-primary`, `bg-accent-soft/20`). ARIA labels on sidebar (`role="navigation"`, `aria-current`, `aria-expanded`). Page fade-in transitions (300ms). ✅
+17. **Workspace Panel Shell** — Three-column layout: Sidebar | Chat | WorkspacePanel. Collapsible right panel (280-900px, resizable via drag handle, default 360px). Panel state (open/closed, width, active tab) persisted via Zustand `panel-store`. Header shows active project name from workspace store. CSS transitions matching sidebar pattern. Panel only renders on `/chat` route. Toggle button in chat area top-right. Foundation for task visibility (10a.2+), document upload (10b), and specialist tabs (10c). ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -448,6 +450,11 @@ Resolved in Phase 9b. `ConversationSwitcher.tsx` retired and replaced by sidebar
 - **Sonner for toast notifications**: Styled with Greenhouse Minimal tokens. Success (sage), error (terracotta), info (forest green). `<Toaster />` in root layout.
 - **Error boundaries per route**: `error.tsx` in chat, team, interview. Friendly Greenhouse design with leaf emoji, "Try again" button, and optional "Back to Chat" link.
 - **Frontend passes `includeUnassigned` flag**: Instead of the server looking up the default project on every conversation list request (extra DB round trip), the frontend knows which project is default and passes `includeUnassigned=true` only for General.
+- **Three-column layout with CSS transitions**: Workspace panel uses the same CSS transition pattern as the sidebar (`transition-all` + inline style width + CSS variable durations) rather than Framer Motion. Keeps the SidebarLayout component internally consistent. Framer Motion reserved for content animations (chat, cards).
+- **Resizable workspace panel via pointer events**: Drag handle on the panel's left edge uses `onPointerDown` + document-level `pointermove`/`pointerup` listeners. CSS transition disabled during drag for responsive feel, re-enabled on release. Width clamped to 280-900px and persisted in `panel-store`. No drag library needed.
+- **Panel-store for workspace panel state**: Second Zustand store (`panel-store.ts`) with `panelOpen`, `panelWidth`, `panelTab`. Separate from `workspace-store` because panel state is independent of project/sidebar state and will grow substantially in 10a.2+ (briefs, task statuses, specialist tabs).
+- **Project name in panel header via workspace store**: `activeProjectName` added to workspace store (set by ProjectSwitcher on load and project switch). WorkspacePanel reads it directly — no extra API call.
+- **Panel only on /chat route**: SidebarLayout conditionally renders WorkspacePanel based on `pathname === "/chat"`. Team and interview pages don't get the panel.
 
 ---
 
@@ -500,6 +507,7 @@ src/
     db/                   → Supabase client connection + reference schema ✅
   stores/
     workspace-store.ts    → Zustand store for sidebar/project state (persisted to localStorage) ✅
+    panel-store.ts        → Zustand store for workspace panel state (persisted to localStorage) ✅
   app/                    → Next.js pages + API routes (routes ARE the adapter)
     api/chat/route.ts     → Chat endpoint — SSE adapter, user/team/conversation setup ✅
     api/interview/        → Interview start, message, finalize endpoints ✅
@@ -522,11 +530,13 @@ src/
   components/
     sidebar/              → Collapsible sidebar navigation ✅
       Sidebar.tsx         → Main sidebar (expanded + collapsed views, always-mounted)
-      SidebarLayout.tsx   → Layout wrapper for authenticated pages
+      SidebarLayout.tsx   → Layout wrapper for authenticated pages (three-column: sidebar + main + panel)
       ProjectSwitcher.tsx → Project dropdown with inline create
       ConversationList.tsx → Recent conversations with delete, skeletons
       TeamList.tsx        → Agent list with archetype colors, skeletons
       UserArea.tsx        → User initials + sign out
+    workspace/            → Workspace panel components ✅
+      WorkspacePanel.tsx  → Resizable right panel (280-900px, drag handle, project name header)
     chat/                 → ChatPanel, MessageInput, MessageBubble ✅
     interview/            → InterviewChat, LiveCardPreview, ArchetypePicker ✅
     ui/                   → shadcn/ui components + Skeleton ✅

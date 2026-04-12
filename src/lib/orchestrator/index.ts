@@ -297,6 +297,8 @@ export function createOrchestrator({
         yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
       } else if (chunk.type === "tool_call") {
         yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
+      } else if (chunk.type === "source_url") {
+        yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName };
       }
     }
 
@@ -557,6 +559,15 @@ export function createOrchestrator({
     // Decompose the request into a scoped brief for this specialist
     const decomposition = await decomposeTask(message, history, [agent], memoryBlock, false, sessionId);
     const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
+    console.log(`[orchestrator] single_agent decomposition: ${decomposition ? 'success' : 'null'}, brief: ${brief ? 'found' : 'missing'}`);
+
+    // Emit decomposition event for workspace panel (shows pending task card)
+    if (decomposition) {
+      const agentMeta: Record<string, { archetype?: string; role?: string }> = {
+        [agent.id]: { archetype: agent.archetype ?? undefined, role: agent.role },
+      };
+      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
+    }
 
     // Stream the team lead's kickoff message (work breakdown) before specialist execution
     if (decomposition?.kickoffMessage) {
@@ -571,8 +582,9 @@ export function createOrchestrator({
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
     console.log(`[orchestrator] Agent "${agent.name}" (archetype: ${agent.archetype ?? "none"}) → ${agentResolved.tools.length} tools, executor: ${agentResolved.executor ? "yes" : "no"}`);
 
+    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running" };
     yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
-    yield { type: "agent_start", agent: agent.name, role: agent.role };
+    yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
 
     let fullContent = "";
     let wasTruncated = false;
@@ -596,6 +608,8 @@ export function createOrchestrator({
         yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
       } else if (chunk.type === "tool_call") {
         yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
+      } else if (chunk.type === "source_url") {
+        yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName };
       }
     }
 
@@ -613,6 +627,7 @@ export function createOrchestrator({
     conversation.updateLastAgent(conversationId, agent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
     yield { type: "agent_done", agent: agent.name };
+    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
 
     // Team lead reviews and synthesizes
     const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent, archetype: agent.archetype ?? undefined }];
@@ -649,6 +664,16 @@ export function createOrchestrator({
     const leadName = teamLead?.name ?? "Trellis";
     const teamLeadMemory = await getAgentMemoryBlock("team_lead", teamLead?.id);
     const decomposition = await decomposeTask(message, history, specialists, teamLeadMemory, needsSequential, sessionId);
+    console.log(`[orchestrator] team decomposition: ${decomposition ? 'success' : 'null'}, briefs: ${decomposition?.briefs.length ?? 0}`);
+
+    // Emit decomposition event for workspace panel (shows pending task cards)
+    if (decomposition) {
+      const agentMeta: Record<string, { archetype?: string; role?: string }> = {};
+      for (const spec of specialists) {
+        agentMeta[spec.id] = { archetype: spec.archetype ?? undefined, role: spec.role };
+      }
+      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
+    }
 
     // ── Team lead kickoff — brief intro before specialists start ──────────
     const specialistNames = specialists.map((a) => `${a.name} (${a.role})`);
@@ -669,8 +694,9 @@ export function createOrchestrator({
       for (let i = 0; i < specialists.length; i++) {
         const agent = specialists[i];
         const verb = ROLE_VERBS[agent.role] ?? "working";
+        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running" };
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
-        yield { type: "agent_start", agent: agent.name, role: agent.role };
+        yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
 
         // Find this specialist's brief (if decomposition succeeded)
         const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
@@ -725,6 +751,7 @@ export function createOrchestrator({
         }
 
         yield { type: "agent_done", agent: agent.name };
+        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
 
         conversation.addMessage(conversationId, {
           role: "assistant",
@@ -749,9 +776,10 @@ export function createOrchestrator({
       // ── Parallel path: independent specialists run simultaneously ──────────
       // Emit agent_start for all specialists upfront so bubbles appear immediately
       for (const agent of specialists) {
+        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running" };
         const verb = ROLE_VERBS[agent.role] ?? "working";
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
-        yield { type: "agent_start", agent: agent.name, role: agent.role };
+        yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
       }
 
       // Run all specialists in parallel — no agent sees another's output (priorOutputs: [])
@@ -783,6 +811,8 @@ export function createOrchestrator({
               wasTruncated = true;
             } else if (chunk.type === "server_tool_start") {
               chunks.push({ type: "tool_activity", toolName: chunk.toolName, detail: "searching..." });
+            } else if (chunk.type === "source_url") {
+              chunks.push({ type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName });
             } else if (chunk.type === "usage") {
               session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
             }
@@ -805,9 +835,15 @@ export function createOrchestrator({
       // Yield collected chunks in agent order, then signal each agent done
       for (const result of results) {
         for (const chunk of result.chunks) {
-          yield chunk;
+          // Enrich source_url events with the agent they belong to (parallel attribution)
+          if (chunk.type === "source_url") {
+            yield { ...chunk, agentId: result.agent.id };
+          } else {
+            yield chunk;
+          }
         }
         yield { type: "agent_done", agent: result.agent.name };
+        yield { type: "task_status", agentId: result.agent.id, agentName: result.agent.name, status: "done" };
       }
 
       const lastAgent = specialists[specialists.length - 1];

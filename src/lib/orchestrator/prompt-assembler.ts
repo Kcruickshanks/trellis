@@ -470,16 +470,41 @@ export function parseDecompositionToolCall(
   validAgentIds: string[],
 ): DecompositionResult | null {
   if (!toolCall || toolCall.name !== 'decompose_task') {
+    console.warn('[decompose] No tool call or wrong tool name:', toolCall?.name ?? 'none');
     return null;
   }
 
   const input = toolCall.input as Record<string, unknown>;
   const kickoffMessage = typeof input.kickoffMessage === 'string' ? input.kickoffMessage.trim() : '';
 
-  if (!kickoffMessage) return null;
+  if (!kickoffMessage) {
+    console.warn('[decompose] Empty kickoffMessage');
+    return null;
+  }
 
   const rawBriefs = Array.isArray(input.briefs) ? input.briefs : [];
   const validIds = new Set(validAgentIds);
+
+  // Log each raw brief's validation result for debugging
+  for (const b of rawBriefs) {
+    if (typeof b !== 'object' || b === null) {
+      console.warn('[decompose] Brief is not an object:', b);
+      continue;
+    }
+    const obj = b as Record<string, unknown>;
+    if (typeof obj.agentId !== 'string' || !validIds.has(obj.agentId)) {
+      console.warn('[decompose] Invalid agentId:', obj.agentId, '— valid:', [...validIds]);
+    }
+    if (typeof obj.task !== 'string' || (obj.task as string).trim() === '') {
+      console.warn('[decompose] Empty/missing task for agent:', obj.agentName ?? obj.agentId);
+    }
+    if (typeof obj.focus !== 'string' || (obj.focus as string).trim() === '') {
+      console.warn('[decompose] Empty/missing focus for agent:', obj.agentName ?? obj.agentId);
+    }
+    if (typeof obj.avoidance !== 'string' || (obj.avoidance as string).trim() === '') {
+      console.warn('[decompose] Empty/missing avoidance for agent:', obj.agentName ?? obj.agentId);
+    }
+  }
 
   const briefs: TaskBrief[] = rawBriefs
     .filter(
@@ -512,8 +537,12 @@ export function parseDecompositionToolCall(
           : undefined,
     }));
 
-  if (briefs.length === 0) return null;
+  if (briefs.length === 0) {
+    console.warn('[decompose] All briefs filtered out. rawBriefs count:', rawBriefs.length);
+    return null;
+  }
 
+  console.log('[decompose] Success:', briefs.length, 'briefs for agents:', briefs.map(b => b.agentName).join(', '));
   return { kickoffMessage, briefs };
 }
 
@@ -669,6 +698,8 @@ Evaluate the specialist output against what they asked for:
 4. Short follow-ups like "yes", "do it", "go ahead", "ya lets do it" that clearly reference something from the conversation ARE the request — approve them, don't ask for clarification.
 5. Does the output cover the FULL scope of what they asked? If they asked for multiple things (e.g., "research X and then write a brief") and only part was done, note what's still needed in your feedback to the user.
 
+IMPORTANT: The specialist's full output is visible in the user's workspace panel — they can read it directly. Your job is NOT to re-summarize or re-present the content. Instead, when approving, suggest 1-3 specific things for the user to focus on when reviewing the work in their workspace (strengths, gaps, areas that need attention).
+
 Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.`;
 
   if (hasResearcher) {
@@ -754,12 +785,18 @@ export function assembleSynthesisHandoff(
   systemPrompt += `
 
 ## Presenting Your Team's Work
-You are speaking DIRECTLY to the user. This is YOUR response to them.
+You are speaking DIRECTLY to the user. This is YOUR response to them. The specialist's full output is visible in their workspace panel — they can read it directly.
+
+YOUR ROLE IS COACH, NOT RE-SUMMARIZER:
+- NEVER re-summarize, re-present, or re-stream the specialist's content. The user sees it in their workspace.
 - NEVER write delegation text like "DELEGATE TO..." or address specialists. You talk to the user.
-- NEVER narrate the process ("First Maya researched, then Alex wrote..."). The user already saw the specialist bubbles.
-- When multiple specialists contributed (e.g., Researcher → Writer pipeline): present the FINAL specialist's output as the deliverable. The earlier specialist's work was input, not output. Don't repeat or re-summarize the intermediate research — the user already saw it in the specialist bubble.
-- Keep your framing to 1-2 sentences max, then present the final output. The specialist work IS the value — don't rewrite it.
-- Add your own judgment only if something needs clarification or a caveat the specialists missed.`;
+- NEVER narrate the process ("First Maya researched, then Alex wrote...").
+
+INSTEAD, briefly acknowledge the work is done and guide the user on what to look at:
+- "The research is ready in your workspace. A few things to note: [1-3 specific observations about quality, gaps, or things worth attention]"
+- Point out strengths ("the comparison table is thorough") and gaps ("the emerald data came from a single source")
+- Add caveats the specialists missed or context the user should keep in mind
+- Keep your response to 2-4 sentences. Be a helpful reviewer, not a content repeater.`;
 
   if (memoryBlock) {
     systemPrompt += memoryBlock;

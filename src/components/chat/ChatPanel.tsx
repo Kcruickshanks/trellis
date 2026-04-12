@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { MessageInput } from "./MessageInput";
 import { MessageBubble, type MessageBubbleMsg } from "./MessageBubble";
 import { uuid } from "@/lib/uuid";
+import { usePanelStore } from "@/stores/panel-store";
 
 interface ApiMessage {
   id: string;
@@ -198,6 +199,7 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
       }
       setIsLoading(true);
       setHasStartedResponse(false);
+      usePanelStore.getState().clearTasks();
 
       // 80ms interval throttle — batches text chunks, skips Markdown re-parse during streaming
       let currentAgentId: string | null = null;
@@ -205,11 +207,13 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
       let flushTimer: ReturnType<typeof setInterval> | null = null;
       // Buffer for parallel agent chunks (keyed by agent name)
       const parallelAccumulated = new Map<string, string>();
+      // Track the real agentId of the current specialist (for panel store routing)
+      let currentSpecialistAgentId: string | null = null;
 
       const startFlushing = () => {
         if (flushTimer) return;
         flushTimer = setInterval(() => {
-          // Flush sequential agent
+          // Flush sequential team lead → update message bubble
           if (currentAgentId) {
             const snapshot = accumulated;
             const id = currentAgentId;
@@ -217,16 +221,17 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
               prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: true } : m)),
             );
           }
-          // Flush parallel agents
+          // Flush sequential specialist → update panel store tab
+          if (currentSpecialistAgentId) {
+            usePanelStore.getState().updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
+          }
+          // Flush parallel specialists → update panel store tabs
           if (parallelAccumulated.size > 0) {
-            const entries = Array.from(parallelAccumulated.entries());
-            setMessages((prev) =>
-              prev.map((m) => {
-                const agentEntry = entries.find(([name]) => m.agent === name && m.role === "assistant");
-                if (!agentEntry) return m;
-                return { ...m, content: agentEntry[1], isStreaming: true };
-              }),
-            );
+            const store = usePanelStore.getState();
+            for (const [name, content] of parallelAccumulated) {
+              const tab = store.specialistTabs.find((t) => t.agentName === name);
+              if (tab) store.updateSpecialistTabContent(tab.agentId, content);
+            }
           }
         }, 80);
       };
@@ -356,6 +361,13 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
                   { id: uuid(), role: "status" as const, content: `${display.icon} ${display.label}`, isToolActivity: true },
                 ];
               });
+              // Also log to current specialist tab for source transparency
+              if (currentSpecialistAgentId) {
+                usePanelStore.getState().addToolActivity(currentSpecialistAgentId, {
+                  toolName: json.toolName as string,
+                  detail: json.detail as string | undefined,
+                });
+              }
             } else if (json.type === "gap_suggestion") {
               // Code-level capability gap detection — router identified a missing specialist role.
               // Render as a persistent suggestion card (not transient — stays visible after stream).
@@ -382,45 +394,80 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
               if (currentAgentId) {
                 stopFlushing(currentAgentId);
               }
+              if (currentSpecialistAgentId) {
+                // Previous specialist — final flush to panel store
+                if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+                usePanelStore.getState().updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
+                currentSpecialistAgentId = null;
+                accumulated = "";
+              }
               setHasStartedResponse(true);
-              const newId = uuid();
-              currentAgentId = newId;
-              accumulated = "";
-              // Specialist bubbles start collapsed; team lead bubbles start expanded
               const isSpecialist = json.role !== "Team Lead" && json.role !== "Assistant";
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: newId,
-                  role: "assistant",
-                  content: "",
-                  agent: json.agent,
-                  agentRole: json.role,
-                  collapsed: isSpecialist,
-                  isStreaming: true,
-                },
-              ]);
-              startFlushing();
+
+              if (isSpecialist && json.agentId) {
+                // Specialist — redirect output to workspace panel (no chat bubble)
+                currentAgentId = null;
+                currentSpecialistAgentId = json.agentId as string;
+                accumulated = "";
+                const store = usePanelStore.getState();
+                const briefInfo = store.briefs.find((b) => b.agentId === json.agentId);
+                store.addSpecialistTab({
+                  agentId: json.agentId as string,
+                  agentName: json.agent as string,
+                  role: json.role as string,
+                  archetype: briefInfo?.archetype,
+                });
+                store.setActiveSpecialistTab(json.agentId as string);
+                store.setPanelTab("specialist");
+                startFlushing();
+              } else {
+                // Team lead — existing behavior (create message bubble in chat)
+                currentSpecialistAgentId = null;
+                const newId = uuid();
+                currentAgentId = newId;
+                accumulated = "";
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: newId,
+                    role: "assistant",
+                    content: "",
+                    agent: json.agent,
+                    agentRole: json.role,
+                    collapsed: false,
+                    isStreaming: true,
+                  },
+                ]);
+                startFlushing();
+              }
             } else if (json.type === "agent_done") {
+              // Sequential team lead done — finalize message bubble
               if (currentAgentId) {
                 stopFlushing(currentAgentId);
                 currentAgentId = null;
               }
+              // Sequential specialist done — finalize panel store tab
+              if (currentSpecialistAgentId) {
+                if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+                const store = usePanelStore.getState();
+                store.updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
+                store.setSpecialistTabDone(currentSpecialistAgentId);
+                currentSpecialistAgentId = null;
+                accumulated = "";
+              }
               // Freeze any active working statuses and clear their tool display
               setMessages((prev) => prev.map((m) => m.isWorkingActive ? { ...m, isWorkingActive: false, toolDisplay: undefined, toolPriority: undefined } : m));
-              // Final flush for a parallel agent
-              const agentBuffer = parallelAccumulated.get(json.agent as string);
+              // Final flush for a parallel specialist → panel store
+              const agentName = json.agent as string;
+              const agentBuffer = parallelAccumulated.get(agentName);
               if (agentBuffer !== undefined) {
-                const finalContent = agentBuffer;
-                const agentName = json.agent as string;
                 parallelAccumulated.delete(agentName);
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.agent === agentName && m.role === "assistant"
-                      ? { ...m, content: finalContent, isStreaming: false }
-                      : m,
-                  ),
-                );
+                const store = usePanelStore.getState();
+                const tab = store.specialistTabs.find((t) => t.agentName === agentName);
+                if (tab) {
+                  store.updateSpecialistTabContent(tab.agentId, agentBuffer);
+                  store.setSpecialistTabDone(tab.agentId);
+                }
               }
             } else if (json.type === "agent_text") {
               // Parallel execution: accumulate into per-agent buffer, flushed by the 80ms timer
@@ -464,6 +511,38 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
                 );
               }
               currentAgentId = null;
+            } else if (json.type === "decomposition") {
+              // Task decomposition arrived — populate workspace panel with brief cards
+              const meta = (json.agentMeta ?? {}) as Record<string, { archetype?: string; role?: string }>;
+              const briefs = (json.briefs as Array<{ agentId: string; agentName: string; task: string; focus: string }>)
+                .map((b) => ({
+                  agentId: b.agentId,
+                  agentName: b.agentName,
+                  task: b.task,
+                  focus: b.focus,
+                  archetype: meta[b.agentId]?.archetype,
+                  role: meta[b.agentId]?.role,
+                }));
+              const store = usePanelStore.getState();
+              store.setBriefs(briefs);
+              store.openPanel();
+              store.setPanelTab("tasks");
+            } else if (json.type === "task_status") {
+              // Individual task status update — pending/running/done
+              usePanelStore.getState().setTaskStatus(
+                json.agentId as string,
+                json.status as "pending" | "running" | "done" | "skipped" | "cancelled",
+              );
+            } else if (json.type === "source_url") {
+              // Source URL — prefer event-level agentId (parallel), fall back to current specialist (sequential)
+              const targetId = (json.agentId as string | undefined) ?? currentSpecialistAgentId;
+              if (targetId) {
+                usePanelStore.getState().addSourceUrl(targetId, {
+                  url: json.url as string,
+                  title: json.title as string | undefined,
+                  toolName: json.toolName as string | undefined,
+                });
+              }
             } else {
               console.warn('[chat] unrecognized SSE event type:', json.type);
             }
@@ -474,6 +553,11 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
         if (currentAgentId) {
           stopFlushing(currentAgentId);
           currentAgentId = null;
+        }
+        if (currentSpecialistAgentId) {
+          if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+          usePanelStore.getState().updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
+          currentSpecialistAgentId = null;
         }
       } catch (error) {
         const msg = friendlyError(error);
@@ -555,9 +639,25 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const panelOpen = usePanelStore((s) => s.panelOpen);
+  const togglePanel = usePanelStore((s) => s.togglePanel);
+
   return (
     <div className="flex flex-col h-full">
-      <div ref={scrollAreaRef} className="flex-1 overflow-y-auto px-4 py-6">
+      <div ref={scrollAreaRef} className="relative flex-1 overflow-y-auto px-4 py-6">
+        {/* Workspace panel toggle */}
+        <button
+          onClick={togglePanel}
+          className="absolute top-3 right-3 z-10 p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+          aria-label={panelOpen ? "Close workspace panel" : "Open workspace panel"}
+          title={panelOpen ? "Close workspace" : "Open workspace"}
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="1" y="2" width="14" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.5" />
+            <line x1="10" y1="2" x2="10" y2="14" stroke="currentColor" strokeWidth="1.5" />
+          </svg>
+        </button>
         <div className="mx-auto max-w-3xl space-y-6">
           {messages.length === 0 && !isLoading && (
             <div className="flex flex-col items-center justify-center h-full min-h-[50vh] text-center space-y-3">

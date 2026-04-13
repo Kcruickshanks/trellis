@@ -83,7 +83,7 @@ export function createConversationModule(db: Database): ConversationModule {
   async function getMessages(conversationId: string): Promise<StoredMessage[]> {
     const { data } = await db
       .from("messages")
-      .select("id, conversation_id, agent_id, role, content, created_at")
+      .select("id, conversation_id, agent_id, role, content, workflow_run_id, created_at")
       .eq("conversation_id", conversationId)
       .order("created_at", { ascending: true });
 
@@ -93,6 +93,7 @@ export function createConversationModule(db: Database): ConversationModule {
       agentId: row.agent_id,
       role: row.role,
       content: row.content,
+      workflowRunId: row.workflow_run_id ?? null,
       createdAt: new Date(row.created_at),
     }));
   }
@@ -108,6 +109,7 @@ export function createConversationModule(db: Database): ConversationModule {
         agent_id: msg.agentId ?? null,
         role: msg.role,
         content: msg.content,
+        workflow_run_id: msg.workflowRunId ?? null,
       })
       .select("id")
       .single();

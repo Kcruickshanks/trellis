@@ -62,6 +62,37 @@ const STREAM_RETRY_BASE_MS = 2000;
 const MAX_STREAM_RETRIES = 2;
 
 /**
+ * Classify an error as transient — safe to retry with backoff and/or fall back
+ * to a different model. Covers:
+ *   - Anthropic overloaded (type=overloaded_error, HTTP 529, message matches)
+ *   - Anthropic rate limits (HTTP 429, rate_limit_error) — Haiku has different
+ *     limits than Sonnet so falling back is still useful
+ *   - HTTP 5xx server errors (transient backend issues)
+ *   - Network-level failures (connection reset, DNS, socket hang-up,
+ *     "fetch failed" from undici, aborted connections)
+ *
+ * Non-transient errors (400s other than 429, authentication, validation,
+ * malformed requests) should not retry — they'll just fail again.
+ *
+ * Exported for unit testing — see __tests__/is-transient-error.test.ts.
+ */
+export function isTransientError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  // Anthropic overloaded
+  if (/overload/i.test(msg)) return true;
+  if (msg.includes("529")) return true;
+  // Rate limit — both Sonnet and Haiku have per-account limits, but they're
+  // counted separately so fallback can unblock the request.
+  if (/rate[\s_-]?limit/i.test(msg)) return true;
+  if (msg.includes("429")) return true;
+  // Generic 5xx server errors (500, 502, 503, 504, etc.)
+  if (/\b5\d{2}\b/.test(msg)) return true;
+  // Network / transport errors from undici / node:http
+  if (/ECONNRESET|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|socket hang up|fetch failed|aborted/i.test(msg)) return true;
+  return false;
+}
+
+/**
  * Prepare tools for the SDK. Both server tools and custom tools are included
  * in the ToolUnion type — cast through unknown to bridge our internal types.
  */
@@ -109,10 +140,9 @@ export function createAgentExecutionModule(): AgentExecutionModule {
     try {
       response = await client.messages.create(makeParams(currentMessages));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isOverloaded = /overload/i.test(msg) || msg.includes("529");
-      if (isOverloaded && primaryModel !== FALLBACK_MODEL) {
-        console.warn(`[agent-exec] ${primaryModel} overloaded — falling back to ${FALLBACK_MODEL}`);
+      if (isTransientError(err) && primaryModel !== FALLBACK_MODEL) {
+        const reason = err instanceof Error ? err.message.slice(0, 80) : String(err).slice(0, 80);
+        console.warn(`[agent-exec] ${primaryModel} transient error — falling back to ${FALLBACK_MODEL} (${reason})`);
         response = await client.messages.create(makeParams(currentMessages, FALLBACK_MODEL));
       } else {
         throw err;
@@ -195,7 +225,14 @@ export function createAgentExecutionModule(): AgentExecutionModule {
           await new Promise((r) => setTimeout(r, delay));
         }
         activeModel = attemptModel;
-        let yieldedContent = false;
+        // Track text vs non-text yields separately. Text chunks are accumulated
+        // by the caller (dangerous to duplicate on retry), but server_tool_start,
+        // tool_call, and source_url chunks are handled idempotently downstream
+        // (dedup'd or harmlessly duplicated). This means when Anthropic hits an
+        // overloaded_error mid-stream AFTER the agent has already invoked a
+        // server tool like web_search, we can still retry/fall back to Haiku
+        // instead of hard-failing the dispatch.
+        let yieldedText = false;
         try {
           stream = client.messages.stream({
             model: activeModel,
@@ -221,12 +258,14 @@ export function createAgentExecutionModule(): AgentExecutionModule {
               } else if (block.type === "server_tool_use") {
                 console.warn(`[agent-exec] SERVER TOOL CALL: ${block.name}`);
                 yield { type: "server_tool_start", toolName: block.name ?? "unknown" };
-                yieldedContent = true;
+                // Intentionally NOT setting yieldedText — server tool start is
+                // a transient signal, the caller yields a tool_activity event
+                // that can be safely re-sent on retry.
               }
             } else if (event.type === "content_block_delta") {
               if (event.delta.type === "text_delta") {
                 yield { type: "text", content: event.delta.text };
-                yieldedContent = true;
+                yieldedText = true;
               } else if (event.delta.type === "input_json_delta") {
                 currentToolJson += event.delta.partial_json;
               }
@@ -235,6 +274,8 @@ export function createAgentExecutionModule(): AgentExecutionModule {
                 const input = JSON.parse(currentToolJson) as Record<string, unknown>;
                 console.warn(`[agent-exec] CUSTOM TOOL CALL: ${currentToolName} | input: ${JSON.stringify(input).slice(0, 200)}`);
                 yield { type: "tool_call", name: currentToolName, input };
+                // Also NOT setting yieldedText — custom tool calls are
+                // idempotent signals and the caller handles duplicates.
               } catch {
                 // Malformed tool JSON — skip
               }
@@ -249,16 +290,46 @@ export function createAgentExecutionModule(): AgentExecutionModule {
           }
           break; // Stream completed successfully
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const isOverloaded = /overload/i.test(msg) || msg.includes("529");
-          if (isOverloaded && !yieldedContent && idx < attempts.length - 1) {
+          const transient = isTransientError(err);
+
+          // Happy-path retry: error is transient AND no real text has been
+          // committed yet. Text chunks are appended to the caller's
+          // fullContent accumulator, so retrying after text would produce
+          // doubled output. Non-text yields (server_tool_start, tool_call,
+          // source_url) are safe to re-emit — see yieldedText comment above.
+          //
+          // Retryable classes: overloaded (529), rate limit (429), 5xx,
+          // and network-level transport errors. See isTransientError().
+          if (transient && !yieldedText && idx < attempts.length - 1) {
             const next = attempts[idx + 1];
             const label = next.attemptModel !== model
               ? `falling back to ${next.attemptModel}`
               : `retry ${idx + 1}/${MAX_STREAM_RETRIES}`;
-            console.warn(`[agent-exec] ${activeModel} overloaded — ${label}`);
+            const reason = err instanceof Error ? err.message.slice(0, 80) : String(err).slice(0, 80);
+            console.warn(`[agent-exec] ${activeModel} transient error mid-stream — ${label} (${reason})`);
             continue;
           }
+
+          // Degraded-graceful path: error is transient BUT text has already
+          // been committed (Anthropic can fail mid-stream after yielding
+          // text chunks between server tool calls). A clean retry would
+          // duplicate the committed text, and a hard throw kills the whole
+          // dispatch. Instead, yield `truncated` so the caller marks the
+          // specialist output as incomplete, then return cleanly. The
+          // caller already handles `truncated` — max_tokens hits the same
+          // path — so no downstream changes are needed. The partial output
+          // + truncation note flows through review and the dispatch
+          // completes instead of hard-failing.
+          if (transient && yieldedText) {
+            const reason = err instanceof Error ? err.message.slice(0, 80) : String(err).slice(0, 80);
+            console.warn(`[agent-exec] ${activeModel} transient error after text committed — ending stream with partial content (${reason})`);
+            yield { type: "truncated" };
+            return;
+          }
+
+          // Non-transient errors or transient-no-text at the final attempt:
+          // bail. No safe way to recover and the caller needs to see the
+          // error to surface a user-facing message.
           throw err;
         }
       }

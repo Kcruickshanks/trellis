@@ -794,6 +794,12 @@ export function assembleRevisionHandoff(
 /**
  * Build the synthesis handoff: team lead presents the final result to the user.
  * R5: memoryBlock injected between base prompt and PCP block.
+ *
+ * When `briefMode` is true, tightens the length cap to 1-2 sentences. Used
+ * for approved Researcher→Writer pipelines where the team lead just needs
+ * to acknowledge the work and point the user to the workspace — the full
+ * specialist output lives in the panel and re-summarizing it would waste
+ * tokens and add noise.
  */
 export function assembleSynthesisHandoff(
   directPrompt: string,
@@ -802,8 +808,13 @@ export function assembleSynthesisHandoff(
   specialistOutputs: AgentOutput[],
   contextSections?: ContextSection[],
   memoryBlock?: string,
+  briefMode = false,
 ): HandoffEnvelope {
   let systemPrompt = directPrompt;
+
+  const lengthRule = briefMode
+    ? "Keep your response to 1-2 sentences MAX. Be warm and brief — a one-line acknowledgment plus one observation is ideal."
+    : "Keep your response to 2-4 sentences. Be a helpful reviewer, not a content repeater.";
 
   systemPrompt += `
 
@@ -814,12 +825,13 @@ YOUR ROLE IS COACH, NOT RE-SUMMARIZER:
 - NEVER re-summarize, re-present, or re-stream the specialist's content. The user sees it in their workspace.
 - NEVER write delegation text like "DELEGATE TO..." or address specialists. You talk to the user.
 - NEVER narrate the process ("First Maya researched, then Alex wrote...").
+- NEVER say things like "I don't see any specialist work" or "this looks like the start of our conversation" — the specialist work below IS the work your team just completed. Reference it directly.
 
 INSTEAD, briefly acknowledge the work is done and guide the user on what to look at:
 - "The research is ready in your workspace. A few things to note: [1-3 specific observations about quality, gaps, or things worth attention]"
 - Point out strengths ("the comparison table is thorough") and gaps ("the emerald data came from a single source")
 - Add caveats the specialists missed or context the user should keep in mind
-- Keep your response to 2-4 sentences. Be a helpful reviewer, not a content repeater.`;
+- ${lengthRule}`;
 
   if (memoryBlock) {
     systemPrompt += memoryBlock;

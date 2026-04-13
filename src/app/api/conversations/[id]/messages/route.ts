@@ -36,6 +36,7 @@ export async function GET(
         content: m.content,
         agentName: agentInfo?.name ?? null,
         agentRole: agentInfo?.role ?? null,
+        workflowRunId: m.workflowRunId,
         createdAt: m.createdAt instanceof Date ? m.createdAt.toISOString() : m.createdAt,
       };
     });

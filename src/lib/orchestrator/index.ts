@@ -119,12 +119,40 @@ export function createOrchestrator({
   // fire-and-forget — we never block the SSE stream on a DB round-trip. If the
   // workflow module is not wired (e.g., in unit tests), these helpers no-op.
 
-  /** Fire-and-forget workflow write — logs failures but never blocks. */
-  function wfSafe(promise: Promise<unknown> | undefined): void {
-    if (!promise) return;
-    promise.catch((err: unknown) =>
-      console.warn('[orchestrator] workflow write failed:', err instanceof Error ? err.message : err),
-    );
+  // Per-run workflow write queue. Each runId has its own promise chain so
+  // writes for the same run execute strictly in the order they were queued.
+  // Prevents read-modify-write races on jsonb columns (especially
+  // workflow_runs.specialist_outputs) when multiple writes fire concurrently
+  // for the same run — e.g. appendSpecialistOutput for Morgan landing between
+  // Riley's read and Riley's write, silently losing Riley's content.
+  const wfQueue = new Map<string, Promise<void>>();
+
+  /** Queue a workflow write behind any previous writes for the same run.
+   *  Fire-and-forget from the caller's perspective — returns immediately.
+   *  No-ops if runId is null/undefined (matches old semantics when the
+   *  workflow module isn't wired, e.g. unit tests that pass undefined). */
+  function wfSafe(
+    runId: string | null | undefined,
+    fn: () => Promise<unknown> | undefined,
+  ): void {
+    if (!runId) return;
+    const prev = wfQueue.get(runId) ?? Promise.resolve();
+    const next: Promise<void> = prev
+      .catch(() => {}) // swallow prior failures so the chain keeps draining
+      .then(() => fn())
+      .catch((err) =>
+        console.warn(
+          '[orchestrator] workflow write failed:',
+          err instanceof Error ? err.message : err,
+        ),
+      )
+      .then(() => {}); // normalize to Promise<void>
+    wfQueue.set(runId, next);
+    // Best-effort cleanup: once the tail promise settles, remove the entry
+    // if it's still the tail. Prevents unbounded growth of the map.
+    next.finally(() => {
+      if (wfQueue.get(runId) === next) wfQueue.delete(runId);
+    });
   }
 
   /**
@@ -142,7 +170,7 @@ export function createOrchestrator({
         const now = Date.now();
         if (now - entry.lastFlushed > 500) {
           entry.lastFlushed = now;
-          wfSafe(workflow?.updateSpecialistContent({ runId, agentId, content }));
+          wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId, content }));
         }
         state.set(key, entry);
       },
@@ -150,7 +178,7 @@ export function createOrchestrator({
         const key = `${runId}:${agentId}`;
         const entry = state.get(key);
         if (!entry) return;
-        wfSafe(workflow?.updateSpecialistContent({ runId, agentId, content: entry.pending }));
+        wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId, content: entry.pending }));
         state.delete(key);
       },
     };
@@ -462,9 +490,9 @@ export function createOrchestrator({
       console.warn('[orchestrator] review failed, defaulting to approve:', err instanceof Error ? err.message : err);
     }
 
-    // Persist review verdict to workflow_runs — fire-and-forget
+    // Persist review verdict to workflow_runs — queued
     if (runId) {
-      wfSafe(workflow?.setReview({
+      wfSafe(runId, () => workflow?.setReview({
         runId,
         verdict: reviewResult.verdict,
         feedback: reviewResult.feedback,
@@ -525,11 +553,26 @@ export function createOrchestrator({
         yield { type: "status", content: `${leadName} is preparing your response...` };
         yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
-        const closingPrompt = `${directAnswerPrompt}\n\n## Brief Closing\nYour specialists just completed their work on the user's request. The specialist output is visible in chat bubbles above — the user can already see everything.\n\nWrite ONLY 1-2 sentences acknowledging the work is done and inviting the user to review it or request changes. Keep it warm and brief.\n\nDo NOT:\n- Repeat or summarize the task\n- Describe what each specialist did\n- List agent names or assignments\n- Re-introduce the task as if it hasn't started\n- Write more than 2 sentences`;
+        // Route through assembleSynthesisHandoff with briefMode=true. This
+        // gives the team lead the full specialist outputs + user message +
+        // conversation history + PCP + memory, but caps the response at
+        // 1-2 sentences. Keeps the ~95% output-token savings over full
+        // synthesis while giving the LLM enough context to write a grounded
+        // closing instead of hallucinating "I don't see any specialist work."
+        const closingMemoryBlock = await getAgentMemoryBlock('team_lead', teamLeadId);
+        const closingEnvelope = assembleSynthesisHandoff(
+          directAnswerPrompt,
+          userMessage,
+          history,
+          specialistOutputs,
+          allSections,
+          closingMemoryBlock,
+          true, // briefMode
+        );
         let closingContent = "";
         for await (const chunk of agentExecution.streamAgent(
-          { systemPrompt: closingPrompt },
-          [{ role: "user" as const, content: "The specialists have finished their work. Please give a brief closing." }],
+          { systemPrompt: closingEnvelope.systemPrompt },
+          closingEnvelope.messages,
         )) {
           if (chunk.type === "text") {
             yield { type: "text", content: chunk.content };
@@ -725,7 +768,7 @@ export function createOrchestrator({
 
     // Persist briefs + kickoff to the workflow run
     if (runId) {
-      wfSafe(workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: effectiveKickoff }));
+      wfSafe(runId, () => workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: effectiveKickoff }));
     }
 
     // Stream the team lead's kickoff message (work breakdown) before specialist execution
@@ -747,8 +790,8 @@ export function createOrchestrator({
 
     // Persist task status running + initial specialist output record
     if (runId) {
-      wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
-      wfSafe(workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
+      wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
+      wfSafe(runId, () => workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
     }
 
     let fullContent = "";
@@ -776,7 +819,7 @@ export function createOrchestrator({
         recordToolUse(agentToolCounts, chunk.toolName);
         yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
         if (runId) {
-          wfSafe(workflow?.addToolActivity({
+          wfSafe(runId, () => workflow?.addToolActivity({
             runId, agentId: agent.id,
             activity: { toolName: chunk.toolName, detail: "searching..." },
           }));
@@ -785,7 +828,7 @@ export function createOrchestrator({
         recordToolUse(agentToolCounts, chunk.name);
         yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
         if (runId) {
-          wfSafe(workflow?.addToolActivity({
+          wfSafe(runId, () => workflow?.addToolActivity({
             runId, agentId: agent.id,
             activity: { toolName: chunk.name, detail: "executing..." },
           }));
@@ -793,7 +836,7 @@ export function createOrchestrator({
       } else if (chunk.type === "source_url") {
         yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName };
         if (runId) {
-          wfSafe(workflow?.addSourceUrl({
+          wfSafe(runId, () => workflow?.addSourceUrl({
             runId, agentId: agent.id,
             source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
           }));
@@ -803,15 +846,15 @@ export function createOrchestrator({
 
     // If the specialist was truncated, append a note so the review step knows
     if (wasTruncated) {
-      fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+      fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
     }
 
     // Final content flush to the workflow run, then mark the specialist done
     if (runId) {
       debouncer.flush(runId, agent.id);
       // Force-flush the final content (in case truncation note was appended after last debounce)
-      wfSafe(workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
-      wfSafe(workflow?.markSpecialistDone({ runId, agentId: agent.id }));
+      wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
+      wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: agent.id }));
     }
 
     // Save specialist output to DB — fire-and-forget (doesn't block review step)
@@ -819,12 +862,13 @@ export function createOrchestrator({
       role: "assistant",
       agentId: agent.id,
       content: fullContent,
+      workflowRunId: runId ?? undefined,
     }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
     conversation.updateLastAgent(conversationId, agent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
     yield { type: "agent_done", agent: agent.name };
     yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
-    if (runId) wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
+    if (runId) wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
 
     // Team lead reviews and synthesizes — pass tool counts for evidence-based verdict
     const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent, archetype: agent.archetype ?? undefined }];
@@ -836,7 +880,7 @@ export function createOrchestrator({
     );
 
     // Finalize the workflow run — fire-and-forget
-    if (runId) wfSafe(workflow?.finalize({ runId, status: "done" }));
+    if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
   }
 
   async function* handleTeam(
@@ -936,7 +980,7 @@ export function createOrchestrator({
     }
     // Persist briefs + kickoff to the workflow run
     if (runId) {
-      wfSafe(workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: kickoff }));
+      wfSafe(runId, () => workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: kickoff }));
     }
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
     yield { type: "text", content: kickoff };
@@ -956,8 +1000,8 @@ export function createOrchestrator({
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
         yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
         if (runId) {
-          wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
-          wfSafe(workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
+          wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
+          wfSafe(runId, () => workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
         }
 
         // Find this specialist's brief (if decomposition succeeded)
@@ -1007,7 +1051,7 @@ export function createOrchestrator({
             recordToolUse(agentToolCounts, chunk.toolName);
             yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
             if (runId) {
-              wfSafe(workflow?.addToolActivity({
+              wfSafe(runId, () => workflow?.addToolActivity({
                 runId, agentId: agent.id,
                 activity: { toolName: chunk.toolName, detail: "searching..." },
               }));
@@ -1016,7 +1060,7 @@ export function createOrchestrator({
             recordToolUse(agentToolCounts, chunk.name);
             yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
             if (runId) {
-              wfSafe(workflow?.addToolActivity({
+              wfSafe(runId, () => workflow?.addToolActivity({
                 runId, agentId: agent.id,
                 activity: { toolName: chunk.name, detail: "executing..." },
               }));
@@ -1026,7 +1070,7 @@ export function createOrchestrator({
             // (they were only in handleSingleAgent and the parallel path). Keeping
             // parity with existing behavior — just persist to workflow if present.
             if (runId) {
-              wfSafe(workflow?.addSourceUrl({
+              wfSafe(runId, () => workflow?.addSourceUrl({
                 runId, agentId: agent.id,
                 source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
               }));
@@ -1037,23 +1081,24 @@ export function createOrchestrator({
         toolUsage.set(agent.id, agentToolCounts);
 
         if (wasTruncated) {
-          fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+          fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
         }
 
         if (runId) {
           debouncer.flush(runId, agent.id);
-          wfSafe(workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
-          wfSafe(workflow?.markSpecialistDone({ runId, agentId: agent.id }));
+          wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
+          wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: agent.id }));
         }
 
         yield { type: "agent_done", agent: agent.name };
         yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
-        if (runId) wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
+        if (runId) wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
 
         conversation.addMessage(conversationId, {
           role: "assistant",
           agentId: agent.id,
           content: fullContent,
+          workflowRunId: runId ?? undefined,
         }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
         outputs.push({
@@ -1073,7 +1118,7 @@ export function createOrchestrator({
         contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
         decomposition?.briefs, toolUsage, runId ?? undefined,
       );
-      if (runId) wfSafe(workflow?.finalize({ runId, status: "done" }));
+      if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
     } else {
       // ── Parallel path: independent specialists run simultaneously ──────────
       // Emit agent_start for all specialists upfront so bubbles appear immediately
@@ -1083,8 +1128,8 @@ export function createOrchestrator({
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
         yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
         if (runId) {
-          wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
-          wfSafe(workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
+          wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
+          wfSafe(runId, () => workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
         }
       }
 
@@ -1121,7 +1166,7 @@ export function createOrchestrator({
               recordToolUse(agentToolCounts, chunk.toolName);
               chunks.push({ type: "tool_activity", toolName: chunk.toolName, detail: "searching..." });
               if (runId) {
-                wfSafe(workflow?.addToolActivity({
+                wfSafe(runId, () => workflow?.addToolActivity({
                   runId, agentId: agent.id,
                   activity: { toolName: chunk.toolName, detail: "searching..." },
                 }));
@@ -1130,7 +1175,7 @@ export function createOrchestrator({
               recordToolUse(agentToolCounts, chunk.name);
               chunks.push({ type: "tool_activity", toolName: chunk.name, detail: "executing..." });
               if (runId) {
-                wfSafe(workflow?.addToolActivity({
+                wfSafe(runId, () => workflow?.addToolActivity({
                   runId, agentId: agent.id,
                   activity: { toolName: chunk.name, detail: "executing..." },
                 }));
@@ -1138,7 +1183,7 @@ export function createOrchestrator({
             } else if (chunk.type === "source_url") {
               chunks.push({ type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName });
               if (runId) {
-                wfSafe(workflow?.addSourceUrl({
+                wfSafe(runId, () => workflow?.addSourceUrl({
                   runId, agentId: agent.id,
                   source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
                 }));
@@ -1149,20 +1194,21 @@ export function createOrchestrator({
           }
 
           if (wasTruncated) {
-            fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+            fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
           }
 
           // Final flush + mark done for the workflow run
           if (runId) {
             debouncer.flush(runId, agent.id);
-            wfSafe(workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
-            wfSafe(workflow?.markSpecialistDone({ runId, agentId: agent.id }));
+            wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
+            wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: agent.id }));
           }
 
           conversation.addMessage(conversationId, {
             role: "assistant",
             agentId: agent.id,
             content: fullContent,
+            workflowRunId: runId ?? undefined,
           }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
           return { agent, fullContent, chunks, toolCounts: agentToolCounts };
@@ -1187,7 +1233,7 @@ export function createOrchestrator({
         }
         yield { type: "agent_done", agent: result.agent.name };
         yield { type: "task_status", agentId: result.agent.id, agentName: result.agent.name, status: "done" };
-        if (runId) wfSafe(workflow?.setTaskStatus({ runId, agentId: result.agent.id, status: "done" }));
+        if (runId) wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: result.agent.id, status: "done" }));
       }
 
       const lastAgent = specialists[specialists.length - 1];
@@ -1208,7 +1254,7 @@ export function createOrchestrator({
         contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
         decomposition?.briefs, toolUsage, runId ?? undefined,
       );
-      if (runId) wfSafe(workflow?.finalize({ runId, status: "done" }));
+      if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
     }
   }
 

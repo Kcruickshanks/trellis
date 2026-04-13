@@ -11,6 +11,14 @@ import type { ContextProfileModule, ContextSection, SectionKey, UpdateSource } f
 import type { SessionModule } from "../../session/types";
 import type { MemoryModule } from "../../memory/types";
 import type { ToolsModule, ResolvedTools } from "../../tools/types";
+import type {
+  WorkflowModule,
+  WorkflowRun,
+  WorkflowRunStatus,
+  ReviewVerdict,
+  SpecialistOutput,
+  TaskStatusMap,
+} from "../../workflow/types";
 
 /**
  * Creates a mock AgentExecutionModule for testing.
@@ -41,6 +49,7 @@ export function createMockConversation(): ConversationModule {
     agentId: string | null;
     role: string;
     content: string;
+    workflowRunId: string | null;
     createdAt: Date;
   }> = [];
   let lastAgentId: string | null = null;
@@ -69,6 +78,7 @@ export function createMockConversation(): ConversationModule {
         agentId: msg.agentId ?? null,
         role: msg.role,
         content: msg.content,
+        workflowRunId: msg.workflowRunId ?? null,
         createdAt: new Date(),
       });
       return { id };
@@ -184,6 +194,115 @@ export function createMockMemory(): MemoryModule {
     }),
     deleteMemory: async (_userId: string) => {},
     pinMemory: async (_userId: string) => {},
+  };
+}
+
+/** Creates a mock WorkflowModule that tracks run state in memory.
+ *  Mutation methods update an internal state object the same way the real
+ *  workflow module would update rows in Postgres — so tests can drain an
+ *  orchestrator dispatch and then call `getRunById` to assert the final
+ *  state (e.g. "all 3 specialists persisted with their content").
+ *
+ *  Note: this mock does NOT reproduce the real Postgres read-modify-write
+ *  race, because JS is single-threaded and in-memory mutations are atomic.
+ *  The real race only happens across network round-trips. These tests
+ *  verify FINAL STATE — they guarantee the orchestrator issues the
+ *  expected writes in the expected order for a consistent outcome. */
+export function createMockWorkflow(options?: { runId?: string }): WorkflowModule {
+  const runId = options?.runId ?? "run-test";
+
+  const state = {
+    briefs: [] as TaskBrief[],
+    kickoffMessage: null as string | null,
+    taskStatuses: {} as TaskStatusMap,
+    specialistOutputs: [] as SpecialistOutput[],
+    reviewVerdict: null as ReviewVerdict | null,
+    reviewFeedback: null as string | null,
+    status: "running" as WorkflowRunStatus,
+    endedAt: null as Date | null,
+  };
+
+  function snapshot(): WorkflowRun {
+    return {
+      id: runId,
+      userId: "user-test",
+      projectId: null,
+      conversationId: "conv-test",
+      sessionId: null,
+      messageId: null,
+      templateId: null,
+      triggerSource: "chat",
+      triggerMetadata: {},
+      userMessage: "",
+      kickoffMessage: state.kickoffMessage,
+      executionMode: "interactive",
+      status: state.status,
+      briefs: [...state.briefs],
+      taskStatuses: { ...state.taskStatuses },
+      specialistOutputs: state.specialistOutputs.map((o) => ({
+        ...o,
+        toolActivities: [...o.toolActivities],
+        sourceUrls: [...o.sourceUrls],
+      })),
+      reviewVerdict: state.reviewVerdict,
+      reviewFeedback: state.reviewFeedback,
+      startedAt: new Date(),
+      updatedAt: new Date(),
+      endedAt: state.endedAt,
+    };
+  }
+
+  return {
+    createRun: async () => snapshot(),
+    setBriefs: async (input) => {
+      state.briefs = input.briefs;
+      state.kickoffMessage = input.kickoffMessage;
+      for (const brief of input.briefs) {
+        state.taskStatuses[brief.agentId] = "pending";
+      }
+    },
+    setTaskStatus: async (input) => {
+      state.taskStatuses[input.agentId] = input.status;
+    },
+    appendSpecialistOutput: async (input) => {
+      state.specialistOutputs = [...state.specialistOutputs, input.output];
+    },
+    updateSpecialistContent: async (input) => {
+      state.specialistOutputs = state.specialistOutputs.map((o) =>
+        o.agentId === input.agentId ? { ...o, content: input.content } : o,
+      );
+    },
+    addToolActivity: async (input) => {
+      state.specialistOutputs = state.specialistOutputs.map((o) =>
+        o.agentId === input.agentId
+          ? { ...o, toolActivities: [...o.toolActivities, input.activity] }
+          : o,
+      );
+    },
+    addSourceUrl: async (input) => {
+      state.specialistOutputs = state.specialistOutputs.map((o) => {
+        if (o.agentId !== input.agentId) return o;
+        if (o.sourceUrls.some((s) => s.url === input.source.url)) return o;
+        return { ...o, sourceUrls: [...o.sourceUrls, input.source] };
+      });
+    },
+    markSpecialistDone: async (input) => {
+      state.specialistOutputs = state.specialistOutputs.map((o) =>
+        o.agentId === input.agentId ? { ...o, status: "done" as const } : o,
+      );
+    },
+    setReview: async (input) => {
+      state.reviewVerdict = input.verdict;
+      state.reviewFeedback = input.feedback ?? null;
+    },
+    finalize: async (input) => {
+      state.status = input.status;
+      state.endedAt = new Date();
+    },
+    getRunById: async ({ runId: queryId }) => (queryId === runId ? snapshot() : null),
+    getRunsByConversation: async () => [snapshot()],
+    getLatestForConversation: async () => snapshot(),
+    abandonStaleRunning: async () => 0,
   };
 }
 

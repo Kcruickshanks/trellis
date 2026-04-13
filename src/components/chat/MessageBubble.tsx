@@ -127,6 +127,11 @@ export interface MessageBubbleMsg {
   gapArchetype?: string;
   memoryType?: string;
   memoryId?: string;
+  /** When present, the "View in workspace" pill fetches this specific
+   *  workflow run and hydrates the panel with it. Undefined for legacy
+   *  messages predating the workflow_run_id migration — those fall back to
+   *  "open the panel and focus by agent name". */
+  workflowRunId?: string;
 }
 
 interface MessageBubbleProps {
@@ -161,6 +166,7 @@ function areEqual(prev: MessageBubbleProps, next: MessageBubbleProps): boolean {
     prev.msg.isWorkingActive === next.msg.isWorkingActive &&
     prev.msg.toolDisplay === next.msg.toolDisplay &&
     prev.msg.toolPriority === next.msg.toolPriority &&
+    prev.msg.workflowRunId === next.msg.workflowRunId &&
     prev.hasWorkflowRuns === next.hasWorkflowRuns &&
     prev.isLoading === next.isLoading
   );
@@ -297,14 +303,48 @@ function MessageBubbleInner({
     // old collapsed bubble. Legacy conversations (no runs) keep the old bubble
     // so users can still see the content.
     if (hasWorkflowRuns) {
-      const handlePillClick = () => {
+      const handlePillClick = async () => {
+        const targetRunId = msg.workflowRunId;
+
+        // If the message is linked to a specific run and it isn't already
+        // loaded in the panel, fetch and hydrate that run. Legacy messages
+        // (workflowRunId undefined) fall through to today's behavior: open
+        // the panel with whatever run is currently hydrated.
+        if (targetRunId && targetRunId !== usePanelStore.getState().activeRunId) {
+          try {
+            const res = await fetch(`/api/workflows/${targetRunId}`);
+            if (res.ok) {
+              const { run } = await res.json();
+              if (run) usePanelStore.getState().hydrateFromRun(run);
+            }
+          } catch (err) {
+            console.warn("[chat] workflow pill hydrate failed:", err);
+            // Fall through — user still sees whatever is currently hydrated
+          }
+        }
+
+        // Read store state after any hydrate so tab focus lands on the new run
         const store = usePanelStore.getState();
         store.openPanel();
         store.setPanelTab("specialist");
-        // If a tab matching this agent name exists in the current run, focus it
         const matching = store.specialistTabs.find((t) => t.agentName === msg.agent);
         if (matching) {
           store.setActiveSpecialistTab(matching.agentId);
+        } else if (msg.workflowRunId) {
+          // Belt-and-suspenders: if the hydrated run doesn't contain a tab
+          // matching this message's agent, log it. Historically this happened
+          // when concurrent workflow writes raced on the specialist_outputs
+          // jsonb column and dropped entries; that's fixed now, but if an
+          // agent gets renamed or a future regression reintroduces drops,
+          // this warning makes the mismatch visible in the browser console.
+          console.warn(
+            "[chat] pill click: no matching specialist tab for",
+            msg.agent,
+            "in run",
+            msg.workflowRunId,
+            "— available tabs:",
+            store.specialistTabs.map((t) => t.agentName),
+          );
         }
       };
 

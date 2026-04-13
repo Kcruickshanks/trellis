@@ -6,6 +6,7 @@ import { MessageInput } from "./MessageInput";
 import { MessageBubble, type MessageBubbleMsg } from "./MessageBubble";
 import { uuid } from "@/lib/uuid";
 import { usePanelStore } from "@/stores/panel-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 
 interface ApiMessage {
   id: string;
@@ -13,6 +14,7 @@ interface ApiMessage {
   content: string;
   agentName: string | null;
   agentRole: string | null;
+  workflowRunId: string | null;
   createdAt: string;
 }
 
@@ -22,7 +24,6 @@ type Message = MessageBubbleMsg;
 interface ChatPanelProps {
   conversationId: string | null;
   onConversationCreated: (id: string) => void;
-  projectId?: string;
 }
 
 /** Turn raw API/HTTP errors into friendly messages */
@@ -43,7 +44,7 @@ function friendlyError(error: unknown): string {
   return "Something went wrong. Try sending your message again.";
 }
 
-export function ChatPanel({ conversationId, onConversationCreated, projectId }: ChatPanelProps) {
+export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
@@ -139,6 +140,7 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
                 content: m.content,
                 agent: m.agentName ?? undefined,
                 agentRole: m.agentRole ?? undefined,
+                workflowRunId: m.workflowRunId ?? undefined,
               })),
           );
         }
@@ -301,7 +303,11 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
           body: JSON.stringify({
             message: content,
             conversationId: conversationId ?? undefined,
-            projectId: conversationId ? undefined : projectId,
+            // Read activeProjectId from the workspace store at send time — same
+            // pattern as executionMode below. Avoids a stale-closure bug where
+            // handleSend would capture the projectId value from first render and
+            // keep POSTing it even after the user switched projects.
+            projectId: conversationId ? undefined : (useWorkspaceStore.getState().activeProjectId ?? undefined),
             // Sprint 1.3: thread the user's chosen execution mode (auto vs interactive).
             // Server stores it but doesn't act on it yet — Sprint 4 (10a.4) adds the countdown gate.
             executionMode: usePanelStore.getState().executionMode,

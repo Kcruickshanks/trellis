@@ -8,6 +8,7 @@ import {
   createMockSession,
   createMockMemory,
   createMockTools,
+  createMockWorkflow,
   decompositionResult,
 } from "./helpers";
 import type { OrchestratorEvent } from "../types";
@@ -385,6 +386,174 @@ describe("orchestrator — message persistence", () => {
 
     const conv = await mockConversation.get("conv-1");
     expect(conv?.title).toBe("Hello world");
+  });
+
+  it("stamps specialist messages with the active workflow run id", async () => {
+    // When the workflow module is wired and a dispatch creates a run, the
+    // specialist's saved message must carry workflowRunId = the new run's id.
+    // This is what lets chat pills open the exact run that produced the
+    // clicked message instead of always the latest run.
+    const mockConversation = createMockConversation();
+    const mockWorkflow = createMockWorkflow({ runId: "run-fixture-1" });
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Proofread", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Looks good." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: mockConversation,
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    const messages = await mockConversation.getMessages("conv-1");
+    const specialistMsg = messages.find((m) => m.role === "assistant" && m.agentId === "reviewer");
+    expect(specialistMsg).toBeDefined();
+    expect(specialistMsg?.workflowRunId).toBe("run-fixture-1");
+
+    // Sanity: user + team-lead messages are NOT stamped (only specialist saves go through the stamped call sites)
+    const userMsg = messages.find((m) => m.role === "user");
+    expect(userMsg?.workflowRunId).toBeNull();
+  });
+
+  it("leaves workflowRunId null on specialist messages when no workflow module is wired", async () => {
+    // When the orchestrator is configured without a workflow module (e.g. a
+    // future non-chat adapter, or tests that don't care about persistence),
+    // dispatches still work but specialist messages are stored with
+    // workflowRunId = null. Pills fall back to today's "latest run" behavior.
+    const mockConversation = createMockConversation();
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Proofread", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Fine." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: mockConversation,
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      // no workflow: undefined
+    });
+    await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    const messages = await mockConversation.getMessages("conv-1");
+    const specialistMsg = messages.find((m) => m.role === "assistant" && m.agentId === "reviewer");
+    expect(specialistMsg).toBeDefined();
+    expect(specialistMsg?.workflowRunId).toBeNull();
+  });
+
+  it("persists all specialists to the workflow run on a team dispatch", async () => {
+    // Regression test for the workflow writes race. When multiple specialists
+    // run in a single dispatch, every specialist's appendSpecialistOutput +
+    // updateSpecialistContent + markSpecialistDone must complete without
+    // later writes overwriting earlier ones on the specialist_outputs jsonb
+    // column. If this test fails (e.g. the queue regresses and two async
+    // writes on the same runId lose data), the final specialistOutputs will
+    // be short by one or more entries — exactly the symptom Kyle saw where
+    // the second pill in the chat couldn't find its specialist tab.
+    const mockConversation = createMockConversation();
+    const mockWorkflow = createMockWorkflow({ runId: "run-fixture-team" });
+    let executeCallCount = 0;
+    let streamCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router, call 2 = decomposition, call 3 = review
+        if (executeCallCount === 1) return routerResult("team");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Facts", avoidance: "No writing" },
+            { agentId: "writer", agentName: "Morgan", task: "Write", focus: "Prose", avoidance: "No research" },
+            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        streamCallCount++;
+        if (streamCallCount === 1) yield { type: "text" as const, content: "Research findings" };
+        if (streamCallCount === 2) yield { type: "text" as const, content: "Written draft" };
+        if (streamCallCount === 3) yield { type: "text" as const, content: "Review notes" };
+        if (streamCallCount === 4) yield { type: "text" as const, content: "Brief closing" };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: mockConversation,
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage("Research squirrels and write a blog", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+
+    // Drain any pending workflow writes queued after handleMessage returned.
+    // wfSafe is fire-and-forget — handleMessage returns before the queued
+    // promise chain for this run finishes draining. A single macrotask tick
+    // (setTimeout 0) flushes all pending microtasks, which is enough for
+    // the fully-synchronous mock to settle.
+    await new Promise((r) => setTimeout(r, 0));
+
+    const run = await mockWorkflow.getRunById({ userId: TEST_USER_ID, runId: "run-fixture-team" });
+    expect(run).not.toBeNull();
+    expect(run?.specialistOutputs).toHaveLength(3);
+
+    const byId = new Map(run!.specialistOutputs.map((o) => [o.agentId, o]));
+    expect(byId.get("researcher")?.agentName).toBe("Riley");
+    expect(byId.get("researcher")?.content).toBe("Research findings");
+    expect(byId.get("researcher")?.status).toBe("done");
+    expect(byId.get("writer")?.agentName).toBe("Morgan");
+    expect(byId.get("writer")?.content).toBe("Written draft");
+    expect(byId.get("writer")?.status).toBe("done");
+    expect(byId.get("reviewer")?.agentName).toBe("Casey");
+    expect(byId.get("reviewer")?.content).toBe("Review notes");
+    expect(byId.get("reviewer")?.status).toBe("done");
+
+    // Also verify the specialist messages are stamped with the run id
+    const messages = await mockConversation.getMessages("conv-1");
+    const specialistMsgs = messages.filter((m) => m.role === "assistant" && m.agentId !== null);
+    // Three specialist messages, all stamped with the same run id
+    const stampedSpecialists = specialistMsgs.filter((m) => m.workflowRunId === "run-fixture-team");
+    expect(stampedSpecialists.length).toBeGreaterThanOrEqual(3);
   });
 });
 

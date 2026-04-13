@@ -4,7 +4,6 @@ import { Suspense, useState, useCallback, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { SidebarLayout } from "@/components/sidebar/SidebarLayout";
-import { useWorkspaceStore } from "@/stores/workspace-store";
 
 export default function ChatPage() {
   return (
@@ -25,7 +24,8 @@ export default function ChatPage() {
 function ChatContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
+  // ChatPanel reads activeProjectId directly from useWorkspaceStore at send time,
+  // so ChatContent doesn't need to subscribe to the store here.
 
   // Conversation ID from URL (?id=xxx) or from the ?conversation= param (returning from interview)
   const urlConvId = searchParams.get("id") ?? searchParams.get("conversation") ?? null;
@@ -88,7 +88,6 @@ function ChatContent() {
         <ChatPanel
           conversationId={conversationId}
           onConversationCreated={handleConversationCreated}
-          projectId={activeProjectId ?? undefined}
         />
       </div>
     </SidebarLayout>

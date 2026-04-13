@@ -4,6 +4,10 @@ export interface StoredMessage {
   agentId: string | null;
   role: string;
   content: string;
+  /** ID of the workflow run that produced this message, if any. Specialist
+   *  outputs dispatched inside a workflow carry this; user/team-lead messages
+   *  and legacy pre-migration messages are null. */
+  workflowRunId: string | null;
   createdAt: Date;
 }
 
@@ -11,6 +15,9 @@ export interface NewMessage {
   agentId?: string;
   role: "user" | "assistant";
   content: string;
+  /** Optional: stamp this message with the active workflow run ID.
+   *  Set by the orchestrator when saving specialist outputs during dispatch. */
+  workflowRunId?: string;
 }
 
 export interface ConversationSummary {

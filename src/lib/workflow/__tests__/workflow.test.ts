@@ -1,0 +1,260 @@
+import { describe, it, expect } from "vitest";
+import { createWorkflowModule } from "../index";
+import { createMockWorkflowDb, makeWorkflowRunRow } from "./helpers";
+import type { TaskBrief } from "../../orchestrator/types";
+
+const userId = "user-1";
+
+describe("createWorkflowModule", () => {
+  describe("createRun", () => {
+    it("creates a row with default trigger_source='chat' and returns a WorkflowRun", async () => {
+      const { db, rows } = createMockWorkflowDb();
+      const mod = createWorkflowModule(db);
+      const run = await mod.createRun({
+        userId,
+        projectId: "proj-1",
+        conversationId: "conv-1",
+        sessionId: "sess-1",
+        messageId: "msg-1",
+        userMessage: "Research squirrels",
+        executionMode: "interactive",
+      });
+
+      expect(run.userId).toBe(userId);
+      expect(run.conversationId).toBe("conv-1");
+      expect(run.userMessage).toBe("Research squirrels");
+      expect(run.triggerSource).toBe("chat");
+      expect(run.templateId).toBeNull();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].user_message).toBe("Research squirrels");
+      expect(rows[0].trigger_source).toBe("chat");
+    });
+
+    it("accepts non-chat trigger sources for forward compatibility", async () => {
+      const { db, rows } = createMockWorkflowDb();
+      const mod = createWorkflowModule(db);
+      await mod.createRun({
+        userId,
+        projectId: null,
+        conversationId: null, // scheduled runs have no conversation
+        sessionId: null,
+        messageId: null,
+        userMessage: "Daily summary",
+        executionMode: "auto",
+        triggerSource: "schedule",
+        triggerMetadata: { cron: "0 9 * * *" },
+        templateId: "tmpl-123",
+      });
+      expect(rows[0].trigger_source).toBe("schedule");
+      expect(rows[0].trigger_metadata).toEqual({ cron: "0 9 * * *" });
+      expect(rows[0].template_id).toBe("tmpl-123");
+      expect(rows[0].conversation_id).toBeNull();
+    });
+  });
+
+  describe("setBriefs", () => {
+    it("writes briefs and initializes task_statuses to 'pending' for each agent", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test" });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      const briefs: TaskBrief[] = [
+        { agentId: "a1", agentName: "Maya", task: "Research", focus: "F", avoidance: "A" },
+        { agentId: "a2", agentName: "Sam", task: "Write", focus: "F2", avoidance: "A2" },
+      ];
+      await mod.setBriefs({ runId: "run-test", briefs, kickoffMessage: "let's go" });
+
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect(row.briefs).toHaveLength(2);
+      expect(row.kickoff_message).toBe("let's go");
+      expect(row.task_statuses).toEqual({ a1: "pending", a2: "pending" });
+    });
+  });
+
+  describe("setTaskStatus", () => {
+    it("updates a single agent's status without disturbing others", async () => {
+      const initial = makeWorkflowRunRow({
+        id: "run-test",
+        task_statuses: { a1: "pending", a2: "pending" },
+      });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.setTaskStatus({ runId: "run-test", agentId: "a1", status: "running" });
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect(row.task_statuses).toEqual({ a1: "running", a2: "pending" });
+    });
+  });
+
+  describe("appendSpecialistOutput", () => {
+    it("appends a new output record to specialist_outputs", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test" });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.appendSpecialistOutput({
+        runId: "run-test",
+        output: {
+          agentId: "a1",
+          agentName: "Maya",
+          role: "Researcher",
+          archetype: "researcher",
+          type: "text",
+          content: "",
+          toolActivities: [],
+          sourceUrls: [],
+          status: "running",
+          startedAt: new Date().toISOString(),
+        },
+      });
+
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect(row.specialist_outputs).toHaveLength(1);
+      expect((row.specialist_outputs[0] as { agentName: string }).agentName).toBe("Maya");
+    });
+  });
+
+  describe("updateSpecialistContent", () => {
+    it("patches the matching specialist's content without touching others", async () => {
+      const initial = makeWorkflowRunRow({
+        id: "run-test",
+        specialist_outputs: [
+          { agentId: "a1", agentName: "Maya", content: "old", toolActivities: [], sourceUrls: [], status: "running", role: "Researcher", type: "text", startedAt: "x" },
+          { agentId: "a2", agentName: "Sam", content: "untouched", toolActivities: [], sourceUrls: [], status: "running", role: "Writer", type: "text", startedAt: "x" },
+        ],
+      });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.updateSpecialistContent({ runId: "run-test", agentId: "a1", content: "new" });
+      const row = rows.find((r) => r.id === "run-test")!;
+      const a1 = row.specialist_outputs.find((o) => (o as { agentId: string }).agentId === "a1") as { content: string };
+      const a2 = row.specialist_outputs.find((o) => (o as { agentId: string }).agentId === "a2") as { content: string };
+      expect(a1.content).toBe("new");
+      expect(a2.content).toBe("untouched");
+    });
+  });
+
+  describe("addSourceUrl", () => {
+    it("appends a source URL", async () => {
+      const initial = makeWorkflowRunRow({
+        id: "run-test",
+        specialist_outputs: [
+          { agentId: "a1", agentName: "Maya", content: "", toolActivities: [], sourceUrls: [], status: "running", role: "Researcher", type: "text", startedAt: "x" },
+        ],
+      });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.addSourceUrl({ runId: "run-test", agentId: "a1", source: { url: "https://x.com", title: "X" } });
+      const row = rows.find((r) => r.id === "run-test")!;
+      const a1 = row.specialist_outputs[0] as { sourceUrls: Array<{ url: string }> };
+      expect(a1.sourceUrls).toHaveLength(1);
+      expect(a1.sourceUrls[0].url).toBe("https://x.com");
+    });
+
+    it("de-dupes by URL", async () => {
+      const initial = makeWorkflowRunRow({
+        id: "run-test",
+        specialist_outputs: [
+          { agentId: "a1", agentName: "Maya", content: "", toolActivities: [], sourceUrls: [{ url: "https://x.com" }], status: "running", role: "Researcher", type: "text", startedAt: "x" },
+        ],
+      });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.addSourceUrl({ runId: "run-test", agentId: "a1", source: { url: "https://x.com" } });
+      const row = rows.find((r) => r.id === "run-test")!;
+      const a1 = row.specialist_outputs[0] as { sourceUrls: Array<{ url: string }> };
+      expect(a1.sourceUrls).toHaveLength(1);
+    });
+  });
+
+  describe("setReview + finalize", () => {
+    it("setReview writes verdict and feedback", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test" });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.setReview({ runId: "run-test", verdict: "approve", feedback: "looks good" });
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect(row.review_verdict).toBe("approve");
+      expect(row.review_feedback).toBe("looks good");
+    });
+
+    it("finalize sets status and ended_at", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test", status: "running", ended_at: null });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.finalize({ runId: "run-test", status: "done" });
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect(row.status).toBe("done");
+      expect(row.ended_at).not.toBeNull();
+    });
+  });
+
+  describe("getRunsByConversation", () => {
+    it("returns all runs for a conversation, scoped by user", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({ id: "r1", user_id: userId, conversation_id: "conv-1", started_at: "2026-04-13T10:00:00Z" }),
+        makeWorkflowRunRow({ id: "r2", user_id: userId, conversation_id: "conv-1", started_at: "2026-04-13T11:00:00Z" }),
+        makeWorkflowRunRow({ id: "r3", user_id: "other-user", conversation_id: "conv-1", started_at: "2026-04-13T12:00:00Z" }),
+        makeWorkflowRunRow({ id: "r4", user_id: userId, conversation_id: "conv-2", started_at: "2026-04-13T13:00:00Z" }),
+      ]);
+      const mod = createWorkflowModule(db);
+
+      const runs = await mod.getRunsByConversation({ userId, conversationId: "conv-1" });
+      // Should return r1 and r2 only (not r3 owned by other user, not r4 in different conv)
+      // Order is started_at DESC: r2, r1
+      expect(runs).toHaveLength(2);
+      expect(runs.map((r) => r.id)).toEqual(["r2", "r1"]);
+    });
+
+    it("returns an empty array when no runs match", async () => {
+      const { db } = createMockWorkflowDb([]);
+      const mod = createWorkflowModule(db);
+      const runs = await mod.getRunsByConversation({ userId, conversationId: "conv-1" });
+      expect(runs).toEqual([]);
+    });
+  });
+
+  describe("getRunById", () => {
+    it("returns the run when owned by the user", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({ id: "r1", user_id: userId }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getRunById({ userId, runId: "r1" });
+      expect(run?.id).toBe("r1");
+    });
+
+    it("returns null when the run belongs to a different user", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({ id: "r1", user_id: "other" }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getRunById({ userId, runId: "r1" });
+      expect(run).toBeNull();
+    });
+  });
+
+  describe("abandonStaleRunning", () => {
+    it("marks running runs older than threshold as abandoned", async () => {
+      const oldTime = new Date(Date.now() - 20 * 60 * 1000).toISOString(); // 20 min ago
+      const recentTime = new Date(Date.now() - 5 * 60 * 1000).toISOString(); // 5 min ago
+      const { db, rows } = createMockWorkflowDb([
+        makeWorkflowRunRow({ id: "stale", status: "running", updated_at: oldTime }),
+        makeWorkflowRunRow({ id: "fresh", status: "running", updated_at: recentTime }),
+        makeWorkflowRunRow({ id: "done", status: "done", updated_at: oldTime }),
+      ]);
+      const mod = createWorkflowModule(db);
+
+      const count = await mod.abandonStaleRunning({ olderThanMinutes: 10 });
+      expect(count).toBe(1);
+      expect(rows.find((r) => r.id === "stale")?.status).toBe("abandoned");
+      expect(rows.find((r) => r.id === "fresh")?.status).toBe("running");
+      expect(rows.find((r) => r.id === "done")?.status).toBe("done");
+    });
+  });
+});

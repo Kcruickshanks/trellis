@@ -1,8 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter, usePathname } from "next/navigation";
 import { toast } from "sonner";
 import { useWorkspaceStore } from "@/stores/workspace-store";
+import { usePanelStore } from "@/stores/panel-store";
 
 interface ProjectItem {
   id: string;
@@ -10,6 +12,8 @@ interface ProjectItem {
 }
 
 export function ProjectSwitcher() {
+  const router = useRouter();
+  const pathname = usePathname();
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const setActiveProject = useWorkspaceStore((s) => s.setActiveProject);
   const setDefaultProjectId = useWorkspaceStore((s) => s.setDefaultProjectId);
@@ -114,8 +118,20 @@ export function ProjectSwitcher() {
             <button
               key={p.id}
               onClick={() => {
+                const isSwitch = p.id !== activeProjectId;
                 setActiveProject(p.id, p.name);
                 setOpen(false);
+                // Sprint 2: when switching to a different project, clear the
+                // workspace panel state and navigate to a fresh /chat (clears
+                // the active conversation). Stay on /chat or /team — don't
+                // yank users from non-chat pages unnecessarily.
+                if (isSwitch) {
+                  usePanelStore.getState().clearTasks();
+                  if (pathname === "/chat") {
+                    router.push("/chat");
+                    toast.success(`Switched to "${p.name}"`);
+                  }
+                }
               }}
               className={`flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors ${
                 p.id === activeProjectId

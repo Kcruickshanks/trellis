@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { sessionModule } from "@/lib/modules";
+import { sessionModule, workflowModule } from "@/lib/modules";
 
 /**
  * GET /api/cron/session-cleanup
  *
- * Invoked by Vercel cron every 30 minutes.
- * Finds expired sessions and marks them completed.
+ * Invoked by Vercel cron every 30 minutes. Two responsibilities:
+ *   1. Mark expired sessions as completed.
+ *   2. Sprint 2: mark stale `running` workflow_runs as `abandoned` so the
+ *      workspace panel doesn't show ghost streaming indicators when a user
+ *      closed their browser tab mid-dispatch.
  *
  * Protected by CRON_SECRET header.
  */
@@ -31,5 +34,17 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  return NextResponse.json({ processed, total: expired.length });
+  // Sprint 2: sweep stale running workflow runs (10-minute threshold).
+  // Non-fatal: if it fails, we still report session results.
+  let abandonedRuns = 0;
+  try {
+    abandonedRuns = await workflowModule.abandonStaleRunning({ olderThanMinutes: 10 });
+  } catch (err) {
+    console.warn('[cron] abandonStaleRunning failed:', err instanceof Error ? err.message : err);
+  }
+
+  return NextResponse.json({
+    sessions: { processed, total: expired.length },
+    workflowRuns: { abandoned: abandonedRuns },
+  });
 }

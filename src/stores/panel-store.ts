@@ -42,6 +42,28 @@ export interface SpecialistTab {
   sourceUrls: SourceUrl[];
 }
 
+/**
+ * Sprint 2: Lightweight WorkflowRun shape for hydration. This mirrors the
+ * subset of the backend WorkflowRun the panel actually uses (briefs, statuses,
+ * specialist outputs). The frontend never imports backend types directly —
+ * the API serializes WorkflowRun to JSON and the panel re-shapes it here.
+ */
+export interface HydratableRun {
+  id: string;
+  briefs: TaskBriefInfo[];
+  taskStatuses: Record<string, TaskStatus>;
+  specialistOutputs: Array<{
+    agentId: string;
+    agentName: string;
+    role: string;
+    archetype?: string;
+    content: string;
+    status: "running" | "done";
+    toolActivities: ToolActivity[];
+    sourceUrls: SourceUrl[];
+  }>;
+}
+
 const PANEL_MIN_WIDTH = 280;
 const PANEL_MAX_WIDTH = 900;
 const PANEL_DEFAULT_WIDTH = 360;
@@ -55,6 +77,15 @@ interface PanelState {
   taskStatuses: Record<string, TaskStatus>;
   specialistTabs: SpecialistTab[];
   activeSpecialistTab: string | null;
+  /**
+   * Sprint 2: ID of the currently displayed workflow run. Set when:
+   *   1. The orchestrator emits `workflow_run_id` mid-stream (live request).
+   *   2. The user opens a conversation and we hydrate from the latest run.
+   *   3. The user clicks a "View in workspace" pill on an older message.
+   * Used by the chat bubble pill renderer to know which message corresponds
+   * to the run currently in the panel.
+   */
+  activeRunId: string | null;
 
   openPanel: () => void;
   closePanel: () => void;
@@ -65,6 +96,9 @@ interface PanelState {
   setBriefs: (briefs: TaskBriefInfo[]) => void;
   setTaskStatus: (agentId: string, status: TaskStatus) => void;
   clearTasks: () => void;
+  setActiveRunId: (runId: string | null) => void;
+  /** Sprint 2: rebuild the entire panel from a saved workflow run. */
+  hydrateFromRun: (run: HydratableRun) => void;
   addSpecialistTab: (tab: Omit<SpecialistTab, "content" | "status" | "toolActivities" | "sourceUrls">) => void;
   updateSpecialistTabContent: (agentId: string, content: string) => void;
   addToolActivity: (agentId: string, activity: ToolActivity) => void;
@@ -87,6 +121,7 @@ export const usePanelStore = create<PanelState>()(
       taskStatuses: {},
       specialistTabs: [],
       activeSpecialistTab: null,
+      activeRunId: null,
 
       openPanel: () => set({ panelOpen: true }),
       closePanel: () => set({ panelOpen: false }),
@@ -105,7 +140,33 @@ export const usePanelStore = create<PanelState>()(
           taskStatuses: { ...state.taskStatuses, [agentId]: status },
         })),
       clearTasks: () =>
-        set({ briefs: [], taskStatuses: {}, specialistTabs: [], activeSpecialistTab: null }),
+        set({
+          briefs: [],
+          taskStatuses: {},
+          specialistTabs: [],
+          activeSpecialistTab: null,
+          activeRunId: null,
+        }),
+      setActiveRunId: (runId) => set({ activeRunId: runId }),
+      hydrateFromRun: (run) =>
+        set({
+          activeRunId: run.id,
+          briefs: run.briefs,
+          taskStatuses: run.taskStatuses,
+          specialistTabs: run.specialistOutputs.map((o) => ({
+            agentId: o.agentId,
+            agentName: o.agentName,
+            role: o.role,
+            archetype: o.archetype,
+            content: o.content,
+            status: o.status,
+            toolActivities: o.toolActivities,
+            sourceUrls: o.sourceUrls,
+          })),
+          activeSpecialistTab: run.specialistOutputs[0]?.agentId ?? null,
+          // Auto-route to the most useful tab: specialist if any output exists, else tasks
+          panelTab: run.specialistOutputs.length > 0 ? "specialist" : "tasks",
+        }),
 
       // Specialist tab actions
       addSpecialistTab: (tab) =>

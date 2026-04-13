@@ -48,6 +48,13 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  /**
+   * Sprint 2: tracks whether the current conversation has any persisted
+   * workflow_runs rows. When true, MessageBubble renders specialist messages
+   * as "View in workspace" pills. When false (legacy), specialists keep the
+   * old collapsed-bubble layout so users can still see the content.
+   */
+  const [hasWorkflowRuns, setHasWorkflowRuns] = useState(false);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Track conversation IDs created by the current send to skip the loadMessages effect
@@ -100,6 +107,8 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
   useEffect(() => {
     if (!conversationId) {
       setMessages([]);
+      // Also clear any leftover workspace panel state when there's no active conversation
+      usePanelStore.getState().clearTasks();
       return;
     }
 
@@ -109,11 +118,18 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
       return;
     }
 
-    async function loadMessages() {
+    async function loadMessagesAndHydrateWorkflow() {
+      // Fetch messages and the conversation's workflow runs in parallel.
+      // Most-recent run hydrates the workspace panel; older runs are reachable
+      // via "View in workspace" pills on historical messages (Sprint 2.8).
       try {
-        const res = await fetch(`/api/conversations/${conversationId}/messages`);
-        if (res.ok) {
-          const data = await res.json();
+        const [messagesRes, workflowsRes] = await Promise.all([
+          fetch(`/api/conversations/${conversationId}/messages`),
+          fetch(`/api/workflows/conversation/${conversationId}`),
+        ]);
+
+        if (messagesRes.ok) {
+          const data = await messagesRes.json();
           setMessages(
             data.messages
               .filter((m: ApiMessage) => !(m.role === "user" && m.content.startsWith("[SYSTEM:")))
@@ -126,12 +142,37 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
               })),
           );
         }
+
+        // Hydrate workspace panel from the most recent workflow run, if any
+        const store = usePanelStore.getState();
+        if (workflowsRes.ok) {
+          const { runs } = await workflowsRes.json();
+          if (Array.isArray(runs) && runs.length > 0) {
+            // Most recent first (server orders by started_at DESC)
+            store.hydrateFromRun(runs[0]);
+            setHasWorkflowRuns(true);
+            // Auto-open the panel so the hydrated run is visible
+            if (runs[0].specialistOutputs?.length > 0) {
+              store.openPanel();
+            }
+          } else {
+            // No runs for this conversation — clear any leftover panel state
+            store.clearTasks();
+            setHasWorkflowRuns(false);
+          }
+        } else {
+          // Workflows endpoint failed — clear panel as a safety measure
+          store.clearTasks();
+          setHasWorkflowRuns(false);
+        }
       } catch {
         setMessages([]);
+        usePanelStore.getState().clearTasks();
+        setHasWorkflowRuns(false);
       }
     }
 
-    loadMessages();
+    loadMessagesAndHydrateWorkflow();
   }, [conversationId]);
 
   // Stable callback handlers for MessageBubble — defined once, never change
@@ -299,6 +340,14 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
               onConversationCreated(json.id as string);
             } else if (json.type === "session_id") {
               setActiveSessionId(json.id as string);
+            } else if (json.type === "workflow_run_id") {
+              // Sprint 2: orchestrator created a workflow_runs row — store the ID
+              // so the panel can correlate the live request with the persisted run.
+              usePanelStore.getState().setActiveRunId(json.runId as string);
+              // Live request created a run → this conversation now has runs.
+              // After the stream finishes, MessageBubble will use pills for any
+              // saved specialist messages from this dispatch.
+              setHasWorkflowRuns(true);
             } else if (json.type === "memory_saved") {
               setMessages((prev) => [
                 ...prev,
@@ -680,6 +729,7 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
                 isLoading={isLoading}
                 conversationId={conversationId}
                 messages={messages}
+                hasWorkflowRuns={hasWorkflowRuns}
                 onToggleCollapse={toggleCollapse}
                 onMemoryUndo={handleMemoryUndo}
                 onMemoryConfirm={handleMemoryConfirm}

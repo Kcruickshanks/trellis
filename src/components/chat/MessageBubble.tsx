@@ -4,6 +4,7 @@ import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import Markdown from "react-markdown";
 import { remarkPlugins, markdownComponents } from "./markdown-config";
+import { usePanelStore } from "@/stores/panel-store";
 
 const CREATE_AGENT_MARKER = "[CREATE_AGENT]";
 
@@ -134,6 +135,14 @@ interface MessageBubbleProps {
   isStreaming?: boolean;
   conversationId: string | null;
   messages: MessageBubbleMsg[];
+  /**
+   * Sprint 2: when true, this conversation has at least one persisted
+   * workflow_runs row, so specialist messages render as "View in workspace" pills
+   * instead of the old collapsed bubbles. When false (legacy conversations
+   * without runs), specialist messages keep the old collapsed bubble layout
+   * so users can still see the content.
+   */
+  hasWorkflowRuns?: boolean;
   onToggleCollapse: (id: string) => void;
   onMemoryUndo: (msgId: string, memoryId: string | undefined) => void;
   onMemoryConfirm: (msgId: string, memoryId: string | undefined) => void;
@@ -152,6 +161,7 @@ function areEqual(prev: MessageBubbleProps, next: MessageBubbleProps): boolean {
     prev.msg.isWorkingActive === next.msg.isWorkingActive &&
     prev.msg.toolDisplay === next.msg.toolDisplay &&
     prev.msg.toolPriority === next.msg.toolPriority &&
+    prev.hasWorkflowRuns === next.hasWorkflowRuns &&
     prev.isLoading === next.isLoading
   );
 }
@@ -187,6 +197,7 @@ function MessageBubbleInner({
   isLoading,
   conversationId,
   messages,
+  hasWorkflowRuns,
   onToggleCollapse,
   onMemoryUndo,
   onMemoryConfirm,
@@ -281,7 +292,47 @@ function MessageBubbleInner({
     msg.agentRole !== "Team Lead" &&
     msg.agentRole !== "Assistant"
   ) {
-    // Collapsible specialist agent bubble
+    // Sprint 2: when this conversation has workflow runs, render specialist
+    // messages as a compact pill that opens the workspace panel. Replaces the
+    // old collapsed bubble. Legacy conversations (no runs) keep the old bubble
+    // so users can still see the content.
+    if (hasWorkflowRuns) {
+      const handlePillClick = () => {
+        const store = usePanelStore.getState();
+        store.openPanel();
+        store.setPanelTab("specialist");
+        // If a tab matching this agent name exists in the current run, focus it
+        const matching = store.specialistTabs.find((t) => t.agentName === msg.agent);
+        if (matching) {
+          store.setActiveSpecialistTab(matching.agentId);
+        }
+      };
+
+      return (
+        <button
+          type="button"
+          onClick={handlePillClick}
+          className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-bg-surface
+                     border border-border-subtle text-xs text-text-secondary
+                     hover:bg-accent-soft/20 hover:text-text-primary hover:border-accent-soft
+                     transition-colors group"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+          aria-label={`View ${msg.agent}'s work in workspace panel`}
+        >
+          <span className="text-[11px]">📋</span>
+          <span>
+            View <span className="font-medium text-text-primary">{msg.agent}</span>
+            {msg.agentRole && <span className="text-text-secondary/70">{` · ${msg.agentRole}`}</span>}
+            <span className="ml-0.5">&apos;s work</span>
+          </span>
+          <span className="text-text-secondary/60 group-hover:text-accent-primary group-hover:translate-x-0.5 transition-transform">
+            →
+          </span>
+        </button>
+      );
+    }
+
+    // Legacy fallback: collapsible specialist agent bubble (pre-Sprint 2 conversations)
     return (
       <div className="space-y-1">
         <button

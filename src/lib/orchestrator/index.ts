@@ -16,6 +16,7 @@ import type { ConversationModule } from "../conversation/types";
 import type { ContextProfileModule, ContextSection } from "../context-profile/types";
 import type { SessionModule } from "../session/types";
 import type { MemoryModule } from "../memory/types";
+import type { WorkflowModule, SpecialistOutput } from "../workflow/types";
 import { createRouter } from "./router";
 import {
   assembleAgentHandoff,
@@ -47,6 +48,13 @@ interface OrchestratorDeps {
   session: SessionModule;
   memory: MemoryModule;
   tools: ToolsModule;
+  /**
+   * Optional workflow persistence module. When present, every team or single-agent
+   * dispatch creates a workflow_runs row and mirrors SSE events into jsonb columns,
+   * so the workspace panel can re-hydrate on conversation re-open. Optional so
+   * orchestrator tests don't have to mock it — production wiring always provides it.
+   */
+  workflow?: WorkflowModule;
 }
 
 export function createOrchestrator({
@@ -58,6 +66,7 @@ export function createOrchestrator({
   session,
   memory,
   tools,
+  workflow,
 }: OrchestratorDeps): OrchestratorModule {
   const router = createRouter(agentExecution, team);
 
@@ -103,6 +112,66 @@ export function createOrchestrator({
   /** Shared state for tracking if the last stream was truncated */
   let lastStreamTruncated = false;
 
+  // ─── Workflow persistence helpers (Sprint 2) ────────────────────────────────
+  //
+  // Every specialist dispatch (handleSingleAgent, handleTeam) creates a
+  // workflow_runs row and mirrors SSE events into jsonb columns. All writes are
+  // fire-and-forget — we never block the SSE stream on a DB round-trip. If the
+  // workflow module is not wired (e.g., in unit tests), these helpers no-op.
+
+  /** Fire-and-forget workflow write — logs failures but never blocks. */
+  function wfSafe(promise: Promise<unknown> | undefined): void {
+    if (!promise) return;
+    promise.catch((err: unknown) =>
+      console.warn('[orchestrator] workflow write failed:', err instanceof Error ? err.message : err),
+    );
+  }
+
+  /**
+   * Create a per-dispatch content debouncer. Each dispatch builds one of these
+   * to coalesce specialist content updates to ~2/sec/agent instead of on every
+   * text chunk, since the jsonb read-modify-write is expensive.
+   */
+  function createContentDebouncer() {
+    const state = new Map<string, { lastFlushed: number; pending: string }>();
+    return {
+      update(runId: string, agentId: string, content: string) {
+        const key = `${runId}:${agentId}`;
+        const entry = state.get(key) ?? { lastFlushed: 0, pending: content };
+        entry.pending = content;
+        const now = Date.now();
+        if (now - entry.lastFlushed > 500) {
+          entry.lastFlushed = now;
+          wfSafe(workflow?.updateSpecialistContent({ runId, agentId, content }));
+        }
+        state.set(key, entry);
+      },
+      flush(runId: string, agentId: string) {
+        const key = `${runId}:${agentId}`;
+        const entry = state.get(key);
+        if (!entry) return;
+        wfSafe(workflow?.updateSpecialistContent({ runId, agentId, content: entry.pending }));
+        state.delete(key);
+      },
+    };
+  }
+
+  /** Build a fresh SpecialistOutput record for when an agent starts streaming. */
+  function buildSpecialistOutput(agent: AgentTemplate): SpecialistOutput {
+    return {
+      agentId: agent.id,
+      agentName: agent.name,
+      role: agent.role,
+      archetype: agent.archetype ?? undefined,
+      type: "text",
+      content: "",
+      toolActivities: [],
+      sourceUrls: [],
+      status: "running",
+      startedAt: new Date().toISOString(),
+    };
+  }
+
   async function* handleMessage(
     message: string,
     conversationId: string,
@@ -139,8 +208,9 @@ export function createOrchestrator({
       .filter((m) => !(m.role === "user" && m.content.startsWith("[SYSTEM:")))
       .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
 
-    // Save user message to DB
-    await conversation.addMessage(conversationId, { role: "user", content: message });
+    // Save user message to DB and capture its ID for workflow_runs.message_id
+    const savedUserMessage = await conversation.addMessage(conversationId, { role: "user", content: message });
+    const userMessageId = savedUserMessage?.id ?? null;
 
     // Set title on first message (truncated to 50 chars) — fire-and-forget
     if (storedMessages.length === 0) {
@@ -183,9 +253,17 @@ export function createOrchestrator({
       if (decision.intent === "direct") {
         yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock, decision.missingRole);
       } else if (decision.intent === "single_agent") {
-        yield* handleSingleAgent(decision.agentId, message, history, conversationId, baseSections, allSections, userId, sessionId, getAgentMemoryBlock);
+        yield* handleSingleAgent(
+          decision.agentId, message, history, conversationId,
+          baseSections, allSections, userId, sessionId, getAgentMemoryBlock,
+          { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
+        );
       } else {
-        yield* handleTeam(message, history, conversationId, baseSections, allSections, userId, sessionId, getAgentMemoryBlock);
+        yield* handleTeam(
+          message, history, conversationId,
+          baseSections, allSections, userId, sessionId, getAgentMemoryBlock,
+          { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
+        );
       }
     } catch (error) {
       console.error("[orchestrator] handleMessage error:", error);
@@ -344,6 +422,7 @@ export function createOrchestrator({
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
     briefs?: TaskBrief[],
     toolUsage?: Map<string, ToolCounts>,
+    runId?: string,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
@@ -381,6 +460,15 @@ export function createOrchestrator({
       reviewResult = parseReviewToolCall(reviewResponse.toolCalls?.[0]);
     } catch (err) {
       console.warn('[orchestrator] review failed, defaulting to approve:', err instanceof Error ? err.message : err);
+    }
+
+    // Persist review verdict to workflow_runs — fire-and-forget
+    if (runId) {
+      wfSafe(workflow?.setReview({
+        runId,
+        verdict: reviewResult.verdict,
+        feedback: reviewResult.feedback,
+      }));
     }
 
     // ── Process extracted memories (R1+R2) ────────────────────────────────
@@ -558,6 +646,11 @@ export function createOrchestrator({
     userId: string,
     sessionId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    wfOpts?: {
+      projectId: string | null;
+      messageId: string | null;
+      executionMode: "auto" | "interactive";
+    },
   ): AsyncIterable<OrchestratorEvent> {
     // Find the specialist. Fallback to first non-team-lead specialist, NOT the team lead.
     const specialists = team.agents.filter((a) => !a.isTeamLead);
@@ -573,6 +666,30 @@ export function createOrchestrator({
     }
     const memoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
 
+    // ─── Sprint 2: create workflow run BEFORE decomposition ───────────────────
+    // Use the message as the initial `user_message` column. Briefs + kickoff will
+    // be patched in after decomposition completes.
+    let runId: string | null = null;
+    if (workflow && wfOpts) {
+      try {
+        const run = await workflow.createRun({
+          userId,
+          projectId: wfOpts.projectId,
+          conversationId,
+          sessionId,
+          messageId: wfOpts.messageId,
+          userMessage: message,
+          executionMode: wfOpts.executionMode,
+          triggerSource: "chat",
+        });
+        runId = run.id;
+        yield { type: "workflow_run_id", runId };
+      } catch (err) {
+        console.warn('[orchestrator] workflow createRun failed (continuing without persistence):', err instanceof Error ? err.message : err);
+      }
+    }
+    const debouncer = createContentDebouncer();
+
     // Decompose the request into a scoped brief for this specialist
     const decomposition = await decomposeTask(message, history, [agent], memoryBlock, false, sessionId);
     const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
@@ -583,12 +700,16 @@ export function createOrchestrator({
     const agentMeta: Record<string, { archetype?: string; role?: string }> = {
       [agent.id]: { archetype: agent.archetype ?? undefined, role: agent.role },
     };
+    let effectiveBriefs: TaskBrief[];
+    let effectiveKickoff: string;
     if (decomposition) {
+      effectiveBriefs = decomposition.briefs;
+      effectiveKickoff = decomposition.kickoffMessage;
       yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
     } else {
       // Synthesize a minimal brief from agent metadata so the panel still gets task cards
       const truncated = message.slice(0, 120) + (message.length > 120 ? "…" : "");
-      const fallbackBriefs: TaskBrief[] = [
+      effectiveBriefs = [
         {
           agentId: agent.id,
           agentName: agent.name,
@@ -597,9 +718,14 @@ export function createOrchestrator({
           avoidance: "",
         },
       ];
-      const fallbackKickoff = `${agent.name} is on it.`;
+      effectiveKickoff = `${agent.name} is on it.`;
       console.warn(`[orchestrator] single_agent decomposition fallback — synthetic brief emitted for ${agent.name}`);
-      yield { type: "decomposition", briefs: fallbackBriefs, kickoffMessage: fallbackKickoff, agentMeta };
+      yield { type: "decomposition", briefs: effectiveBriefs, kickoffMessage: effectiveKickoff, agentMeta };
+    }
+
+    // Persist briefs + kickoff to the workflow run
+    if (runId) {
+      wfSafe(workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: effectiveKickoff }));
     }
 
     // Stream the team lead's kickoff message (work breakdown) before specialist execution
@@ -619,6 +745,12 @@ export function createOrchestrator({
     yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
     yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
 
+    // Persist task status running + initial specialist output record
+    if (runId) {
+      wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
+      wfSafe(workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
+    }
+
     let fullContent = "";
     let wasTruncated = false;
     const agentToolCounts = createToolCounts();
@@ -634,6 +766,8 @@ export function createOrchestrator({
       if (chunk.type === "text") {
         yield { type: "text", content: chunk.content };
         fullContent += chunk.content;
+        // Debounced content write — ~2/sec/agent instead of every chunk
+        if (runId) debouncer.update(runId, agent.id, fullContent);
       } else if (chunk.type === "truncated") {
         wasTruncated = true;
       } else if (chunk.type === "usage") {
@@ -641,17 +775,43 @@ export function createOrchestrator({
       } else if (chunk.type === "server_tool_start") {
         recordToolUse(agentToolCounts, chunk.toolName);
         yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
+        if (runId) {
+          wfSafe(workflow?.addToolActivity({
+            runId, agentId: agent.id,
+            activity: { toolName: chunk.toolName, detail: "searching..." },
+          }));
+        }
       } else if (chunk.type === "tool_call") {
         recordToolUse(agentToolCounts, chunk.name);
         yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
+        if (runId) {
+          wfSafe(workflow?.addToolActivity({
+            runId, agentId: agent.id,
+            activity: { toolName: chunk.name, detail: "executing..." },
+          }));
+        }
       } else if (chunk.type === "source_url") {
         yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName };
+        if (runId) {
+          wfSafe(workflow?.addSourceUrl({
+            runId, agentId: agent.id,
+            source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+          }));
+        }
       }
     }
 
     // If the specialist was truncated, append a note so the review step knows
     if (wasTruncated) {
       fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+    }
+
+    // Final content flush to the workflow run, then mark the specialist done
+    if (runId) {
+      debouncer.flush(runId, agent.id);
+      // Force-flush the final content (in case truncation note was appended after last debounce)
+      wfSafe(workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
+      wfSafe(workflow?.markSpecialistDone({ runId, agentId: agent.id }));
     }
 
     // Save specialist output to DB — fire-and-forget (doesn't block review step)
@@ -664,11 +824,19 @@ export function createOrchestrator({
 
     yield { type: "agent_done", agent: agent.name };
     yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
+    if (runId) wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
 
     // Team lead reviews and synthesizes — pass tool counts for evidence-based verdict
     const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent, archetype: agent.archetype ?? undefined }];
     const toolUsage = new Map<string, ToolCounts>([[agent.id, agentToolCounts]]);
-    yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock, decomposition?.briefs, toolUsage);
+    yield* reviewAndSynthesize(
+      message, history, outputs, conversationId,
+      contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
+      decomposition?.briefs, toolUsage, runId ?? undefined,
+    );
+
+    // Finalize the workflow run — fire-and-forget
+    if (runId) wfSafe(workflow?.finalize({ runId, status: "done" }));
   }
 
   async function* handleTeam(
@@ -680,13 +848,22 @@ export function createOrchestrator({
     userId: string,
     sessionId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    wfOpts?: {
+      projectId: string | null;
+      messageId: string | null;
+      executionMode: "auto" | "interactive";
+    },
   ): AsyncIterable<OrchestratorEvent> {
     // Only run specialist agents — the team lead is the orchestrator, not a worker
     const specialists = team.agents.filter((a) => !a.isTeamLead);
 
     // If only 1 specialist, fall through to single agent instead of a "team" run
     if (specialists.length <= 1 && specialists[0]) {
-      yield* handleSingleAgent(specialists[0].id, message, history, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock);
+      yield* handleSingleAgent(
+        specialists[0].id, message, history, conversationId,
+        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
+        wfOpts,
+      );
       return;
     }
 
@@ -695,6 +872,28 @@ export function createOrchestrator({
     const hasResearcher = specialists.some((a) => a.archetype === "researcher");
     const hasWriter = specialists.some((a) => a.archetype === "writer" || a.archetype === "communicator");
     const needsSequential = hasResearcher && hasWriter;
+
+    // ─── Sprint 2: create workflow run BEFORE decomposition ─────────────────
+    let runId: string | null = null;
+    if (workflow && wfOpts) {
+      try {
+        const run = await workflow.createRun({
+          userId,
+          projectId: wfOpts.projectId,
+          conversationId,
+          sessionId,
+          messageId: wfOpts.messageId,
+          userMessage: message,
+          executionMode: wfOpts.executionMode,
+          triggerSource: "chat",
+        });
+        runId = run.id;
+        yield { type: "workflow_run_id", runId };
+      } catch (err) {
+        console.warn('[orchestrator] workflow createRun failed (continuing without persistence):', err instanceof Error ? err.message : err);
+      }
+    }
+    const debouncer = createContentDebouncer();
 
     // ── Task decomposition — team lead writes scoped briefs before dispatch ──
     const teamLead = team.agents.find((a) => a.isTeamLead);
@@ -718,12 +917,14 @@ export function createOrchestrator({
 
     // Emit decomposition event for workspace panel — ALWAYS, even on fallback,
     // so the panel never silently shows empty state while specialists run.
+    let effectiveBriefs: TaskBrief[];
     if (decomposition) {
+      effectiveBriefs = decomposition.briefs;
       yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
     } else {
       // Synthesize minimal briefs from agent metadata
       const truncated = message.slice(0, 120) + (message.length > 120 ? "…" : "");
-      const fallbackBriefs: TaskBrief[] = specialists.map((spec) => ({
+      effectiveBriefs = specialists.map((spec) => ({
         agentId: spec.id,
         agentName: spec.name,
         task: `${spec.role}: ${truncated}`,
@@ -731,7 +932,11 @@ export function createOrchestrator({
         avoidance: "",
       }));
       console.warn(`[orchestrator] team decomposition fallback — synthetic briefs emitted for ${specialists.length} specialists`);
-      yield { type: "decomposition", briefs: fallbackBriefs, kickoffMessage: kickoff, agentMeta };
+      yield { type: "decomposition", briefs: effectiveBriefs, kickoffMessage: kickoff, agentMeta };
+    }
+    // Persist briefs + kickoff to the workflow run
+    if (runId) {
+      wfSafe(workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: kickoff }));
     }
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
     yield { type: "text", content: kickoff };
@@ -750,6 +955,10 @@ export function createOrchestrator({
         yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running" };
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
         yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
+        if (runId) {
+          wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
+          wfSafe(workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
+        }
 
         // Find this specialist's brief (if decomposition succeeded)
         const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
@@ -789,6 +998,7 @@ export function createOrchestrator({
           if (chunk.type === "text") {
             yield { type: "text", content: chunk.content };
             fullContent += chunk.content;
+            if (runId) debouncer.update(runId, agent.id, fullContent);
           } else if (chunk.type === "truncated") {
             wasTruncated = true;
           } else if (chunk.type === "usage") {
@@ -796,9 +1006,31 @@ export function createOrchestrator({
           } else if (chunk.type === "server_tool_start") {
             recordToolUse(agentToolCounts, chunk.toolName);
             yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
+            if (runId) {
+              wfSafe(workflow?.addToolActivity({
+                runId, agentId: agent.id,
+                activity: { toolName: chunk.toolName, detail: "searching..." },
+              }));
+            }
           } else if (chunk.type === "tool_call") {
             recordToolUse(agentToolCounts, chunk.name);
             yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
+            if (runId) {
+              wfSafe(workflow?.addToolActivity({
+                runId, agentId: agent.id,
+                activity: { toolName: chunk.name, detail: "executing..." },
+              }));
+            }
+          } else if (chunk.type === "source_url") {
+            // Note: sequential path wasn't previously yielding source_url events
+            // (they were only in handleSingleAgent and the parallel path). Keeping
+            // parity with existing behavior — just persist to workflow if present.
+            if (runId) {
+              wfSafe(workflow?.addSourceUrl({
+                runId, agentId: agent.id,
+                source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+              }));
+            }
           }
         }
 
@@ -808,8 +1040,15 @@ export function createOrchestrator({
           fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
         }
 
+        if (runId) {
+          debouncer.flush(runId, agent.id);
+          wfSafe(workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
+          wfSafe(workflow?.markSpecialistDone({ runId, agentId: agent.id }));
+        }
+
         yield { type: "agent_done", agent: agent.name };
         yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
+        if (runId) wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
 
         conversation.addMessage(conversationId, {
           role: "assistant",
@@ -829,7 +1068,12 @@ export function createOrchestrator({
       }
 
       conversation.updateLastAgent(conversationId, lastAgent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock, decomposition?.briefs, toolUsage);
+      yield* reviewAndSynthesize(
+        message, history, outputs, conversationId,
+        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
+        decomposition?.briefs, toolUsage, runId ?? undefined,
+      );
+      if (runId) wfSafe(workflow?.finalize({ runId, status: "done" }));
     } else {
       // ── Parallel path: independent specialists run simultaneously ──────────
       // Emit agent_start for all specialists upfront so bubbles appear immediately
@@ -838,6 +1082,10 @@ export function createOrchestrator({
         const verb = ROLE_VERBS[agent.role] ?? "working";
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
         yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
+        if (runId) {
+          wfSafe(workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
+          wfSafe(workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
+        }
       }
 
       // Run all specialists in parallel — no agent sees another's output (priorOutputs: [])
@@ -866,16 +1114,35 @@ export function createOrchestrator({
             if (chunk.type === "text") {
               chunks.push({ type: "agent_text", agent: agent.name, content: chunk.content });
               fullContent += chunk.content;
+              if (runId) debouncer.update(runId, agent.id, fullContent);
             } else if (chunk.type === "truncated") {
               wasTruncated = true;
             } else if (chunk.type === "server_tool_start") {
               recordToolUse(agentToolCounts, chunk.toolName);
               chunks.push({ type: "tool_activity", toolName: chunk.toolName, detail: "searching..." });
+              if (runId) {
+                wfSafe(workflow?.addToolActivity({
+                  runId, agentId: agent.id,
+                  activity: { toolName: chunk.toolName, detail: "searching..." },
+                }));
+              }
             } else if (chunk.type === "tool_call") {
               recordToolUse(agentToolCounts, chunk.name);
               chunks.push({ type: "tool_activity", toolName: chunk.name, detail: "executing..." });
+              if (runId) {
+                wfSafe(workflow?.addToolActivity({
+                  runId, agentId: agent.id,
+                  activity: { toolName: chunk.name, detail: "executing..." },
+                }));
+              }
             } else if (chunk.type === "source_url") {
               chunks.push({ type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName });
+              if (runId) {
+                wfSafe(workflow?.addSourceUrl({
+                  runId, agentId: agent.id,
+                  source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+                }));
+              }
             } else if (chunk.type === "usage") {
               session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
             }
@@ -883,6 +1150,13 @@ export function createOrchestrator({
 
           if (wasTruncated) {
             fullContent += "\n\n[Note: This response was cut off due to length limits and is incomplete.]";
+          }
+
+          // Final flush + mark done for the workflow run
+          if (runId) {
+            debouncer.flush(runId, agent.id);
+            wfSafe(workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
+            wfSafe(workflow?.markSpecialistDone({ runId, agentId: agent.id }));
           }
 
           conversation.addMessage(conversationId, {
@@ -913,6 +1187,7 @@ export function createOrchestrator({
         }
         yield { type: "agent_done", agent: result.agent.name };
         yield { type: "task_status", agentId: result.agent.id, agentName: result.agent.name, status: "done" };
+        if (runId) wfSafe(workflow?.setTaskStatus({ runId, agentId: result.agent.id, status: "done" }));
       }
 
       const lastAgent = specialists[specialists.length - 1];
@@ -928,7 +1203,12 @@ export function createOrchestrator({
         archetype: r.agent.archetype ?? undefined,
       }));
 
-      yield* reviewAndSynthesize(message, history, outputs, conversationId, contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock, decomposition?.briefs, toolUsage);
+      yield* reviewAndSynthesize(
+        message, history, outputs, conversationId,
+        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
+        decomposition?.briefs, toolUsage, runId ?? undefined,
+      );
+      if (runId) wfSafe(workflow?.finalize({ runId, status: "done" }));
     }
   }
 

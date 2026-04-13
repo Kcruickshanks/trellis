@@ -100,6 +100,13 @@ export type OrchestratorEvent =
    */
   | { type: "gap_suggestion"; archetype: string }
   /**
+   * Emitted once per request, BEFORE decomposition, as soon as a workflow_runs row is
+   * created. Carries the UUID of the persisted run so the client can associate any
+   * subsequent interaction (e.g., "View in workspace" pill on older messages) back
+   * to the saved run. Sprint 2.
+   */
+  | { type: "workflow_run_id"; runId: string }
+  /**
    * Emitted once per request when decomposeTask() succeeds. Carries all specialist briefs
    * and the team lead's kickoff summary. The frontend uses this to populate the workspace
    * panel with task cards.

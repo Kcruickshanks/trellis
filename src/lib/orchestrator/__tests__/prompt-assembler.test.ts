@@ -13,7 +13,8 @@ import {
   buildMemoryBlock,
 } from "../prompt-assembler";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
-import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief } from "../types";
+import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts } from "../types";
+import { createToolCounts, recordToolUse } from "../types";
 import type { ContextSection } from "../../context-profile/types";
 import type { ScoredMemory } from "../../memory/types";
 import type { ToolCall } from "../../agent-execution/types";
@@ -739,5 +740,134 @@ describe("assembleReviewHandoff with briefs", () => {
     const userMsg = envelope.messages[envelope.messages.length - 1].content;
     expect(userMsg).toContain("Original User Request");
     expect(userMsg).toContain("Original user request");
+  });
+});
+
+describe("assembleReviewHandoff — research quality with tool usage", () => {
+  const researcher: AgentOutput = {
+    agentId: "r1",
+    agentName: "Maya",
+    role: "Researcher",
+    content: "Research findings about the topic.",
+    archetype: "researcher",
+  };
+
+  it("includes the research quality block when any specialist is a researcher", () => {
+    const envelope = assembleReviewHandoff("Indy", "Research X", [researcher]);
+    expect(envelope.systemPrompt).toContain("RESEARCH QUALITY CHECK");
+  });
+
+  it("does NOT include the hard 'lacks sources → revise' rule from the old prompt", () => {
+    const envelope = assembleReviewHandoff("Indy", "Research X", [researcher]);
+    // This was the phrase that caused over-correction when tools WERE used
+    // but the specialist synthesized findings without inline URLs.
+    expect(envelope.systemPrompt).not.toContain("cite specific sources (URLs");
+    expect(envelope.systemPrompt).not.toContain("If the output lacks sources or appears to be unsourced");
+  });
+
+  it("includes evidence-based rules that distinguish tool-use from citation format", () => {
+    const envelope = assembleReviewHandoff("Indy", "Research X", [researcher]);
+    // The rewritten prompt should tell the LLM to judge content, not format
+    expect(envelope.systemPrompt).toContain("Tool activity present + output reads researched");
+    expect(envelope.systemPrompt).toContain("NO tool activity + output makes factual claims");
+    expect(envelope.systemPrompt).toContain("Do NOT flag a specialist as unresearched just because the output doesn't list URLs");
+  });
+
+  it("reports tool activity counts when toolUsage is provided", () => {
+    const counts = createToolCounts();
+    recordToolUse(counts, "web_search_20260209");
+    recordToolUse(counts, "web_search_20260209");
+    recordToolUse(counts, "web_fetch_20260209");
+    const toolUsage = new Map<string, ToolCounts>([["r1", counts]]);
+
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Research X",
+      [researcher],
+      undefined,
+      undefined,
+      undefined,
+      toolUsage,
+    );
+    expect(envelope.systemPrompt).toContain("Maya: web_search×2, web_fetch×1");
+  });
+
+  it("reports NO tool activity when counts are all zero", () => {
+    const counts = createToolCounts();
+    const toolUsage = new Map<string, ToolCounts>([["r1", counts]]);
+
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Research X",
+      [researcher],
+      undefined,
+      undefined,
+      undefined,
+      toolUsage,
+    );
+    expect(envelope.systemPrompt).toContain("Maya: NO tool activity recorded");
+  });
+
+  it("reports 'tool activity unknown' when toolUsage map has no entry for the agent", () => {
+    const toolUsage = new Map<string, ToolCounts>();  // empty — no entry for r1
+
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Research X",
+      [researcher],
+      undefined,
+      undefined,
+      undefined,
+      toolUsage,
+    );
+    expect(envelope.systemPrompt).toContain("Maya: tool activity unknown");
+  });
+
+  it("does NOT include research quality block when no researcher is in the outputs", () => {
+    const writer: AgentOutput = {
+      agentId: "w1",
+      agentName: "Morgan",
+      role: "Writer",
+      content: "Written content.",
+      archetype: "writer",
+    };
+    const envelope = assembleReviewHandoff("Indy", "Write X", [writer]);
+    expect(envelope.systemPrompt).not.toContain("RESEARCH QUALITY CHECK");
+  });
+});
+
+describe("recordToolUse", () => {
+  it("buckets web_search tool names", () => {
+    const counts = createToolCounts();
+    recordToolUse(counts, "web_search_20260209");
+    recordToolUse(counts, "web_search");
+    expect(counts.web_search).toBe(2);
+    expect(counts.web_fetch).toBe(0);
+  });
+
+  it("buckets web_fetch tool names", () => {
+    const counts = createToolCounts();
+    recordToolUse(counts, "web_fetch_20260209");
+    expect(counts.web_fetch).toBe(1);
+  });
+
+  it("buckets exa tool names", () => {
+    const counts = createToolCounts();
+    recordToolUse(counts, "exa_search");
+    recordToolUse(counts, "exa_neural");
+    expect(counts.exa_search).toBe(2);
+  });
+
+  it("buckets unknown tool names as other", () => {
+    const counts = createToolCounts();
+    recordToolUse(counts, "custom_tool");
+    expect(counts.other).toBe(1);
+    expect(counts.web_search).toBe(0);
+  });
+
+  it("is case-insensitive", () => {
+    const counts = createToolCounts();
+    recordToolUse(counts, "WEB_SEARCH_20260209");
+    expect(counts.web_search).toBe(1);
   });
 });

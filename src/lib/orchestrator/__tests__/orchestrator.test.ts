@@ -246,6 +246,92 @@ describe("orchestrator — team intent", () => {
   });
 });
 
+describe("orchestrator — decomposition dark path fallback", () => {
+  it("emits a decomposition event with synthetic briefs when decomposeTask returns null (single_agent)", async () => {
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router → single_agent (Casey/reviewer)
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        // Call 2 = decomposition → return NO tool calls (simulates parser failure)
+        if (executeCallCount === 2) return { content: "", inputTokens: 10, outputTokens: 10, toolCalls: [] };
+        // Call 3 = review → approve
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Reviewed!" };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Proofread", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    // The decomposition event MUST still fire so the workspace panel gets briefs
+    const decompositionEvents = events.filter((e) => e.type === "decomposition");
+    expect(decompositionEvents).toHaveLength(1);
+    const decompEvent = decompositionEvents[0] as Extract<OrchestratorEvent, { type: "decomposition" }>;
+    expect(decompEvent.briefs).toHaveLength(1);
+    expect(decompEvent.briefs[0].agentName).toBe("Casey");
+    expect(decompEvent.briefs[0].task).toContain("Reviewer");
+    expect(decompEvent.briefs[0].task).toContain("Proofread");
+    expect(decompEvent.kickoffMessage).toContain("Casey");
+    expect(decompEvent.agentMeta).toBeDefined();
+  });
+
+  it("emits a decomposition event with synthetic briefs when decomposeTask returns null (team)", async () => {
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router → team
+        if (executeCallCount === 1) return routerResult("team");
+        // Call 2 = decomposition → return NO tool calls
+        if (executeCallCount === 2) return { content: "", inputTokens: 10, outputTokens: 10, toolCalls: [] };
+        // Call 3 = review → approve
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Output." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Write a blog about AI", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    const decompositionEvents = events.filter((e) => e.type === "decomposition");
+    expect(decompositionEvents).toHaveLength(1);
+    const decompEvent = decompositionEvents[0] as Extract<OrchestratorEvent, { type: "decomposition" }>;
+    // Content team has 3 specialists (Riley, Morgan, Casey) — fallback should produce 3 briefs
+    expect(decompEvent.briefs).toHaveLength(3);
+    expect(decompEvent.briefs.map((b) => b.agentName)).toEqual(["Riley", "Morgan", "Casey"]);
+    // Each fallback brief includes the role and a truncated user message
+    for (const brief of decompEvent.briefs) {
+      expect(brief.task).toContain("Write a blog about AI");
+      expect(brief.focus).toBe("See full conversation context");
+    }
+    expect(decompEvent.kickoffMessage).toBeTruthy();
+  });
+});
+
 describe("orchestrator — message persistence", () => {
   it("saves user and agent messages to the conversation module", async () => {
     const mockConversation = createMockConversation();

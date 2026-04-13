@@ -12,6 +12,12 @@ const BodySchema = z.object({
   message: z.string().min(1),
   conversationId: z.string().uuid().optional(),
   projectId: z.string().uuid().optional(),
+  /**
+   * How the workspace should execute specialists. "auto" dispatches immediately;
+   * "interactive" reserves room for the future countdown / hold flow (Sprint 4).
+   * Sprint 1 only wires the field — dispatch behavior is unchanged.
+   */
+  executionMode: z.enum(["auto", "interactive"]).optional().default("interactive"),
 });
 
 export async function POST(req: NextRequest) {
@@ -25,7 +31,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Message is required" }, { status: 400 });
   }
 
-  const { message, conversationId: providedConvId, projectId } = parsed.data;
+  const { message, conversationId: providedConvId, projectId, executionMode } = parsed.data;
 
   // Team and session are independent of each other — run in parallel
   const [team, activeSession] = await Promise.all([
@@ -60,7 +66,7 @@ export async function POST(req: NextRequest) {
         const sessionPayload = JSON.stringify({ type: "session_id", id: activeSession.id });
         controller.enqueue(encoder.encode(`data: ${sessionPayload}\n\n`));
 
-        for await (const event of orchestrator.handleMessage(message, conversationId, user.id, activeSession.id)) {
+        for await (const event of orchestrator.handleMessage(message, conversationId, user.id, activeSession.id, { executionMode })) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

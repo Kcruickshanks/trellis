@@ -261,6 +261,9 @@ export function ChatPanel({ conversationId, onConversationCreated, projectId }: 
             message: content,
             conversationId: conversationId ?? undefined,
             projectId: conversationId ? undefined : projectId,
+            // Sprint 1.3: thread the user's chosen execution mode (auto vs interactive).
+            // Server stores it but doesn't act on it yet — Sprint 4 (10a.4) adds the countdown gate.
+            executionMode: usePanelStore.getState().executionMode,
           }),
         });
 

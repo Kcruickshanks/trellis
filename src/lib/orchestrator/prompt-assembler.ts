@@ -1,4 +1,5 @@
-import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult } from "./types";
+import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts } from "./types";
+import { hasAnyToolUse } from "./types";
 import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
 import type { Tool, ToolCall } from "../agent-execution/types";
@@ -676,7 +677,8 @@ export function parseReviewToolCall(toolCall: ToolCall | undefined): ReviewResul
  * Build the review handoff: team lead evaluates specialist output quality.
  * Uses the submit_review tool for guaranteed structured output (no JSON parsing).
  *
- * Adds archetype-specific review criteria (e.g., research agents must cite sources).
+ * Adds archetype-specific review criteria (e.g., research agents should show tool activity
+ * and produce specific content, not vague synthesis).
  */
 export function assembleReviewHandoff(
   leadName: string,
@@ -685,9 +687,11 @@ export function assembleReviewHandoff(
   contextSections?: ContextSection[],
   history?: ChatMessage[],
   briefs?: TaskBrief[],
+  toolUsage?: Map<string, ToolCounts>,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
   // Check if any specialist is a researcher — triggers research-specific review criteria
-  const hasResearcher = specialistOutputs.some((o) => o.archetype === "researcher");
+  const researcherOutputs = specialistOutputs.filter((o) => o.archetype === "researcher");
+  const hasResearcher = researcherOutputs.length > 0;
 
   let systemPrompt = `You are ${leadName}, reviewing your team's work. You are talking about YOUR person — address them directly, never refer to them as "the user" in third person.
 
@@ -703,15 +707,34 @@ IMPORTANT: The specialist's full output is visible in the user's workspace panel
 Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.`;
 
   if (hasResearcher) {
+    // Build a per-researcher tool activity summary so the LLM can judge evidence-based, not format-based.
+    const toolSummaryLines = researcherOutputs.map((o) => {
+      const counts = toolUsage?.get(o.agentId);
+      if (!counts) return `- ${o.agentName}: tool activity unknown (no data passed)`;
+      if (!hasAnyToolUse(counts)) return `- ${o.agentName}: NO tool activity recorded`;
+      const parts: string[] = [];
+      if (counts.web_search > 0) parts.push(`web_search×${counts.web_search}`);
+      if (counts.web_fetch > 0) parts.push(`web_fetch×${counts.web_fetch}`);
+      if (counts.exa_search > 0) parts.push(`exa_search×${counts.exa_search}`);
+      if (counts.other > 0) parts.push(`other×${counts.other}`);
+      return `- ${o.agentName}: ${parts.join(", ")}`;
+    });
+
     systemPrompt += `
 
-RESEARCH QUALITY CHECK — apply these additional criteria to the researcher's output:
-- Did the specialist cite specific sources (URLs, titles, publication dates)?
-- Does the output read like it was actually researched (specific facts, sourced claims, current information) or like it was generated from general knowledge (vague, unsourced, potentially outdated)?
-- If the research involves identifying something (a species, company, law, product, person), did the specialist confirm the identity before diving into detail?
-- Did the specialist distinguish between confirmed findings and provisional claims?
+RESEARCH QUALITY CHECK — evidence-based, not citation-format-based.
 
-If the output lacks sources or appears to be unsourced general-knowledge synthesis rather than actual research, verdict should be "revise" with feedback directing the specialist to use their search tools and cite sources.`;
+Tool activity for this dispatch:
+${toolSummaryLines.join("\n")}
+
+Judge research quality on CONTENT, not citation format. Source URLs are tracked in the workspace panel — they do NOT need to appear inline in the specialist's prose. Apply these rules:
+
+1. **Tool activity present + output reads researched (specific facts, concrete findings, current information)** → APPROVE. Do not demand inline URLs.
+2. **Tool activity present + output is vague or unsupported** → REVISE with feedback asking the specialist to ground specific claims in the findings from their sources. Don't ask for citation format — ask for more specific content.
+3. **NO tool activity + output makes factual claims** → REVISE. Direct the specialist to actually use their search tools before answering. This is the only case where the hard "revise" rule applies.
+4. **NO tool activity + output is narrow/definitional** (e.g., a pure definition or opinion where search isn't needed) → APPROVE if accurate.
+
+Do NOT flag a specialist as unresearched just because the output doesn't list URLs in the prose. Judge the content.`;
   }
 
   if (contextSections && contextSections.length > 0) {

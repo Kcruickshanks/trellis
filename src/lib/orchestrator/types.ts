@@ -35,6 +35,35 @@ export interface AgentOutput {
   archetype?: string;
 }
 
+/**
+ * Tracks how many times each tool type was invoked for a single agent during a dispatch.
+ * Used by the review step to make evidence-based verdicts about research quality instead
+ * of requiring inline source citations in the specialist's prose.
+ */
+export interface ToolCounts {
+  web_search: number;
+  web_fetch: number;
+  exa_search: number;
+  other: number;
+}
+
+export function createToolCounts(): ToolCounts {
+  return { web_search: 0, web_fetch: 0, exa_search: 0, other: 0 };
+}
+
+/** Increment the appropriate counter based on a tool name from stream events. */
+export function recordToolUse(counts: ToolCounts, toolName: string): void {
+  const name = toolName.toLowerCase();
+  if (name.includes("web_search")) counts.web_search++;
+  else if (name.includes("web_fetch")) counts.web_fetch++;
+  else if (name.includes("exa")) counts.exa_search++;
+  else counts.other++;
+}
+
+export function hasAnyToolUse(counts: ToolCounts): boolean {
+  return counts.web_search > 0 || counts.web_fetch > 0 || counts.exa_search > 0 || counts.other > 0;
+}
+
 /** A scoped task brief for a single specialist */
 export interface TaskBrief {
   agentId: string;
@@ -84,6 +113,16 @@ export type OrchestratorEvent =
   | { type: "task_status"; agentId: string; agentName: string; status: "pending" | "running" | "done" | "skipped" | "cancelled" }
   | { type: "source_url"; url: string; title?: string; toolName?: string; agentId?: string };
 
+/** Optional execution-mode parameters threaded from the API adapter */
+export interface HandleMessageOptions {
+  /**
+   * "auto" dispatches specialists immediately. "interactive" reserves room for the
+   * future countdown / hold flow (Sprint 4). Defaults to "interactive" client-side.
+   * Sprint 1 only wires the field — dispatch behavior is unchanged.
+   */
+  executionMode?: "auto" | "interactive";
+}
+
 /** The orchestrator module interface */
 export interface OrchestratorModule {
   handleMessage: (
@@ -91,5 +130,6 @@ export interface OrchestratorModule {
     conversationId: string,
     userId: string,
     sessionId: string,
+    options?: HandleMessageOptions,
   ) => AsyncIterable<OrchestratorEvent>;
 }

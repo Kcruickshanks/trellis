@@ -1,4 +1,4 @@
-import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts } from "./types";
+import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts, PriorAgentWork } from "./types";
 import { hasAnyToolUse } from "./types";
 import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
@@ -221,6 +221,37 @@ export function assembleDirectHandoff(
 }
 
 /**
+ * Format a relative age for a prior-work header ("1h ago", "yesterday", "just now").
+ * Small wrapper over the same bucketing `formatAge` uses but worded for "ago".
+ */
+function formatRelativeAge(date: Date): string {
+  const ms = Date.now() - date.getTime();
+  const minutes = Math.floor(ms / (1000 * 60));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  const days = Math.floor(hours / 24);
+  if (days === 1) return "yesterday";
+  if (days < 7) return `${days} days ago`;
+  if (days < 30) return `${Math.floor(days / 7)} weeks ago`;
+  return `${Math.floor(days / 30)} months ago`;
+}
+
+/**
+ * Truncate a prior specialist output for injection into a follow-up handoff.
+ * Under the cap: returned as-is.
+ * Over the cap: first `maxChars - 200` chars + a visible marker pointing at the
+ * workspace panel. The 200-char headroom keeps the final string comfortably
+ * under `maxChars` even after the marker is appended.
+ */
+export function truncateForPriorWork(content: string, maxChars = 4000): string {
+  if (content.length <= maxChars) return content;
+  const head = content.slice(0, maxChars - 200);
+  return `${head}\n\n[…truncated — full version visible in the workspace panel]`;
+}
+
+/**
  * Build a handoff envelope for an agent call.
  *
  * First agent (no prior outputs): gets conversation history + user message.
@@ -237,6 +268,7 @@ export function assembleAgentHandoff(
   contextSections?: ContextSection[],
   memoryBlock?: string,
   brief?: TaskBrief,
+  priorWork?: PriorAgentWork,
 ): HandoffEnvelope {
   // R5: build base prompt, inject memory block, then PCP, then guardrail (must be last)
   let basePrompt = compileSystemPrompt(agent);
@@ -244,18 +276,27 @@ export function assembleAgentHandoff(
   if (contextSections && contextSections.length > 0) basePrompt += buildPcpBlock(contextSections);
   const systemPrompt = agent.isTeamLead ? basePrompt : basePrompt + SPECIALIST_GUARDRAIL;
 
+  // Build the optional "Your Most Recent Work in This Conversation" section.
+  // Only injected on fresh dispatches (priorOutputs empty): a pipeline continuation
+  // already carries the upstream agents' outputs via priorOutputs and doesn't need
+  // prior-run content on top of that.
+  const priorWorkSection = priorWork && priorOutputs.length === 0
+    ? `\n\n## Your Most Recent Work in This Conversation\n[From a run started ${formatRelativeAge(priorWork.runStartedAt)}]\n\n${truncateForPriorWork(priorWork.content)}\n\n---\nThis is your most recent output from earlier in this conversation. The user's new request may be a revision, continuation, or new task related to this prior work. Reference it only if relevant to the current task.`
+    : "";
+
   if (priorOutputs.length === 0) {
     // When a brief is present, the specialist gets ONLY the brief — no history.
     // The brief's relevantContext carries forward what matters.
     if (brief) {
+      const briefMessage = briefToUserMessage(brief) + priorWorkSection;
       return {
         systemPrompt,
-        messages: [{ role: 'user', content: briefToUserMessage(brief) }],
+        messages: [{ role: 'user', content: briefMessage }],
       };
     }
     return {
       systemPrompt,
-      messages: [...history, { role: "user", content: message }],
+      messages: [...history, { role: "user", content: message + priorWorkSection }],
     };
   }
 

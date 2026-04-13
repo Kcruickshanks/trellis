@@ -9,6 +9,7 @@ import type {
   DecompositionResult,
   ToolCounts,
   HandleMessageOptions,
+  PriorAgentWork,
 } from "./types";
 import { createToolCounts, recordToolUse } from "./types";
 import type { TeamTemplate } from "../shared-types/team";
@@ -215,12 +216,41 @@ export function createOrchestrator({
     // - baseSections: always injected into every agent (style + constraints)
     // - allSections: injected into the team lead (direct answers)
     // Phase 7 enhancement: filter allSections by agent.contextRequirements for specialists
-    const [conv, storedMessages, baseSections, allSections] = await Promise.all([
+    // Prior runs: read at handleMessage entry so follow-up dispatches ("revise this
+    // blog post") can carry the specialist's previous output forward into the new
+    // handoff. Fails gracefully to [] when the workflow module isn't wired (tests).
+    const [conv, storedMessages, baseSections, allSections, priorRuns] = await Promise.all([
       conversation.get(conversationId),
       conversation.getMessages(conversationId),
       contextProfile.getSections(userId, ['communication_style', 'preferences_and_constraints']),
       contextProfile.getAllSections(userId),
+      workflow
+        ? workflow
+            .getRunsByConversation({ userId, conversationId })
+            .catch(err => {
+              console.warn('[orchestrator] getRunsByConversation failed:', err?.message ?? err);
+              return [];
+            })
+        : Promise.resolve([]),
     ]);
+
+    // Collapse prior runs into a "most-recent output per agent" map. The workflow
+    // module orders runs newest-first, so the first entry we see per agentId is
+    // the freshest and subsequent duplicates are skipped. We filter on
+    // `status === "done"` because in-flight / empty outputs aren't useful here.
+    const priorWorkByAgent = new Map<string, PriorAgentWork>();
+    for (const run of priorRuns) {
+      for (const output of run.specialistOutputs) {
+        if (output.status !== "done" || !output.content) continue;
+        if (priorWorkByAgent.has(output.agentId)) continue;
+        priorWorkByAgent.set(output.agentId, {
+          agentName: output.agentName,
+          role: output.role,
+          content: output.content,
+          runStartedAt: new Date(run.startedAt),
+        });
+      }
+    }
 
     // Touch session to keep it alive
     session.touchSession(sessionId).catch(err => console.warn('[orchestrator]', err?.message ?? err));
@@ -279,17 +309,17 @@ export function createOrchestrator({
 
     try {
       if (decision.intent === "direct") {
-        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock, decision.missingRole);
+        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock, priorWorkByAgent, decision.missingRole);
       } else if (decision.intent === "single_agent") {
         yield* handleSingleAgent(
           decision.agentId, message, history, conversationId,
-          baseSections, allSections, userId, sessionId, getAgentMemoryBlock,
+          baseSections, allSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
           { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
         );
       } else {
         yield* handleTeam(
           message, history, conversationId,
-          baseSections, allSections, userId, sessionId, getAgentMemoryBlock,
+          baseSections, allSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
           { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
         );
       }
@@ -318,6 +348,7 @@ export function createOrchestrator({
     sessionId: string,
     userId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    priorWorkByAgent: Map<string, PriorAgentWork>,
     routerMissingRole?: string,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
@@ -363,7 +394,7 @@ export function createOrchestrator({
           if (targetAgent) {
             yield* handleSingleAgent(
               targetAgent.id, input.task, history, conversationId,
-              baseSections, contextSections, userId, sessionId, getAgentMemoryBlock,
+              baseSections, contextSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
             );
             return;
           }
@@ -689,6 +720,7 @@ export function createOrchestrator({
     userId: string,
     sessionId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    priorWorkByAgent: Map<string, PriorAgentWork>,
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
@@ -704,7 +736,7 @@ export function createOrchestrator({
     if (!agent) {
       // NOTE: When falling back to direct, we don't have baseSections available here.
       // Use allContextSections for both parameters as a fallback.
-      yield* handleDirect(message, history, conversationId, allContextSections, allContextSections, sessionId, userId, getAgentMemoryBlock);
+      yield* handleDirect(message, history, conversationId, allContextSections, allContextSections, sessionId, userId, getAgentMemoryBlock, priorWorkByAgent);
       return;
     }
     const memoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
@@ -779,7 +811,8 @@ export function createOrchestrator({
       yield { type: "agent_done", agent: leadName };
     }
 
-    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock, brief);
+    const priorWork = priorWorkByAgent.get(agent.id);
+    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock, brief, priorWork);
     const verb = ROLE_VERBS[agent.role] ?? "working";
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
     console.log(`[orchestrator] Agent "${agent.name}" (archetype: ${agent.archetype ?? "none"}) → ${agentResolved.tools.length} tools, executor: ${agentResolved.executor ? "yes" : "no"}`);
@@ -892,6 +925,7 @@ export function createOrchestrator({
     userId: string,
     sessionId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    priorWorkByAgent: Map<string, PriorAgentWork>,
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
@@ -905,7 +939,7 @@ export function createOrchestrator({
     if (specialists.length <= 1 && specialists[0]) {
       yield* handleSingleAgent(
         specialists[0].id, message, history, conversationId,
-        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
+        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
         wfOpts,
       );
       return;
@@ -1013,9 +1047,14 @@ export function createOrchestrator({
           ? `${message}\n\n[NOTE: You are the ${agent.role} in a team pipeline. Focus ONLY on your ${agent.role.toLowerCase()} work. Other specialists will handle the rest of the request — do not do their work for them.]`
           : message;
 
-        // Each agent receives the prior agents' outputs as context
+        // Each agent receives the prior agents' outputs as context.
+        // priorWork is only meaningful for the FIRST agent in a sequential pipeline
+        // (outputs is empty then); downstream agents already have outputs from the
+        // upstream specialists in this run, so assembleAgentHandoff will discard
+        // priorWork via the `priorOutputs.length === 0` guard.
         const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
-        const envelope = assembleAgentHandoff(agent, effectiveMessage, history, outputs, contextSections, agentMemoryBlock, brief);
+        const agentPriorWork = priorWorkByAgent.get(agent.id);
+        const envelope = assembleAgentHandoff(agent, effectiveMessage, history, outputs, contextSections, agentMemoryBlock, brief, agentPriorWork);
         const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
         // Downstream agents in a sequential pipeline (e.g., Writer after Researcher) don't get
@@ -1141,7 +1180,8 @@ export function createOrchestrator({
           const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
           const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
           const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
-          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, agentMemoryBlock, brief);
+          const agentPriorWork = priorWorkByAgent.get(agent.id);
+          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, agentMemoryBlock, brief, agentPriorWork);
           let fullContent = "";
           let wasTruncated = false;
           const chunks: OrchestratorEvent[] = [];

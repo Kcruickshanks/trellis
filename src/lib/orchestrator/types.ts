@@ -36,6 +36,19 @@ export interface AgentOutput {
 }
 
 /**
+ * A specialist's most-recent output from a prior run in the same conversation.
+ * Built from `workflow.getRunsByConversation` at the top of `handleMessage` and
+ * threaded into `assembleAgentHandoff` so follow-up dispatches like "revise this"
+ * actually carry the prior content into the specialist's user message.
+ */
+export interface PriorAgentWork {
+  agentName: string;
+  role: string;
+  content: string;
+  runStartedAt: Date;
+}
+
+/**
  * Tracks how many times each tool type was invoked for a single agent during a dispatch.
  * Used by the review step to make evidence-based verdicts about research quality instead
  * of requiring inline source citations in the specialist's prose.

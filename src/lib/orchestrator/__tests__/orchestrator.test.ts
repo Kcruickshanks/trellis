@@ -12,6 +12,7 @@ import {
   decompositionResult,
 } from "./helpers";
 import type { OrchestratorEvent } from "../types";
+import type { WorkflowRun, SpecialistOutput } from "../../workflow/types";
 
 const TEST_USER_ID = "user-test";
 const TEST_SESSION_ID = "session-test";
@@ -554,6 +555,231 @@ describe("orchestrator — message persistence", () => {
     // Three specialist messages, all stamped with the same run id
     const stampedSpecialists = specialistMsgs.filter((m) => m.workflowRunId === "run-fixture-team");
     expect(stampedSpecialists.length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("orchestrator — prior specialist work threading", () => {
+  // The business problem: when Kyle says "Casey, revise this to be less AI-sounding"
+  // after a previous Casey dispatch in the same conversation, Casey must actually
+  // receive her prior blog post content in the handoff instead of running blind.
+  // The test asserts that the specialist's final streamAgent call includes the
+  // "Your Most Recent Work in This Conversation" section and the prior content.
+
+  /** Build a fake SpecialistOutput for prior-run fixtures */
+  function priorOutput(overrides: Partial<SpecialistOutput> & { agentId: string }): SpecialistOutput {
+    return {
+      agentId: overrides.agentId,
+      agentName: overrides.agentName ?? "Casey",
+      role: overrides.role ?? "Reviewer",
+      archetype: overrides.archetype,
+      type: "text" as const,
+      content: overrides.content ?? "Earlier output placeholder",
+      toolActivities: [],
+      sourceUrls: [],
+      status: overrides.status ?? "done",
+      startedAt: overrides.startedAt ?? new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+      endedAt: overrides.endedAt,
+    };
+  }
+
+  /** Build a fake WorkflowRun for prior-run fixtures */
+  function priorRun(overrides: {
+    id: string;
+    specialistOutputs: SpecialistOutput[];
+    startedAt?: Date;
+  }): WorkflowRun {
+    return {
+      id: overrides.id,
+      userId: TEST_USER_ID,
+      projectId: null,
+      conversationId: "conv-1",
+      sessionId: null,
+      messageId: null,
+      templateId: null,
+      triggerSource: "chat",
+      triggerMetadata: {},
+      userMessage: "prior request",
+      kickoffMessage: null,
+      executionMode: "interactive",
+      status: "done",
+      briefs: [],
+      taskStatuses: {},
+      specialistOutputs: overrides.specialistOutputs,
+      reviewVerdict: "approve",
+      reviewFeedback: null,
+      startedAt: overrides.startedAt ?? new Date(Date.now() - 15 * 60 * 1000),
+      updatedAt: new Date(),
+      endedAt: new Date(),
+    };
+  }
+
+  it("injects Casey's prior blog post into her next single-agent dispatch", async () => {
+    const capturedSpecialistMessages: string[] = [];
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = router → single_agent (Casey), call 2 = decomposition, call 3 = review
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Revise the earlier blog post", focus: "Less AI-sounding", avoidance: "Do not restart from scratch" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        // Capture the last user message on each streamAgent call. For this single-agent
+        // path the first call is the specialist dispatch, which is what we care about.
+        capturedSpecialistMessages.push(messages[messages.length - 1]?.content ?? "");
+        yield { type: "text" as const, content: "Revised." };
+      },
+    });
+
+    const priorCaseyOutput = priorOutput({
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+      content: "Original blog post about dogs — cheerful and AI-sounding throughout.",
+    });
+    const mockWorkflow = createMockWorkflow({
+      runId: "run-current",
+      priorRuns: [priorRun({ id: "run-prior", specialistOutputs: [priorCaseyOutput] })],
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage("Make it less AI-sounding", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+
+    // At least one streamAgent call was made for Casey.
+    expect(capturedSpecialistMessages.length).toBeGreaterThan(0);
+    const handoff = capturedSpecialistMessages[0];
+    // The handoff includes the brief's task...
+    expect(handoff).toContain("Revise the earlier blog post");
+    // ...AND the injected prior-work section with the actual prior content.
+    expect(handoff).toContain("## Your Most Recent Work in This Conversation");
+    expect(handoff).toContain("Original blog post about dogs");
+    expect(handoff).toMatch(/From a run started .* ago\]/);
+  });
+
+  it("does NOT inject a prior-work section when the conversation has no prior runs", async () => {
+    const capturedSpecialistMessages: string[] = [];
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Review this draft", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        capturedSpecialistMessages.push(messages[messages.length - 1]?.content ?? "");
+        yield { type: "text" as const, content: "Reviewed." };
+      },
+    });
+
+    // Workflow module wired but NO prior runs seeded.
+    const mockWorkflow = createMockWorkflow({ runId: "run-first" });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage("Review this for me", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+
+    expect(capturedSpecialistMessages.length).toBeGreaterThan(0);
+    const handoff = capturedSpecialistMessages[0];
+    expect(handoff).not.toContain("## Your Most Recent Work in This Conversation");
+  });
+
+  it("only injects prior work for the targeted agent, not other agents on a team dispatch", async () => {
+    // Kyle asks for a team task again. Riley has prior research work; Morgan doesn't.
+    // Riley (first in the pipeline) gets her prior research threaded into the handoff.
+    // Morgan (downstream) has outputs from Riley-in-this-run, so no prior-work section.
+    const capturedByCall = new Map<number, string>();
+    let executeCallCount = 0;
+    let streamCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("team");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "researcher", agentName: "Riley", task: "Research the latest on dogs", focus: "Newest sources", avoidance: "No writing" },
+            { agentId: "writer", agentName: "Morgan", task: "Write a blog post using the research", focus: "Prose", avoidance: "No re-research" },
+            { agentId: "reviewer", agentName: "Casey", task: "Review the draft", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        streamCallCount++;
+        capturedByCall.set(streamCallCount, messages[messages.length - 1]?.content ?? "");
+        if (streamCallCount === 1) yield { type: "text" as const, content: "Fresh research" };
+        else if (streamCallCount === 2) yield { type: "text" as const, content: "Drafted article" };
+        else if (streamCallCount === 3) yield { type: "text" as const, content: "Polished final" };
+        else yield { type: "text" as const, content: "Brief closing" };
+      },
+    });
+
+    const rileyPrior = priorOutput({
+      agentId: "researcher",
+      agentName: "Riley",
+      role: "Researcher",
+      content: "Earlier research on a totally different topic.",
+    });
+    const mockWorkflow = createMockWorkflow({
+      runId: "run-current-team",
+      priorRuns: [priorRun({ id: "run-prior-team", specialistOutputs: [rileyPrior] })],
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage("Research something new and write about it", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+
+    // Riley got her prior research threaded in (first pipeline agent, priorOutputs empty).
+    const rileyHandoff = capturedByCall.get(1) ?? "";
+    expect(rileyHandoff).toContain("## Your Most Recent Work in This Conversation");
+    expect(rileyHandoff).toContain("Earlier research on a totally different topic.");
+
+    // Morgan's handoff already has Riley's current-run output via priorOutputs, so the
+    // prior-run injection is deliberately skipped (would be noise).
+    const morganHandoff = capturedByCall.get(2) ?? "";
+    expect(morganHandoff).not.toContain("## Your Most Recent Work in This Conversation");
+    // But Morgan DOES get Riley's fresh-run output as expected (existing behavior).
+    expect(morganHandoff).toContain("Fresh research");
   });
 });
 

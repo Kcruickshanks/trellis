@@ -207,9 +207,15 @@ export function createMockMemory(): MemoryModule {
  *  race, because JS is single-threaded and in-memory mutations are atomic.
  *  The real race only happens across network round-trips. These tests
  *  verify FINAL STATE — they guarantee the orchestrator issues the
- *  expected writes in the expected order for a consistent outcome. */
-export function createMockWorkflow(options?: { runId?: string }): WorkflowModule {
+ *  expected writes in the expected order for a consistent outcome.
+ *
+ *  `priorRuns` pre-seeds pre-existing completed runs that `getRunsByConversation`
+ *  should return. Use this to simulate "Casey wrote a blog post earlier in
+ *  this conversation" for follow-up-dispatch tests.
+ */
+export function createMockWorkflow(options?: { runId?: string; priorRuns?: WorkflowRun[] }): WorkflowModule {
   const runId = options?.runId ?? "run-test";
+  const priorRuns = options?.priorRuns ?? [];
 
   const state = {
     briefs: [] as TaskBrief[],
@@ -299,9 +305,19 @@ export function createMockWorkflow(options?: { runId?: string }): WorkflowModule
       state.status = input.status;
       state.endedAt = new Date();
     },
-    getRunById: async ({ runId: queryId }) => (queryId === runId ? snapshot() : null),
-    getRunsByConversation: async () => [snapshot()],
-    getLatestForConversation: async () => snapshot(),
+    getRunById: async ({ runId: queryId }) => {
+      if (queryId === runId) return snapshot();
+      const match = priorRuns.find((r) => r.id === queryId);
+      return match ?? null;
+    },
+    // Return ONLY the pre-seeded priorRuns. The orchestrator calls this at the
+    // top of handleMessage, BEFORE the new dispatch creates its workflow_runs
+    // row — so from the orchestrator's point of view the snapshot of the
+    // current run doesn't exist yet. Tests that need to simulate prior work
+    // pass `priorRuns: [...]`; everything else gets an empty list (which is
+    // what an empty conversation would return in production).
+    getRunsByConversation: async () => [...priorRuns],
+    getLatestForConversation: async () => priorRuns[0] ?? snapshot(),
     abandonStaleRunning: async () => 0,
   };
 }

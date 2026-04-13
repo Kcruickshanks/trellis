@@ -11,9 +11,10 @@ import {
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
   buildMemoryBlock,
+  truncateForPriorWork,
 } from "../prompt-assembler";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
-import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts } from "../types";
+import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts, PriorAgentWork } from "../types";
 import { createToolCounts, recordToolUse } from "../types";
 import type { ContextSection } from "../../context-profile/types";
 import type { ScoredMemory } from "../../memory/types";
@@ -136,6 +137,138 @@ describe("assembleAgentHandoff", () => {
     const sections = [makeSection("identity", ""), makeSection("communication_style", "")];
     const envelope = assembleAgentHandoff(riley, "Research AI", history, [], sections);
     expect(envelope.systemPrompt).not.toContain("## About This User");
+  });
+
+  // ─── Prior-work injection ──────────────────────────────────────────────
+  // The point of these tests: when a user comes back and asks Casey to revise
+  // her earlier blog post ("this is too AI-sounding"), the specialist must
+  // actually receive her prior output in the handoff. Before this change she
+  // ran blind and had to ask the user to paste it back.
+
+  const casey = contentTeam.agents[2];
+
+  const caseyPriorWork: PriorAgentWork = {
+    agentName: "Casey",
+    role: "Reviewer",
+    content: "Original blog post about dogs with some AI-sounding phrases.",
+    runStartedAt: new Date(Date.now() - 10 * 60 * 1000), // 10 minutes ago
+  };
+
+  it("injects prior-work section into the brief message when priorOutputs is empty", () => {
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Rewrite the blog post to sound less AI-generated",
+      focus: "Make it sound natural",
+      avoidance: "Do not change the facts",
+    };
+    const envelope = assembleAgentHandoff(casey, "Make it less AI-sounding", history, [], undefined, undefined, brief, caseyPriorWork);
+    expect(envelope.messages).toHaveLength(1);
+    const content = envelope.messages[0].content;
+    expect(content).toContain("## Your Task");
+    expect(content).toContain("Rewrite the blog post");
+    expect(content).toContain("## Your Most Recent Work in This Conversation");
+    expect(content).toContain("Original blog post about dogs with some AI-sounding phrases.");
+    expect(content).toMatch(/From a run started .* ago\]/);
+  });
+
+  it("injects prior-work section into the legacy history+message path when no brief is provided", () => {
+    const envelope = assembleAgentHandoff(casey, "Fix the blog post", history, [], undefined, undefined, undefined, caseyPriorWork);
+    // Legacy path: history is present + final user message with prior-work appended
+    expect(envelope.messages.length).toBeGreaterThan(1);
+    const lastMessage = envelope.messages[envelope.messages.length - 1];
+    expect(lastMessage.role).toBe("user");
+    expect(lastMessage.content).toContain("Fix the blog post");
+    expect(lastMessage.content).toContain("## Your Most Recent Work in This Conversation");
+    expect(lastMessage.content).toContain("Original blog post about dogs");
+  });
+
+  it("does NOT inject prior-work section when priorOutputs is non-empty", () => {
+    // Pipeline continuation — priorOutputs already carries the upstream agents'
+    // content. Injecting prior-run content on top would be redundant noise.
+    const priorOutputs: AgentOutput[] = [
+      { agentId: "researcher", agentName: "Riley", role: "Researcher", content: "Research findings from earlier in this run" },
+    ];
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Review the researcher's output",
+      focus: "Accuracy",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(casey, "Fix the blog post", history, priorOutputs, undefined, undefined, brief, caseyPriorWork);
+    expect(envelope.messages[0].content).not.toContain("## Your Most Recent Work in This Conversation");
+    expect(envelope.messages[0].content).not.toContain("Original blog post about dogs");
+    // But the pipeline priorOutputs IS included
+    expect(envelope.messages[0].content).toContain("Research findings from earlier in this run");
+  });
+
+  it("omits the prior-work section entirely when priorWork is undefined", () => {
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Write something",
+      focus: "Clarity",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(casey, "Write something", history, [], undefined, undefined, brief);
+    expect(envelope.messages[0].content).not.toContain("## Your Most Recent Work in This Conversation");
+    expect(envelope.messages[0].content).not.toContain("truncated");
+  });
+
+  it("truncates long prior-work content with a visible marker", () => {
+    const bigContent = "X".repeat(8000);
+    const longPriorWork: PriorAgentWork = { ...caseyPriorWork, content: bigContent };
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Revise",
+      focus: "Length",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(casey, "Revise", history, [], undefined, undefined, brief, longPriorWork);
+    const content = envelope.messages[0].content;
+    expect(content).toContain("[…truncated — full version visible in the workspace panel]");
+    // Under the 4000-char cap for the prior-work body itself.
+    const priorWorkBodyMatch = content.match(/## Your Most Recent Work in This Conversation[\s\S]*/);
+    expect(priorWorkBodyMatch).toBeTruthy();
+    if (priorWorkBodyMatch) expect(priorWorkBodyMatch[0].length).toBeLessThan(5000);
+  });
+});
+
+describe("truncateForPriorWork", () => {
+  it("returns content unchanged when under the cap", () => {
+    const input = "short output";
+    expect(truncateForPriorWork(input)).toBe(input);
+  });
+
+  it("returns content unchanged when exactly at the cap", () => {
+    const input = "x".repeat(4000);
+    expect(truncateForPriorWork(input)).toBe(input);
+    expect(truncateForPriorWork(input).length).toBe(4000);
+  });
+
+  it("truncates over-cap content with a marker", () => {
+    const input = "x".repeat(10000);
+    const result = truncateForPriorWork(input);
+    expect(result).toContain("[…truncated — full version visible in the workspace panel]");
+    expect(result.length).toBeLessThan(4200); // body + marker stays under cap + small headroom
+    expect(result.startsWith("x")).toBe(true);
+  });
+
+  it("honors a custom maxChars argument", () => {
+    const input = "x".repeat(1000);
+    const result = truncateForPriorWork(input, 500);
+    expect(result).toContain("[…truncated");
+    expect(result.length).toBeLessThan(700);
+  });
+
+  it("does not mangle unicode on the boundary", () => {
+    // Ensure the truncation doesn't crash on multi-byte characters — simple
+    // sanity test since we're using .slice() on a JS string (UTF-16 code units).
+    const input = "🚀".repeat(3000); // each emoji = 2 code units
+    const result = truncateForPriorWork(input, 2000);
+    expect(result).toContain("[…truncated");
   });
 });
 

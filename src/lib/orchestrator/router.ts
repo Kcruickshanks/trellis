@@ -90,6 +90,12 @@ TASK (user wants concrete work done):
   - Specialist exists but their role does NOT match the task → "direct" + set missingRole. Do NOT route to a mismatched specialist.
   - Task needs MULTIPLE roles but only some exist → route to the matching specialist + set missingRole for the missing one
 
+CRITICAL: Trigger phrases are HINTS about what a specialist has DONE before, not a FILTER on what they CAN do.
+A Researcher can research ANY topic, a Writer can write about ANY topic, an Analyst can analyze ANY data. The role
+is the canonical match. NEVER reject a specialist because their trigger phrases happen to be in a different domain
+than the user's question. Triggers are supplementary signal only — if the role matches the task type, route to that
+specialist regardless of whether the triggers cover the specific topic.
+
 When unsure, default to "direct".
 
 ## Examples
@@ -107,6 +113,12 @@ When unsure, default to "direct".
 - "How do I safely come off birth control?" (no Researcher) → direct, missingRole="researcher"
 - "What are people saying about this product?" (no Researcher) → direct, missingRole="researcher"
 - "Research X then write a report" (both exist) → team, missingRole="none"
+
+# Trigger-domain mismatch counterexamples — these are the rule, not an edge case.
+- "Research the best no-code AI platforms" (Researcher exists, triggers all about medical topics) → single_agent (Researcher), missingRole="none". The Researcher's role matches "research" — domain of the triggers is irrelevant.
+- "Research customer churn drivers" (Researcher exists, triggers all about academic papers) → single_agent (Researcher), missingRole="none".
+- "Write a marketing email" (Writer exists, triggers all about technical docs) → single_agent (Writer), missingRole="none". A Writer writes any topic.
+- "Analyze our Q4 sales data" (Analyst exists, triggers all about scientific data) → single_agent (Analyst), missingRole="none".
 
 ## Follow-ups (when lastAgentId is present)
 

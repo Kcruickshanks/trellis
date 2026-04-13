@@ -123,7 +123,7 @@ describe("orchestrator — single_agent intent", () => {
     // Team lead kickoff + specialist (Casey) runs
     const agentStarts = events.filter((e) => e.type === "agent_start");
     expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" }); // kickoff
-    expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
+    expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Casey", agentId: "reviewer", role: "Reviewer" });
 
     // Kickoff + specialist only — single-agent approve skips synthesis bubble
     expect(agentStarts).toHaveLength(2);
@@ -177,9 +177,9 @@ describe("orchestrator — team intent", () => {
     // 1 team lead kickoff + 3 specialists + 1 team lead brief closing = 5
     expect(agentStarts).toHaveLength(5);
     expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" }); // kickoff
-    expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Riley", role: "Researcher" });
-    expect(agentStarts[2]).toEqual({ type: "agent_start", agent: "Morgan", role: "Writer" });
-    expect(agentStarts[3]).toEqual({ type: "agent_start", agent: "Casey", role: "Reviewer" });
+    expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Riley", agentId: "researcher", role: "Researcher" });
+    expect(agentStarts[2]).toEqual({ type: "agent_start", agent: "Morgan", agentId: "writer", role: "Writer" });
+    expect(agentStarts[3]).toEqual({ type: "agent_start", agent: "Casey", agentId: "reviewer", role: "Reviewer" });
     expect(agentStarts[4]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" }); // closing
 
     const agentDones = events.filter((e) => e.type === "agent_done");

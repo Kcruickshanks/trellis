@@ -150,6 +150,43 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         if (workflowsRes.ok) {
           const { runs } = await workflowsRes.json();
           if (Array.isArray(runs) && runs.length > 0) {
+            // The API returns newest-first but runHistory is stored newest-last
+            // (so the right edge of the strip naturally maps to "most recent").
+            // Reverse once here so every consumer can assume tail = newest.
+            type ApiRunForHistory = {
+              id: string;
+              startedAt: string;
+              status: string;
+              briefs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
+              specialistOutputs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
+            };
+            const typedRuns = runs as ApiRunForHistory[];
+            const summaries = [...typedRuns].reverse().map((r) => {
+              // Prefer briefs for agent identity (what the team lead planned).
+              // Fall back to specialistOutputs for runs whose briefs never landed.
+              const briefList = r.briefs ?? [];
+              const outputs = r.specialistOutputs ?? [];
+              const source = briefList.length > 0 ? briefList : outputs;
+              const agentNames = source.map((s) => s.agentName);
+              const archetypes = source
+                .map((s) => s.archetype)
+                .filter((a): a is string => Boolean(a));
+              const allowed: Array<"running" | "done" | "cancelled" | "abandoned"> = [
+                "running", "done", "cancelled", "abandoned",
+              ];
+              const normalizedStatus = allowed.includes(r.status as "running" | "done" | "cancelled" | "abandoned")
+                ? (r.status as "running" | "done" | "cancelled" | "abandoned")
+                : "done";
+              return {
+                id: r.id,
+                startedAt: r.startedAt,
+                status: normalizedStatus,
+                agentNames,
+                archetypes,
+                briefCount: briefList.length,
+              };
+            });
+            store.setRunHistory(summaries);
             // Most recent first (server orders by started_at DESC)
             store.hydrateFromRun(runs[0]);
             setHasWorkflowRuns(true);
@@ -242,7 +279,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       }
       setIsLoading(true);
       setHasStartedResponse(false);
-      usePanelStore.getState().clearTasks();
+      // Deliberately NOT calling clearTasks() here. The prior run stays visible
+      // in the workspace panel until the new run's `decomposition` event arrives
+      // and triggers `beginNewRun` — that's the moment the panel swaps to the
+      // fresh run in a single React commit, without the ~500ms empty gap the
+      // click-time clear used to cause.
 
       // 80ms interval throttle — batches text chunks, skips Markdown re-parse during streaming
       let currentAgentId: string | null = null;
@@ -347,9 +388,20 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             } else if (json.type === "session_id") {
               setActiveSessionId(json.id as string);
             } else if (json.type === "workflow_run_id") {
-              // Sprint 2: orchestrator created a workflow_runs row — store the ID
-              // so the panel can correlate the live request with the persisted run.
-              usePanelStore.getState().setActiveRunId(json.runId as string);
+              // Sprint 2: orchestrator created a workflow_runs row — store the ID.
+              // Append a pill stub to runHistory so the RunHistoryStrip immediately
+              // reflects the new in-flight run on the right edge. The panel DOES
+              // NOT swap to this run yet — that happens on the `decomposition`
+              // event via `beginNewRun`, so the prior run stays visible until
+              // there's real new-run data to display.
+              usePanelStore.getState().appendToRunHistory({
+                id: json.runId as string,
+                startedAt: new Date().toISOString(),
+                status: "running",
+                agentNames: [],
+                archetypes: [],
+                briefCount: 0,
+              });
               // Live request created a run → this conversation now has runs.
               // After the stream finishes, MessageBubble will use pills for any
               // saved specialist messages from this dispatch.
@@ -570,7 +622,10 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               }
               currentAgentId = null;
             } else if (json.type === "decomposition") {
-              // Task decomposition arrived — populate workspace panel with brief cards
+              // Task decomposition arrived — this is the moment we swap the
+              // workspace panel from the prior run (still visible since
+              // handleSend no longer clears) to the fresh run. The swap is
+              // atomic via beginNewRun + setBriefs in the same React commit.
               const meta = (json.agentMeta ?? {}) as Record<string, { archetype?: string; role?: string }>;
               const briefs = (json.briefs as Array<{ agentId: string; agentName: string; task: string; focus: string }>)
                 .map((b) => ({
@@ -582,7 +637,21 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                   role: meta[b.agentId]?.role,
                 }));
               const store = usePanelStore.getState();
+              // Swap the panel to the tail of runHistory (which was appended on
+              // `workflow_run_id`). Resets briefs/tabs/activeSpecialistTab and
+              // sets activeRunId so the content div re-keys and fades in.
+              const currentRunId = store.runHistory.at(-1)?.id;
+              if (currentRunId) {
+                store.beginNewRun(currentRunId);
+              }
               store.setBriefs(briefs);
+              // Patch the run-history pill with agent metadata so the strip
+              // reflects the real specialists (dots, count) instead of an empty stub.
+              store.patchCurrentRunSummary({
+                agentNames: briefs.map((b) => b.agentName),
+                archetypes: briefs.map((b) => b.archetype).filter((a): a is string => Boolean(a)),
+                briefCount: briefs.length,
+              });
               store.openPanel();
               store.setPanelTab("tasks");
             } else if (json.type === "task_status") {

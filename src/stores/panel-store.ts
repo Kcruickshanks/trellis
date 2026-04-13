@@ -64,6 +64,22 @@ export interface HydratableRun {
   }>;
 }
 
+/**
+ * Compact summary of a past workflow run in the same conversation. Rendered
+ * as a pill in the RunHistoryStrip. Built at conversation load (from the
+ * full HydratableRun[] the API returns) and updated mid-stream as new runs
+ * arrive via workflow_run_id + decomposition SSE events.
+ */
+export type RunSummaryStatus = "running" | "done" | "cancelled" | "abandoned";
+export interface RunSummary {
+  id: string;
+  startedAt: string; // ISO
+  status: RunSummaryStatus;
+  agentNames: string[];
+  archetypes: string[];
+  briefCount: number;
+}
+
 const PANEL_MIN_WIDTH = 280;
 const PANEL_MAX_WIDTH = 900;
 const PANEL_DEFAULT_WIDTH = 360;
@@ -86,6 +102,13 @@ interface PanelState {
    * to the run currently in the panel.
    */
   activeRunId: string | null;
+  /**
+   * Ordered list of runs in the current conversation (newest-LAST in the
+   * array — the RunHistoryStrip reverses this for right-aligned display).
+   * Populated on conversation load and appended to as new runs arrive.
+   * NOT persisted — rebuilt from the workflow API on each conversation load.
+   */
+  runHistory: RunSummary[];
 
   openPanel: () => void;
   closePanel: () => void;
@@ -106,6 +129,30 @@ interface PanelState {
   setSpecialistTabDone: (agentId: string) => void;
   setActiveSpecialistTab: (agentId: string | null) => void;
   clearSpecialistTabs: () => void;
+  /**
+   * Replace the full run history (e.g. on conversation load).
+   * The array is stored as-provided; ordering convention is newest-LAST.
+   */
+  setRunHistory: (runs: RunSummary[]) => void;
+  /**
+   * Append a new run stub to run history (e.g. when workflow_run_id arrives
+   * mid-stream). Initial agentNames / archetypes / briefCount are empty and
+   * get filled in via `patchCurrentRunSummary` when decomposition arrives.
+   */
+  appendToRunHistory: (summary: RunSummary) => void;
+  /**
+   * Patch the tail of run history with agent metadata from a decomposition event.
+   * No-op when run history is empty (e.g. legacy conversations without a run id).
+   */
+  patchCurrentRunSummary: (patch: Partial<RunSummary>) => void;
+  /**
+   * Atomic reset of briefs / taskStatuses / specialistTabs / activeSpecialistTab,
+   * setting activeRunId to the new run. Preserves runHistory, panelOpen,
+   * panelTab, panelWidth, executionMode — unlike `clearTasks` which wipes
+   * runHistory too. Called on every new run's decomposition event to swap
+   * the panel from the prior run to the new one in a single React commit.
+   */
+  beginNewRun: (runId: string) => void;
 }
 
 export { PANEL_MIN_WIDTH, PANEL_MAX_WIDTH };
@@ -122,6 +169,7 @@ export const usePanelStore = create<PanelState>()(
       specialistTabs: [],
       activeSpecialistTab: null,
       activeRunId: null,
+      runHistory: [],
 
       openPanel: () => set({ panelOpen: true }),
       closePanel: () => set({ panelOpen: false }),
@@ -146,6 +194,7 @@ export const usePanelStore = create<PanelState>()(
           specialistTabs: [],
           activeSpecialistTab: null,
           activeRunId: null,
+          runHistory: [],
         }),
       setActiveRunId: (runId) => set({ activeRunId: runId }),
       hydrateFromRun: (run) =>
@@ -206,6 +255,27 @@ export const usePanelStore = create<PanelState>()(
         })),
       setActiveSpecialistTab: (agentId) => set({ activeSpecialistTab: agentId }),
       clearSpecialistTabs: () => set({ specialistTabs: [], activeSpecialistTab: null }),
+
+      // ─── Run history actions ──────────────────────────────────────────────
+      setRunHistory: (runs) => set({ runHistory: runs }),
+      appendToRunHistory: (summary) =>
+        set((state) => ({ runHistory: [...state.runHistory, summary] })),
+      patchCurrentRunSummary: (patch) =>
+        set((state) => {
+          if (state.runHistory.length === 0) return {};
+          const copy = [...state.runHistory];
+          const tail = copy[copy.length - 1];
+          copy[copy.length - 1] = { ...tail, ...patch };
+          return { runHistory: copy };
+        }),
+      beginNewRun: (runId) =>
+        set({
+          briefs: [],
+          taskStatuses: {},
+          specialistTabs: [],
+          activeSpecialistTab: null,
+          activeRunId: runId,
+        }),
     }),
     {
       name: "trellis-panel",

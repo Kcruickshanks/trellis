@@ -1,0 +1,272 @@
+/**
+ * Tests for the workspace panel Zustand store.
+ *
+ * The store uses zustand's `persist` middleware which needs `localStorage`
+ * and a truthy `window`. We don't run in a DOM test environment (no
+ * happy-dom / jsdom in deps), so we hoist a minimal in-memory localStorage
+ * + window shim onto globalThis BEFORE the store module is imported.
+ * vi.hoisted runs before ES module imports, so this is safe.
+ */
+import { describe, it, expect, beforeEach, vi } from "vitest";
+
+vi.hoisted(() => {
+  class MemoryStorage {
+    private store = new Map<string, string>();
+    getItem(key: string): string | null {
+      return this.store.has(key) ? (this.store.get(key) as string) : null;
+    }
+    setItem(key: string, value: string): void {
+      this.store.set(key, value);
+    }
+    removeItem(key: string): void {
+      this.store.delete(key);
+    }
+    clear(): void {
+      this.store.clear();
+    }
+    key(index: number): string | null {
+      return Array.from(this.store.keys())[index] ?? null;
+    }
+    get length(): number {
+      return this.store.size;
+    }
+  }
+
+  const memoryStorage = new MemoryStorage();
+  const anyGlobal = globalThis as unknown as { localStorage: MemoryStorage; window: { localStorage: MemoryStorage } };
+  anyGlobal.localStorage = memoryStorage;
+  anyGlobal.window = { localStorage: memoryStorage };
+});
+
+import {
+  usePanelStore,
+  type RunSummary,
+  type HydratableRun,
+  type TaskBriefInfo,
+} from "../panel-store";
+
+function resetStore() {
+  usePanelStore.setState({
+    panelOpen: false,
+    panelTab: "tasks",
+    briefs: [],
+    taskStatuses: {},
+    specialistTabs: [],
+    activeSpecialistTab: null,
+    activeRunId: null,
+    runHistory: [],
+    executionMode: "interactive",
+  });
+}
+
+function summary(overrides: Partial<RunSummary> & { id: string }): RunSummary {
+  return {
+    id: overrides.id,
+    startedAt: overrides.startedAt ?? new Date().toISOString(),
+    status: overrides.status ?? "running",
+    agentNames: overrides.agentNames ?? [],
+    archetypes: overrides.archetypes ?? [],
+    briefCount: overrides.briefCount ?? 0,
+  };
+}
+
+function brief(agentId: string, agentName: string, archetype?: string): TaskBriefInfo {
+  return {
+    agentId,
+    agentName,
+    task: `Task for ${agentName}`,
+    focus: "Focus",
+    archetype,
+    role: undefined,
+  };
+}
+
+describe("panel-store — runHistory", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  it("setRunHistory replaces the full list", () => {
+    const runs = [
+      summary({ id: "run-1", status: "done" }),
+      summary({ id: "run-2", status: "done" }),
+    ];
+    usePanelStore.getState().setRunHistory(runs);
+    expect(usePanelStore.getState().runHistory).toHaveLength(2);
+    expect(usePanelStore.getState().runHistory[0].id).toBe("run-1");
+    expect(usePanelStore.getState().runHistory[1].id).toBe("run-2");
+  });
+
+  it("setRunHistory replaces — does not append", () => {
+    usePanelStore.getState().setRunHistory([summary({ id: "run-old" })]);
+    usePanelStore.getState().setRunHistory([summary({ id: "run-new" })]);
+    const history = usePanelStore.getState().runHistory;
+    expect(history).toHaveLength(1);
+    expect(history[0].id).toBe("run-new");
+  });
+
+  it("appendToRunHistory adds to the end (newest-last ordering)", () => {
+    usePanelStore.getState().appendToRunHistory(summary({ id: "run-a" }));
+    usePanelStore.getState().appendToRunHistory(summary({ id: "run-b" }));
+    const history = usePanelStore.getState().runHistory;
+    expect(history.map((r) => r.id)).toEqual(["run-a", "run-b"]);
+  });
+
+  it("patchCurrentRunSummary updates the tail entry", () => {
+    usePanelStore
+      .getState()
+      .setRunHistory([summary({ id: "run-old", briefCount: 1 }), summary({ id: "run-new" })]);
+    usePanelStore.getState().patchCurrentRunSummary({
+      agentNames: ["Riley", "Morgan"],
+      archetypes: ["researcher", "writer"],
+      briefCount: 2,
+    });
+    const history = usePanelStore.getState().runHistory;
+    // Old run is unchanged
+    expect(history[0].briefCount).toBe(1);
+    expect(history[0].agentNames).toEqual([]);
+    // New (tail) run is patched
+    expect(history[1].agentNames).toEqual(["Riley", "Morgan"]);
+    expect(history[1].archetypes).toEqual(["researcher", "writer"]);
+    expect(history[1].briefCount).toBe(2);
+  });
+
+  it("patchCurrentRunSummary is a no-op when runHistory is empty", () => {
+    usePanelStore.getState().patchCurrentRunSummary({ briefCount: 5 });
+    expect(usePanelStore.getState().runHistory).toEqual([]);
+  });
+
+  it("clearTasks wipes runHistory along with other panel state", () => {
+    // Seed a full panel + history
+    const run = summary({ id: "run-stale", briefCount: 3 });
+    usePanelStore.getState().setRunHistory([run]);
+    usePanelStore.getState().setBriefs([brief("reviewer", "Casey")]);
+    usePanelStore.getState().addSpecialistTab({
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+      archetype: "reviewer",
+    });
+    usePanelStore.getState().setActiveRunId("run-stale");
+
+    usePanelStore.getState().clearTasks();
+
+    const state = usePanelStore.getState();
+    expect(state.runHistory).toEqual([]);
+    expect(state.briefs).toEqual([]);
+    expect(state.taskStatuses).toEqual({});
+    expect(state.specialistTabs).toEqual([]);
+    expect(state.activeSpecialistTab).toBeNull();
+    expect(state.activeRunId).toBeNull();
+  });
+});
+
+describe("panel-store — beginNewRun", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  it("resets briefs/taskStatuses/specialistTabs/activeSpecialistTab", () => {
+    // Seed a prior run's state
+    usePanelStore.getState().setBriefs([brief("researcher", "Riley")]);
+    usePanelStore.getState().setTaskStatus("researcher", "done");
+    usePanelStore.getState().addSpecialistTab({
+      agentId: "researcher",
+      agentName: "Riley",
+      role: "Researcher",
+      archetype: "researcher",
+    });
+    usePanelStore.getState().updateSpecialistTabContent("researcher", "Prior output");
+    usePanelStore.getState().setActiveSpecialistTab("researcher");
+
+    usePanelStore.getState().beginNewRun("run-new-id");
+
+    const state = usePanelStore.getState();
+    expect(state.briefs).toEqual([]);
+    expect(state.taskStatuses).toEqual({});
+    expect(state.specialistTabs).toEqual([]);
+    expect(state.activeSpecialistTab).toBeNull();
+    expect(state.activeRunId).toBe("run-new-id");
+  });
+
+  it("preserves runHistory, panelOpen, panelTab, executionMode", () => {
+    usePanelStore.getState().setRunHistory([
+      summary({ id: "run-1" }),
+      summary({ id: "run-2" }),
+    ]);
+    usePanelStore.getState().openPanel();
+    usePanelStore.getState().setPanelTab("specialist");
+    usePanelStore.getState().setExecutionMode("auto");
+
+    usePanelStore.getState().beginNewRun("run-3");
+
+    const state = usePanelStore.getState();
+    expect(state.runHistory).toHaveLength(2);
+    expect(state.runHistory.map((r) => r.id)).toEqual(["run-1", "run-2"]);
+    expect(state.panelOpen).toBe(true);
+    expect(state.panelTab).toBe("specialist");
+    expect(state.executionMode).toBe("auto");
+    // activeRunId IS updated to the new run
+    expect(state.activeRunId).toBe("run-3");
+  });
+
+  it("is distinct from clearTasks in that it keeps runHistory", () => {
+    // Pre-seed some history and tabs
+    usePanelStore.getState().setRunHistory([summary({ id: "run-old" })]);
+    usePanelStore.getState().addSpecialistTab({
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+    });
+
+    usePanelStore.getState().beginNewRun("run-new");
+
+    // runHistory kept, tabs cleared
+    expect(usePanelStore.getState().runHistory).toHaveLength(1);
+    expect(usePanelStore.getState().specialistTabs).toEqual([]);
+
+    // clearTasks would wipe runHistory too
+    usePanelStore.getState().clearTasks();
+    expect(usePanelStore.getState().runHistory).toEqual([]);
+  });
+});
+
+describe("panel-store — hydrateFromRun alongside runHistory", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  it("hydrateFromRun does not touch runHistory (pill click flow)", () => {
+    // Seed 3 runs in history
+    usePanelStore.getState().setRunHistory([
+      summary({ id: "run-a" }),
+      summary({ id: "run-b" }),
+      summary({ id: "run-c" }),
+    ]);
+
+    // User clicks pill for run-a → hydrateFromRun(run-a) should NOT touch runHistory
+    const runA: HydratableRun = {
+      id: "run-a",
+      briefs: [brief("reviewer", "Casey")],
+      taskStatuses: { reviewer: "done" },
+      specialistOutputs: [
+        {
+          agentId: "reviewer",
+          agentName: "Casey",
+          role: "Reviewer",
+          content: "Old run content",
+          status: "done",
+          toolActivities: [],
+          sourceUrls: [],
+        },
+      ],
+    };
+    usePanelStore.getState().hydrateFromRun(runA);
+
+    const state = usePanelStore.getState();
+    expect(state.activeRunId).toBe("run-a");
+    expect(state.runHistory.map((r) => r.id)).toEqual(["run-a", "run-b", "run-c"]);
+    expect(state.specialistTabs).toHaveLength(1);
+    expect(state.specialistTabs[0].content).toBe("Old run content");
+  });
+});

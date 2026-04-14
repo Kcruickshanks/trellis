@@ -662,11 +662,18 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               }
               store.setBriefs(briefs);
               // Patch the run-history pill with agent metadata so the strip
-              // reflects the real specialists (dots, count) instead of an empty stub.
+              // reflects the real specialists (dots, count) instead of an empty
+              // stub. Also include the AI-generated title here when Haiku
+              // produced one — this is what makes the title visible mid-stream
+              // without waiting for a conversation reload.
+              const aiTitle = typeof json.title === "string" && json.title.trim().length > 0
+                ? json.title.trim()
+                : undefined;
               store.patchCurrentRunSummary({
                 agentNames: briefs.map((b) => b.agentName),
                 archetypes: briefs.map((b) => b.archetype).filter((a): a is string => Boolean(a)),
                 briefCount: briefs.length,
+                ...(aiTitle ? { title: aiTitle } : {}),
               });
               store.openPanel();
               store.setPanelTab("tasks");

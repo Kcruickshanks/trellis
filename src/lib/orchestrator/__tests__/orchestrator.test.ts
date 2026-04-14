@@ -809,7 +809,13 @@ describe("orchestrator — workspace context (activeRunId)", () => {
     };
   }
 
-  function workspaceRun(id: string, outputs: SpecialistOutput[], userMessage = "Write the blog post"): WorkflowRun {
+  function workspaceRun(
+    id: string,
+    outputs: SpecialistOutput[],
+    userMessage = "Write the blog post",
+    overrides?: { status?: "running" | "done" | "cancelled" | "abandoned" },
+  ): WorkflowRun {
+    const runStatus = overrides?.status ?? "done";
     return {
       id,
       userId: TEST_USER_ID,
@@ -824,15 +830,15 @@ describe("orchestrator — workspace context (activeRunId)", () => {
       kickoffMessage: null,
       executionMode: "interactive",
       title: null,
-      status: "done",
+      status: runStatus,
       briefs: [],
       taskStatuses: {},
       specialistOutputs: outputs,
-      reviewVerdict: "approve",
+      reviewVerdict: runStatus === "done" ? "approve" : null,
       reviewFeedback: null,
       startedAt: new Date(Date.now() - 30 * 60 * 1000),
       updatedAt: new Date(),
-      endedAt: new Date(),
+      endedAt: runStatus === "done" || runStatus === "cancelled" ? new Date() : null,
     };
   }
 
@@ -1003,9 +1009,12 @@ describe("orchestrator — workspace context (activeRunId)", () => {
       status: "running",
       content: "Half-written draft",
     });
+    // Truly in-flight: run-level status is also "running". The defensive
+    // filter only accepts running outputs when the RUN as a whole is finalized,
+    // so this case correctly produces no workspace context.
     const mockWorkflow = createMockWorkflow({
       runId: "run-current",
-      priorRuns: [workspaceRun("run-inflight", [runningOutput])],
+      priorRuns: [workspaceRun("run-inflight", [runningOutput], "Inflight task", { status: "running" })],
     });
 
     const orchestrator = createOrchestrator({
@@ -1170,6 +1179,156 @@ describe("orchestrator — workspace context (activeRunId)", () => {
     await new Promise((r) => setTimeout(r, 0));
 
     expect(mockWorkflow.__setTitleCalls).toHaveLength(0);
+  });
+
+  it("legacy stale-status case: per-output status='running' but run.status='done' → workspace context built", async () => {
+    // The Kyle-confirmed bug: workflow_runs created before commit 57f6b50
+    // may have specialist_outputs whose per-output status is permanently
+    // stuck at "running" because the wfSafe race dropped markSpecialistDone
+    // writes. The run as a whole completed and is "done" at the run level,
+    // but the per-output status is stale. The defensive filter accepts these
+    // outputs by falling back on run-level status.
+    const capturedSpecialistMessages: string[] = [];
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Revise the blog", focus: "Less AI-sounding", avoidance: "No restart" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        capturedSpecialistMessages.push(messages[messages.length - 1]?.content ?? "");
+        yield { type: "text" as const, content: "Revised." };
+      },
+    });
+
+    // Morgan's blog from a legacy run: per-output status is "running" (stale),
+    // but the run.status is "done". The defensive filter MUST accept it.
+    const morganBlogStaleStatus = priorOutputForCtx({
+      agentId: "writer",
+      agentName: "Morgan",
+      role: "Writer",
+      status: "running", // ← stale, would have been "done" if markSpecialistDone hadn't been dropped
+      content: "Why Working With Your AI Team Changes Everything — original blog body Morgan produced.",
+    });
+    const mockWorkflow = createMockWorkflow({
+      runId: "run-current",
+      // workspaceRun() defaults to status: "done" at the run level
+      priorRuns: [workspaceRun("run-legacy", [morganBlogStaleStatus])],
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage(
+        "Make the blog post less AI-sounding",
+        "conv-1",
+        TEST_USER_ID,
+        TEST_SESSION_ID,
+        { activeRunId: "run-legacy" },
+      ),
+    );
+
+    expect(capturedSpecialistMessages.length).toBeGreaterThan(0);
+    const handoff = capturedSpecialistMessages[0];
+    // Workspace context block is injected even though per-output status is stale
+    expect(handoff).toContain("Content in the User's Workspace Panel");
+    expect(handoff).toContain("Morgan");
+    expect(handoff).toContain("Why Working With Your AI Team Changes Everything");
+    expect(handoff).toContain("original blog body Morgan produced");
+  });
+
+  it("yields title in the decomposition SSE event when Haiku produces one", async () => {
+    // The mid-stream title visibility fix: the orchestrator must include the
+    // title field on the decomposition SSE event so the frontend can update
+    // the pill label without waiting for a conversation reload.
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult(
+            [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
+            { title: "Q3 outlook draft" },
+          );
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Reviewed." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    const events = await collectEvents(
+      orchestrator.handleMessage("Review the draft", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+
+    const decompositionEvent = events.find((e) => e.type === "decomposition");
+    expect(decompositionEvent).toBeDefined();
+    if (decompositionEvent && decompositionEvent.type === "decomposition") {
+      expect(decompositionEvent.title).toBe("Q3 outlook draft");
+    }
+  });
+
+  it("does NOT include title in the decomposition SSE event when Haiku omits it", async () => {
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Reviewed." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    const events = await collectEvents(
+      orchestrator.handleMessage("Review the draft", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+
+    const decompositionEvent = events.find((e) => e.type === "decomposition");
+    expect(decompositionEvent).toBeDefined();
+    if (decompositionEvent && decompositionEvent.type === "decomposition") {
+      expect(decompositionEvent.title).toBeUndefined();
+    }
   });
 });
 

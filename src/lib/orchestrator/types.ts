@@ -157,7 +157,7 @@ export type OrchestratorEvent =
    * and the team lead's kickoff summary. The frontend uses this to populate the workspace
    * panel with task cards.
    */
-  | { type: "decomposition"; briefs: TaskBrief[]; kickoffMessage: string; agentMeta?: Record<string, { archetype?: string; role?: string }> }
+  | { type: "decomposition"; briefs: TaskBrief[]; kickoffMessage: string; agentMeta?: Record<string, { archetype?: string; role?: string }>; title?: string }
   /**
    * Emitted at agent execution boundaries to update individual task card status in the
    * workspace panel. Transitions: pending → running (at agent_start), running → done

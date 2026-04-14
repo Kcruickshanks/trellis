@@ -246,14 +246,28 @@ export function createOrchestrator({
         : Promise.resolve([]),
     ]);
 
+    // Defensive output-status check: per-output status may be stale on legacy
+    // runs that lost markSpecialistDone updates to the wfSafe race (fixed in
+    // commit 57f6b50). If the run as a whole is finalized, we accept any
+    // non-empty output regardless of its individual status. For in-flight runs
+    // (`run.status === "running"`), only outputs explicitly marked `"done"`
+    // count, so we never accidentally inject partial mid-stream content.
+    function isUsableOutput(
+      output: { status: string; content: string },
+      runStatus: string,
+    ): boolean {
+      if (!output.content || output.content.trim().length === 0) return false;
+      if (output.status === "done") return true;
+      return runStatus === "done" || runStatus === "cancelled";
+    }
+
     // Collapse prior runs into a "most-recent output per agent" map. The workflow
     // module orders runs newest-first, so the first entry we see per agentId is
-    // the freshest and subsequent duplicates are skipped. We filter on
-    // `status === "done"` because in-flight / empty outputs aren't useful here.
+    // the freshest and subsequent duplicates are skipped.
     const priorWorkByAgent = new Map<string, PriorAgentWork>();
     for (const run of priorRuns) {
       for (const output of run.specialistOutputs) {
-        if (output.status !== "done" || !output.content) continue;
+        if (!isUsableOutput(output, run.status)) continue;
         if (priorWorkByAgent.has(output.agentId)) continue;
         priorWorkByAgent.set(output.agentId, {
           agentName: output.agentName,
@@ -265,7 +279,7 @@ export function createOrchestrator({
     }
 
     // Workspace context: when the user is viewing a specific run in the panel,
-    // build a deterministic block containing ALL of that run's done outputs.
+    // build a deterministic block containing ALL of that run's usable outputs.
     // This is the user's explicit "I mean THIS run" signal — overrides the
     // per-agent priorWork map for the dispatched specialist and gives the
     // team lead + decomposition step the same context the user is looking at.
@@ -273,8 +287,8 @@ export function createOrchestrator({
     if (activeRunId) {
       const activeRun = priorRuns.find((r) => r.id === activeRunId);
       if (activeRun) {
-        const doneOutputs = activeRun.specialistOutputs.filter(
-          (o) => o.status === "done" && o.content,
+        const doneOutputs = activeRun.specialistOutputs.filter((o) =>
+          isUsableOutput(o, activeRun.status),
         );
         if (doneOutputs.length > 0) {
           workspaceContext = {
@@ -289,9 +303,9 @@ export function createOrchestrator({
               content: o.content,
             })),
           };
-          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} with ${doneOutputs.length} outputs`);
+          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} with ${doneOutputs.length} outputs (run.status=${activeRun.status})`);
         } else {
-          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} found but has no done outputs — falling back to priorWork`);
+          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} found but has no usable outputs (run.status=${activeRun.status}) — falling back to priorWork`);
         }
       } else {
         console.log(`[orchestrator] workspace context: activeRunId ${activeRunId.slice(0, 8)} not in priorRuns (deleted or stale) — falling back to priorWork`);
@@ -299,6 +313,13 @@ export function createOrchestrator({
     }
     const workspaceHandoffBlock = buildWorkspaceContextBlock(workspaceContext);
     const workspaceDecompositionPreview = buildWorkspaceContextSummary(workspaceContext);
+
+    // [diag] Capture every variable that gates whether the workspace block gets
+    // built, so future Vercel function logs can pinpoint failures without another
+    // round of speculation. Removable in a future cleanup pass.
+    console.log(
+      `[diag] workspace: priorRuns=${priorRuns.length}, activeRunId=${activeRunId ?? 'null'}, activeRunFound=${activeRunId ? priorRuns.some((r) => r.id === activeRunId) : false}, blockBuilt=${!!workspaceHandoffBlock}, blockChars=${workspaceHandoffBlock?.length ?? 0}`,
+    );
 
     // Touch session to keep it alive
     session.touchSession(sessionId).catch(err => console.warn('[orchestrator]', err?.message ?? err));
@@ -848,7 +869,7 @@ export function createOrchestrator({
     if (decomposition) {
       effectiveBriefs = decomposition.briefs;
       effectiveKickoff = decomposition.kickoffMessage;
-      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
+      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title };
     } else {
       // Synthesize a minimal brief from agent metadata so the panel still gets task cards
       const truncated = message.slice(0, 120) + (message.length > 120 ? "…" : "");
@@ -880,6 +901,7 @@ export function createOrchestrator({
     }
 
     const priorWork = priorWorkByAgent.get(agent.id);
+    console.log(`[diag] dispatch ${agent.name} (single_agent): workspaceBlockChars=${workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${priorWork?.content?.length ?? 0}`);
     const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock, brief, priorWork, workspaceHandoffBlock);
     const verb = ROLE_VERBS[agent.role] ?? "working";
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
@@ -1075,7 +1097,7 @@ export function createOrchestrator({
     let effectiveBriefs: TaskBrief[];
     if (decomposition) {
       effectiveBriefs = decomposition.briefs;
-      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
+      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title };
     } else {
       // Synthesize minimal briefs from agent metadata
       const truncated = message.slice(0, 120) + (message.length > 120 ? "…" : "");
@@ -1131,6 +1153,7 @@ export function createOrchestrator({
         // assembleAgentHandoff discards both via the `priorOutputs.length === 0` guard.
         const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
         const agentPriorWork = priorWorkByAgent.get(agent.id);
+        console.log(`[diag] dispatch ${agent.name} (team-sequential, priorOutputs=${outputs.length}): workspaceBlockChars=${workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
         const envelope = assembleAgentHandoff(agent, effectiveMessage, history, outputs, contextSections, agentMemoryBlock, brief, agentPriorWork, workspaceHandoffBlock);
         const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
@@ -1258,6 +1281,7 @@ export function createOrchestrator({
           const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
           const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
           const agentPriorWork = priorWorkByAgent.get(agent.id);
+          console.log(`[diag] dispatch ${agent.name} (team-parallel): workspaceBlockChars=${workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
           const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, agentMemoryBlock, brief, agentPriorWork, workspaceHandoffBlock);
           let fullContent = "";
           let wasTruncated = false;

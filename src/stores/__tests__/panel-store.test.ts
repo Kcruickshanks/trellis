@@ -67,6 +67,8 @@ function summary(overrides: Partial<RunSummary> & { id: string }): RunSummary {
     agentNames: overrides.agentNames ?? [],
     archetypes: overrides.archetypes ?? [],
     briefCount: overrides.briefCount ?? 0,
+    userMessage: overrides.userMessage,
+    title: overrides.title ?? null,
   };
 }
 
@@ -228,6 +230,99 @@ describe("panel-store — beginNewRun", () => {
     // clearTasks would wipe runHistory too
     usePanelStore.getState().clearTasks();
     expect(usePanelStore.getState().runHistory).toEqual([]);
+  });
+});
+
+describe("panel-store — RunSummary userMessage + title fields", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  it("setRunHistory preserves userMessage and title fields", () => {
+    const runs = [
+      summary({ id: "run-1", userMessage: "Write a blog post", title: "Blog: AI workflows" }),
+      summary({ id: "run-2", userMessage: "Research llamas", title: null }),
+    ];
+    usePanelStore.getState().setRunHistory(runs);
+    const stored = usePanelStore.getState().runHistory;
+    expect(stored[0].userMessage).toBe("Write a blog post");
+    expect(stored[0].title).toBe("Blog: AI workflows");
+    expect(stored[1].userMessage).toBe("Research llamas");
+    expect(stored[1].title).toBeNull();
+  });
+
+  it("appendToRunHistory carries userMessage from the SSE stub append", () => {
+    usePanelStore.getState().appendToRunHistory(
+      summary({ id: "run-x", userMessage: "Make it less AI sounding", title: null }),
+    );
+    const stored = usePanelStore.getState().runHistory;
+    expect(stored[0].userMessage).toBe("Make it less AI sounding");
+    expect(stored[0].title).toBeNull();
+  });
+
+  it("patchCurrentRunSummary can set title without clobbering userMessage", () => {
+    usePanelStore.getState().setRunHistory([
+      summary({ id: "run-1", userMessage: "Write a blog post" }),
+    ]);
+    usePanelStore.getState().patchCurrentRunSummary({ title: "Blog post draft" });
+    const stored = usePanelStore.getState().runHistory[0];
+    expect(stored.title).toBe("Blog post draft");
+    expect(stored.userMessage).toBe("Write a blog post");
+  });
+});
+
+describe("panel-store — updateRunSummary", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  it("updates a non-tail run by id", () => {
+    usePanelStore.getState().setRunHistory([
+      summary({ id: "run-old", title: null }),
+      summary({ id: "run-mid", title: null }),
+      summary({ id: "run-new", title: null }),
+    ]);
+
+    usePanelStore.getState().updateRunSummary("run-mid", { title: "Renamed mid" });
+
+    const stored = usePanelStore.getState().runHistory;
+    expect(stored[0].title).toBeNull();
+    expect(stored[1].title).toBe("Renamed mid");
+    expect(stored[2].title).toBeNull();
+  });
+
+  it("is a no-op when the runId is not in runHistory", () => {
+    usePanelStore.getState().setRunHistory([
+      summary({ id: "run-1", title: null }),
+    ]);
+
+    // Capture state, attempt update on missing id, verify nothing changed.
+    const before = usePanelStore.getState().runHistory;
+    usePanelStore.getState().updateRunSummary("nonexistent", { title: "ghost" });
+    const after = usePanelStore.getState().runHistory;
+    expect(after).toEqual(before);
+  });
+
+  it("preserves other fields when patching only title", () => {
+    usePanelStore.getState().setRunHistory([
+      summary({
+        id: "run-1",
+        title: null,
+        userMessage: "Original message",
+        agentNames: ["Riley", "Morgan"],
+        archetypes: ["researcher", "writer"],
+        briefCount: 2,
+      }),
+    ]);
+
+    usePanelStore.getState().updateRunSummary("run-1", { title: "Renamed" });
+
+    const stored = usePanelStore.getState().runHistory[0];
+    expect(stored.title).toBe("Renamed");
+    expect(stored.userMessage).toBe("Original message");
+    expect(stored.agentNames).toEqual(["Riley", "Morgan"]);
+    expect(stored.archetypes).toEqual(["researcher", "writer"]);
+    expect(stored.briefCount).toBe(2);
   });
 });
 

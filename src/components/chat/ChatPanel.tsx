@@ -157,6 +157,8 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               id: string;
               startedAt: string;
               status: string;
+              userMessage?: string;
+              title?: string | null;
               briefs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
               specialistOutputs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
             };
@@ -184,6 +186,8 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 agentNames,
                 archetypes,
                 briefCount: briefList.length,
+                userMessage: r.userMessage,
+                title: r.title ?? null,
               };
             });
             store.setRunHistory(summaries);
@@ -352,6 +356,12 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             // Sprint 1.3: thread the user's chosen execution mode (auto vs interactive).
             // Server stores it but doesn't act on it yet — Sprint 4 (10a.4) adds the countdown gate.
             executionMode: usePanelStore.getState().executionMode,
+            // The workflow run currently displayed in the workspace panel, if any.
+            // The orchestrator uses this as deterministic context: when the user
+            // says "revise this", it knows which run "this" refers to. Read at send
+            // time so it reflects the run shown in the panel right now (e.g. if
+            // the user clicked an older pill, that pill's run is the context).
+            activeRunId: usePanelStore.getState().activeRunId ?? undefined,
           }),
         });
 
@@ -394,6 +404,10 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               // NOT swap to this run yet — that happens on the `decomposition`
               // event via `beginNewRun`, so the prior run stays visible until
               // there's real new-run data to display.
+              //
+              // Pass `content` (the user's request) as `userMessage` so the new
+              // pill has a meaningful label immediately, even before Haiku's
+              // AI-generated title arrives via the decomposition step.
               usePanelStore.getState().appendToRunHistory({
                 id: json.runId as string,
                 startedAt: new Date().toISOString(),
@@ -401,6 +415,8 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 agentNames: [],
                 archetypes: [],
                 briefCount: 0,
+                userMessage: content,
+                title: null,
               });
               // Live request created a run → this conversation now has runs.
               // After the stream finishes, MessageBubble will use pills for any

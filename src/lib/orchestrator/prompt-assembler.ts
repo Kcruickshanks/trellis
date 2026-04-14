@@ -1,4 +1,4 @@
-import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts, PriorAgentWork } from "./types";
+import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts, PriorAgentWork, WorkspaceRunContext } from "./types";
 import { hasAnyToolUse } from "./types";
 import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
@@ -196,6 +196,10 @@ You are part of Trellis, an AI team platform where users build personalized team
 /**
  * Build a handoff envelope for a direct answer (no team).
  * R5: memoryBlock injected between base prompt and PCP block.
+ *
+ * `workspaceBlock`, when provided, is appended onto the user message so the
+ * team lead "reads" the run the user is currently viewing as part of the
+ * request. Cache-friendly: the system prompt stays stable.
  */
 export function assembleDirectHandoff(
   directPrompt: string,
@@ -203,6 +207,7 @@ export function assembleDirectHandoff(
   history: ChatMessage[],
   contextSections?: ContextSection[],
   memoryBlock?: string,
+  workspaceBlock?: string | null,
 ): HandoffEnvelope {
   let systemPrompt = directPrompt;
 
@@ -214,9 +219,11 @@ export function assembleDirectHandoff(
     systemPrompt += buildPcpBlock(contextSections);
   }
 
+  const userContent = workspaceBlock ? message + workspaceBlock : message;
+
   return {
     systemPrompt,
-    messages: [...history, { role: "user", content: message }],
+    messages: [...history, { role: "user", content: userContent }],
   };
 }
 
@@ -251,6 +258,81 @@ export function truncateForPriorWork(content: string, maxChars = 4000): string {
   return `${head}\n\n[…truncated — full version visible in the workspace panel]`;
 }
 
+/** Friendlier version of formatRelativeAge that always returns "ago" form. */
+function formatAgoLabel(date: Date): string {
+  return formatRelativeAge(date);
+}
+
+/**
+ * Build the full workspace-context block injected into the dispatched
+ * specialist's handoff and the team lead's direct-answer message. Returns
+ * null when the context is empty (no done outputs) so the caller can skip
+ * appending an empty header.
+ *
+ * Per-output truncation: 4000 chars (`truncateForPriorWork`). Total cap:
+ * 8000 chars. Enforcement order is "overall first, then per-output" — if
+ * the sum of output lengths blows the total cap, each output is given a
+ * proportional share of the budget so every specialist still gets some
+ * representation, then `truncateForPriorWork` finalizes each one.
+ */
+export function buildWorkspaceContextBlock(
+  ctx: WorkspaceRunContext | null,
+  perOutputMaxChars = 4000,
+  totalMaxChars = 8000,
+): string | null {
+  if (!ctx || ctx.outputs.length === 0) return null;
+
+  // Pre-budget: if the unconstrained total would exceed totalMaxChars,
+  // distribute fairly across outputs so each gets at least its share.
+  const totalRaw = ctx.outputs.reduce((acc, o) => acc + o.content.length, 0);
+  const fairShare =
+    totalRaw > totalMaxChars
+      ? Math.floor(totalMaxChars / ctx.outputs.length)
+      : perOutputMaxChars;
+  const cap = Math.min(perOutputMaxChars, fairShare);
+
+  const ago = formatAgoLabel(ctx.startedAt);
+  const sections: string[] = [];
+  sections.push(
+    `## Content in the User's Workspace Panel\nThe user is currently looking at a workflow run from ${ago}. Their original request for that run was:\n> ${ctx.userMessage.replace(/\n/g, ' ')}`,
+  );
+
+  for (const output of ctx.outputs) {
+    const body = truncateForPriorWork(output.content, cap);
+    sections.push(`### ${output.agentName}'s ${output.role} Output\n${body}`);
+  }
+
+  sections.push(
+    `---\nThe user is viewing this run right now. When they refer to "this", "the blog post", "the research", or similar, they mean the content above. Reference specific sections by name when revising. Do not rewrite from scratch unless explicitly asked.`,
+  );
+
+  return `\n\n${sections.join('\n\n')}`;
+}
+
+/**
+ * Build a lightweight workspace-context preview for the decomposition step.
+ * Haiku writes the briefs and needs to know who produced what (so it can
+ * route the new work appropriately) but doesn't need full output content —
+ * the dispatched specialist receives that via `buildWorkspaceContextBlock`
+ * at handoff time. Each agent gets at most 200 chars of preview.
+ *
+ * Returns null when the context is empty.
+ */
+export function buildWorkspaceContextSummary(ctx: WorkspaceRunContext | null): string | null {
+  if (!ctx || ctx.outputs.length === 0) return null;
+  const ago = formatAgoLabel(ctx.startedAt);
+  const lines: string[] = [];
+  lines.push(`The user is viewing a prior workflow run from ${ago}. Their original request was: "${ctx.userMessage.slice(0, 200)}"`);
+  lines.push('Specialists who produced output in that run:');
+  for (const output of ctx.outputs) {
+    const preview = output.content.slice(0, 200).replace(/\s+/g, ' ').trim();
+    const ellipsis = output.content.length > 200 ? '…' : '';
+    lines.push(`- **${output.agentName}** (${output.role}): ${preview}${ellipsis}`);
+  }
+  lines.push('When the user refers to "this", "the blog post", "the research", etc., they mean the run above. Pick the specialist whose past output most closely matches what the user is asking to update or build on. The dispatched specialist will receive the full content of that run automatically — do NOT copy the content into the brief\'s relevantContext field.');
+  return `\n\n## Workspace Context (User Is Viewing This Run)\n${lines.join('\n')}`;
+}
+
 /**
  * Build a handoff envelope for an agent call.
  *
@@ -269,6 +351,7 @@ export function assembleAgentHandoff(
   memoryBlock?: string,
   brief?: TaskBrief,
   priorWork?: PriorAgentWork,
+  workspaceBlock?: string | null,
 ): HandoffEnvelope {
   // R5: build base prompt, inject memory block, then PCP, then guardrail (must be last)
   let basePrompt = compileSystemPrompt(agent);
@@ -276,19 +359,28 @@ export function assembleAgentHandoff(
   if (contextSections && contextSections.length > 0) basePrompt += buildPcpBlock(contextSections);
   const systemPrompt = agent.isTeamLead ? basePrompt : basePrompt + SPECIALIST_GUARDRAIL;
 
-  // Build the optional "Your Most Recent Work in This Conversation" section.
-  // Only injected on fresh dispatches (priorOutputs empty): a pipeline continuation
-  // already carries the upstream agents' outputs via priorOutputs and doesn't need
-  // prior-run content on top of that.
-  const priorWorkSection = priorWork && priorOutputs.length === 0
-    ? `\n\n## Your Most Recent Work in This Conversation\n[From a run started ${formatRelativeAge(priorWork.runStartedAt)}]\n\n${truncateForPriorWork(priorWork.content)}\n\n---\nThis is your most recent output from earlier in this conversation. The user's new request may be a revision, continuation, or new task related to this prior work. Reference it only if relevant to the current task.`
-    : "";
+  // Choose ONE context section for fresh dispatches:
+  //   1. workspaceBlock — user explicitly pinned a run via the workspace panel
+  //      (highest signal: deterministic content the user is looking at right now)
+  //   2. priorWork — the dispatched agent's own most-recent done output as a
+  //      fallback (per-agent map from Part A)
+  //   3. nothing
+  // Pipeline continuations (priorOutputs.length > 0) skip both — the upstream
+  // agents' outputs are already in the priorOutputs array.
+  let injectedSection = "";
+  if (priorOutputs.length === 0) {
+    if (workspaceBlock) {
+      injectedSection = workspaceBlock;
+    } else if (priorWork) {
+      injectedSection = `\n\n## Your Most Recent Work in This Conversation\n[From a run started ${formatRelativeAge(priorWork.runStartedAt)}]\n\n${truncateForPriorWork(priorWork.content)}\n\n---\nThis is your most recent output from earlier in this conversation. The user's new request may be a revision, continuation, or new task related to this prior work. Reference it only if relevant to the current task.`;
+    }
+  }
 
   if (priorOutputs.length === 0) {
     // When a brief is present, the specialist gets ONLY the brief — no history.
     // The brief's relevantContext carries forward what matters.
     if (brief) {
-      const briefMessage = briefToUserMessage(brief) + priorWorkSection;
+      const briefMessage = briefToUserMessage(brief) + injectedSection;
       return {
         systemPrompt,
         messages: [{ role: 'user', content: briefMessage }],
@@ -296,7 +388,7 @@ export function assembleAgentHandoff(
     }
     return {
       systemPrompt,
-      messages: [...history, { role: "user", content: message + priorWorkSection }],
+      messages: [...history, { role: "user", content: message + injectedSection }],
     };
   }
 
@@ -384,6 +476,10 @@ const DECOMPOSE_TASK_TOOL: Tool = {
   input_schema: {
     type: "object" as const,
     properties: {
+      title: {
+        type: "string",
+        description: "A 4-7 word title summarizing this request. Becomes the label on the workspace run pill so the user can identify it later. Concrete and content-focused (e.g. 'Llama market research', 'Blog: AI team workflows', 'Q3 outlook draft'). NOT generic words like 'Research request' or 'Writing task'.",
+      },
       kickoffMessage: {
         type: "string",
         description: "1-2 sentences for the user explaining what the team will do. Address user directly. Do NOT promise specific outcomes.",
@@ -405,7 +501,7 @@ const DECOMPOSE_TASK_TOOL: Tool = {
         },
       },
     },
-    required: ["kickoffMessage", "briefs"],
+    required: ["title", "kickoffMessage", "briefs"],
   },
 };
 
@@ -466,6 +562,7 @@ export function assembleDecomposition(
   specialists: AgentTemplate[],
   memoryBlock: string,
   isSequential: boolean,
+  workspaceSummary?: string | null,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: 'tool'; name: string } } {
   const specialistList = specialists
     .map((s) => `- ${s.id}: ${s.name} (${s.role})${s.domain ? ` — ${s.domain}` : ''}`)
@@ -477,6 +574,7 @@ export function assembleDecomposition(
 
   let systemPrompt = directPrompt;
   if (memoryBlock) systemPrompt += memoryBlock;
+  if (workspaceSummary) systemPrompt += workspaceSummary;
 
   systemPrompt += `\n\n## Task Decomposition
 You MUST break down the user's request into scoped task briefs — one brief per specialist. The "briefs" array is REQUIRED and must contain exactly ${specialists.length} entries, one for each specialist listed below.
@@ -493,7 +591,8 @@ Rules:
 - The "task" field must start with a verb: "Research...", "Write...", "Analyze..."
 - The "avoidance" field must prevent role bleed: researchers don't write content, writers don't re-research.
 - The "relevantContext" field: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. If the current message is self-contained, OMIT this field entirely.
-- The kickoffMessage: 1-2 sentences explaining the plan to the user. Do NOT promise specific outcomes or timelines.`;
+- The kickoffMessage: 1-2 sentences explaining the plan to the user. Do NOT promise specific outcomes or timelines.
+- The "title" field: a 4-7 word label that captures the SUBSTANCE of the request, used as the run's pill in the user's workspace history. Be concrete: "Llama market research", "Blog: AI team workflows", "Q3 outlook draft". Avoid generic phrases like "Research request" or "Team task" — the title must let the user identify this run weeks later.`;
 
   return {
     systemPrompt,
@@ -584,8 +683,12 @@ export function parseDecompositionToolCall(
     return null;
   }
 
-  console.log('[decompose] Success:', briefs.length, 'briefs for agents:', briefs.map(b => b.agentName).join(', '));
-  return { kickoffMessage, briefs };
+  // Optional title: trim, length-cap at 120 (matches workflow.setTitle), drop if empty.
+  const rawTitle = typeof input.title === 'string' ? input.title.trim() : '';
+  const title = rawTitle.length > 0 && rawTitle.length <= 120 ? rawTitle : undefined;
+
+  console.log('[decompose] Success:', briefs.length, 'briefs for agents:', briefs.map(b => b.agentName).join(', '), title ? `title="${title}"` : 'no title');
+  return { kickoffMessage, briefs, title };
 }
 
 /**

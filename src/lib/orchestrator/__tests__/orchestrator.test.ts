@@ -587,6 +587,8 @@ describe("orchestrator — prior specialist work threading", () => {
     id: string;
     specialistOutputs: SpecialistOutput[];
     startedAt?: Date;
+    title?: string | null;
+    userMessage?: string;
   }): WorkflowRun {
     return {
       id: overrides.id,
@@ -598,9 +600,10 @@ describe("orchestrator — prior specialist work threading", () => {
       templateId: null,
       triggerSource: "chat",
       triggerMetadata: {},
-      userMessage: "prior request",
+      userMessage: overrides.userMessage ?? "prior request",
       kickoffMessage: null,
       executionMode: "interactive",
+      title: overrides.title ?? null,
       status: "done",
       briefs: [],
       taskStatuses: {},
@@ -780,6 +783,393 @@ describe("orchestrator — prior specialist work threading", () => {
     expect(morganHandoff).not.toContain("## Your Most Recent Work in This Conversation");
     // But Morgan DOES get Riley's fresh-run output as expected (existing behavior).
     expect(morganHandoff).toContain("Fresh research");
+  });
+});
+
+describe("orchestrator — workspace context (activeRunId)", () => {
+  // Kyle's bug report: clicking an old pill, then asking "revise the blog post"
+  // dispatched Casey but Casey didn't have the blog. The fix is to use the
+  // activeRunId as a deterministic context signal — the dispatched specialist
+  // gets ALL outputs from the run the user is pinning, not just their own
+  // most-recent per-agent output.
+
+  function priorOutputForCtx(overrides: Partial<SpecialistOutput> & { agentId: string; agentName: string }): SpecialistOutput {
+    return {
+      agentId: overrides.agentId,
+      agentName: overrides.agentName,
+      role: overrides.role ?? "Writer",
+      archetype: overrides.archetype,
+      type: "text" as const,
+      content: overrides.content ?? "",
+      toolActivities: [],
+      sourceUrls: [],
+      status: overrides.status ?? "done",
+      startedAt: overrides.startedAt ?? new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+      endedAt: overrides.endedAt,
+    };
+  }
+
+  function workspaceRun(id: string, outputs: SpecialistOutput[], userMessage = "Write the blog post"): WorkflowRun {
+    return {
+      id,
+      userId: TEST_USER_ID,
+      projectId: null,
+      conversationId: "conv-1",
+      sessionId: null,
+      messageId: null,
+      templateId: null,
+      triggerSource: "chat",
+      triggerMetadata: {},
+      userMessage,
+      kickoffMessage: null,
+      executionMode: "interactive",
+      title: null,
+      status: "done",
+      briefs: [],
+      taskStatuses: {},
+      specialistOutputs: outputs,
+      reviewVerdict: "approve",
+      reviewFeedback: null,
+      startedAt: new Date(Date.now() - 30 * 60 * 1000),
+      updatedAt: new Date(),
+      endedAt: new Date(),
+    };
+  }
+
+  it("Casey-revise case: dispatched Casey gets Morgan's blog from the active run", async () => {
+    // The exact scenario Kyle reported: Morgan wrote a blog earlier, Kyle pins
+    // that run, asks the team lead to revise, router dispatches Casey, and
+    // Casey must receive Morgan's blog body (NOT Casey's own stale notes).
+    const capturedSpecialistMessages: string[] = [];
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Revise the blog post", focus: "Less AI-sounding", avoidance: "Do not start over" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        capturedSpecialistMessages.push(messages[messages.length - 1]?.content ?? "");
+        yield { type: "text" as const, content: "Revised." };
+      },
+    });
+
+    const morganBlog = priorOutputForCtx({
+      agentId: "writer",
+      agentName: "Morgan",
+      role: "Writer",
+      content: "Why Working With Your AI Team Changes Everything — original blog body Morgan produced.",
+    });
+    // Casey's stale review notes from a different run (the per-agent map fallback)
+    const caseyStaleNotes = priorOutputForCtx({
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+      content: "Stale review notes from an unrelated earlier task.",
+    });
+    const pinnedRun = workspaceRun("run-blog", [morganBlog]);
+    const otherRun = workspaceRun("run-other", [caseyStaleNotes], "Different earlier request");
+
+    const mockWorkflow = createMockWorkflow({
+      runId: "run-current",
+      priorRuns: [pinnedRun, otherRun],
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage(
+        "Make the blog post less AI-sounding",
+        "conv-1",
+        TEST_USER_ID,
+        TEST_SESSION_ID,
+        { activeRunId: "run-blog" },
+      ),
+    );
+
+    expect(capturedSpecialistMessages.length).toBeGreaterThan(0);
+    const handoff = capturedSpecialistMessages[0];
+    // Casey gets the workspace-context block, NOT the per-agent priorWork header
+    expect(handoff).toContain("Content in the User's Workspace Panel");
+    expect(handoff).not.toContain("Your Most Recent Work in This Conversation");
+    // Casey gets Morgan's blog (the producer of the content the user is pointing at)
+    expect(handoff).toContain("Morgan");
+    expect(handoff).toContain("Why Working With Your AI Team Changes Everything");
+    expect(handoff).toContain("original blog body Morgan produced");
+    // Casey's stale notes from a different run are NOT injected
+    expect(handoff).not.toContain("Stale review notes from an unrelated earlier task");
+  });
+
+  it("falls back to priorWork when activeRunId points at a nonexistent run", async () => {
+    // Stale activeRunId (e.g., user clicked a pill, then someone deleted that
+    // run). Should not crash — should fall through to the per-agent priorWork
+    // map as if no activeRunId was provided.
+    const capturedSpecialistMessages: string[] = [];
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        capturedSpecialistMessages.push(messages[messages.length - 1]?.content ?? "");
+        yield { type: "text" as const, content: "Reviewed." };
+      },
+    });
+
+    // Casey has prior work from a previous run — this should be the fallback
+    const caseyPrior = priorOutputForCtx({
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+      content: "Casey's actual prior review.",
+    });
+    const mockWorkflow = createMockWorkflow({
+      runId: "run-current",
+      priorRuns: [workspaceRun("run-real", [caseyPrior])],
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage(
+        "Review again",
+        "conv-1",
+        TEST_USER_ID,
+        TEST_SESSION_ID,
+        { activeRunId: "11111111-1111-1111-1111-111111111111" },
+      ),
+    );
+
+    const handoff = capturedSpecialistMessages[0] ?? "";
+    expect(handoff).not.toContain("Content in the User's Workspace Panel");
+    // priorWork fallback fires: Casey gets her own previous review
+    expect(handoff).toContain("Your Most Recent Work in This Conversation");
+    expect(handoff).toContain("Casey's actual prior review");
+  });
+
+  it("yields no workspace context when the active run has no done outputs", async () => {
+    // Edge case: user clicked a pill while the run was still streaming. All
+    // outputs are status:'running'. Should not inject an empty header.
+    const capturedSpecialistMessages: string[] = [];
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (_config, messages) {
+        capturedSpecialistMessages.push(messages[messages.length - 1]?.content ?? "");
+        yield { type: "text" as const, content: "Done." };
+      },
+    });
+
+    const runningOutput = priorOutputForCtx({
+      agentId: "writer",
+      agentName: "Morgan",
+      role: "Writer",
+      status: "running",
+      content: "Half-written draft",
+    });
+    const mockWorkflow = createMockWorkflow({
+      runId: "run-current",
+      priorRuns: [workspaceRun("run-inflight", [runningOutput])],
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage(
+        "Review",
+        "conv-1",
+        TEST_USER_ID,
+        TEST_SESSION_ID,
+        { activeRunId: "run-inflight" },
+      ),
+    );
+
+    const handoff = capturedSpecialistMessages[0] ?? "";
+    // No workspace context: the only output was still running
+    expect(handoff).not.toContain("Content in the User's Workspace Panel");
+    // No priorWork either (the running output filtered out)
+    expect(handoff).not.toContain("Your Most Recent Work in This Conversation");
+  });
+
+  it("threads workspace context through the team lead's direct answer", async () => {
+    // When the user asks an open question while pinning a run, the team lead's
+    // direct answer should "see" the run content so it can answer accurately.
+    const capturedDirectMessages: string[] = [];
+    const mock = createMockAgentExecution({
+      executeAgent: async () => routerResult("direct"),
+      streamAgent: async function* (_config, messages) {
+        capturedDirectMessages.push(messages[messages.length - 1]?.content ?? "");
+        yield { type: "text" as const, content: "Here's a summary." };
+      },
+    });
+
+    const morganBlog = priorOutputForCtx({
+      agentId: "writer",
+      agentName: "Morgan",
+      role: "Writer",
+      content: "Original blog content for the workspace.",
+    });
+    const mockWorkflow = createMockWorkflow({
+      runId: "run-current",
+      priorRuns: [workspaceRun("run-pinned", [morganBlog])],
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage(
+        "Summarize what's in front of me",
+        "conv-1",
+        TEST_USER_ID,
+        TEST_SESSION_ID,
+        { activeRunId: "run-pinned" },
+      ),
+    );
+
+    // Team lead's direct-answer message included the workspace context
+    expect(capturedDirectMessages.length).toBeGreaterThan(0);
+    const lastDirect = capturedDirectMessages[capturedDirectMessages.length - 1];
+    expect(lastDirect).toContain("Content in the User's Workspace Panel");
+    expect(lastDirect).toContain("Original blog content for the workspace");
+  });
+
+  it("persists the AI-generated title via workflow.setTitle", async () => {
+    // When Haiku produces a title in the decomposition tool call, the
+    // orchestrator should fire workflow.setTitle so the run-history strip
+    // shows it instead of relative time.
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult(
+            [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
+            { title: "Blog revision: AI tone fixes" },
+          );
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Reviewed." };
+      },
+    });
+
+    const mockWorkflow = createMockWorkflow({ runId: "run-fresh" });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage("Review the blog", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+    // Drain pending wfSafe writes (queued behind any earlier writes)
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockWorkflow.__setTitleCalls).toHaveLength(1);
+    expect(mockWorkflow.__setTitleCalls[0]).toEqual({
+      runId: "run-fresh",
+      title: "Blog revision: AI tone fixes",
+    });
+  });
+
+  it("does NOT call setTitle when Haiku omits the title", async () => {
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
+        if (executeCallCount === 2)
+          return decompositionResult([
+            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
+          ]);
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Reviewed." };
+      },
+    });
+
+    const mockWorkflow = createMockWorkflow({ runId: "run-fresh" });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: mockWorkflow,
+    });
+    await collectEvents(
+      orchestrator.handleMessage("Review the blog", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockWorkflow.__setTitleCalls).toHaveLength(0);
   });
 });
 

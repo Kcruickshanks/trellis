@@ -194,6 +194,36 @@ describe("createWorkflowModule", () => {
     });
   });
 
+  describe("setTitle", () => {
+    it("writes a trimmed title to the row", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test" });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.setTitle({ runId: "run-test", title: "  Llama market research  " });
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect((row as { title?: string }).title).toBe("Llama market research");
+    });
+
+    it("rejects empty / whitespace-only titles", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test" });
+      const { db } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await expect(mod.setTitle({ runId: "run-test", title: "" })).rejects.toThrow("empty");
+      await expect(mod.setTitle({ runId: "run-test", title: "   " })).rejects.toThrow("empty");
+    });
+
+    it("rejects titles longer than 120 characters", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test" });
+      const { db } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      const tooLong = "x".repeat(121);
+      await expect(mod.setTitle({ runId: "run-test", title: tooLong })).rejects.toThrow("120");
+    });
+  });
+
   describe("getRunsByConversation", () => {
     it("returns all runs for a conversation, scoped by user", async () => {
       const { db } = createMockWorkflowDb([

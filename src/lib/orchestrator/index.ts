@@ -10,6 +10,7 @@ import type {
   ToolCounts,
   HandleMessageOptions,
   PriorAgentWork,
+  WorkspaceRunContext,
 } from "./types";
 import { createToolCounts, recordToolUse } from "./types";
 import type { TeamTemplate } from "../shared-types/team";
@@ -30,6 +31,8 @@ import {
   assembleSynthesisHandoff,
   parseReviewToolCall,
   buildMemoryBlock,
+  buildWorkspaceContextBlock,
+  buildWorkspaceContextSummary,
   type ReviewResult,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
@@ -74,6 +77,12 @@ export function createOrchestrator({
   /**
    * Decompose a user request into scoped task briefs for specialists.
    * Uses Haiku for fast, cheap structured output. Returns null on any failure.
+   *
+   * `workspaceSummary`, when present, gives Haiku a lightweight summary of the
+   * workflow run the user is currently viewing in the workspace panel — so it
+   * can write briefs that reference "the existing blog post" by the right
+   * specialist. The full content goes to the dispatched specialist via
+   * workspaceHandoffBlock at handoff time, not into the brief.
    */
   async function decomposeTask(
     message: string,
@@ -82,6 +91,7 @@ export function createOrchestrator({
     memoryBlock: string,
     isSequential: boolean,
     sessionId: string,
+    workspaceSummary?: string | null,
   ): Promise<DecompositionResult | null> {
     try {
       const envelope = assembleDecomposition(
@@ -91,6 +101,7 @@ export function createOrchestrator({
         specialists,
         memoryBlock,
         isSequential,
+        workspaceSummary,
       );
       const result = await agentExecution.executeAgent(
         {
@@ -209,7 +220,8 @@ export function createOrchestrator({
     options?: HandleMessageOptions,
   ): AsyncIterable<OrchestratorEvent> {
     const executionMode = options?.executionMode ?? "interactive";
-    console.log(`[orchestrator] mode=${executionMode}`);
+    const activeRunId = options?.activeRunId ?? null;
+    console.log(`[orchestrator] mode=${executionMode}${activeRunId ? `, activeRunId=${activeRunId}` : ''}`);
     // Sprint 1.3: executionMode is wired but not yet acted on. Sprint 4 (10a.4)
     // adds the countdown gate that branches on this value.
     // Load PCP sections up front:
@@ -251,6 +263,42 @@ export function createOrchestrator({
         });
       }
     }
+
+    // Workspace context: when the user is viewing a specific run in the panel,
+    // build a deterministic block containing ALL of that run's done outputs.
+    // This is the user's explicit "I mean THIS run" signal — overrides the
+    // per-agent priorWork map for the dispatched specialist and gives the
+    // team lead + decomposition step the same context the user is looking at.
+    let workspaceContext: WorkspaceRunContext | null = null;
+    if (activeRunId) {
+      const activeRun = priorRuns.find((r) => r.id === activeRunId);
+      if (activeRun) {
+        const doneOutputs = activeRun.specialistOutputs.filter(
+          (o) => o.status === "done" && o.content,
+        );
+        if (doneOutputs.length > 0) {
+          workspaceContext = {
+            runId: activeRun.id,
+            userMessage: activeRun.userMessage,
+            startedAt: new Date(activeRun.startedAt),
+            outputs: doneOutputs.map((o) => ({
+              agentId: o.agentId,
+              agentName: o.agentName,
+              role: o.role,
+              archetype: o.archetype,
+              content: o.content,
+            })),
+          };
+          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} with ${doneOutputs.length} outputs`);
+        } else {
+          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} found but has no done outputs — falling back to priorWork`);
+        }
+      } else {
+        console.log(`[orchestrator] workspace context: activeRunId ${activeRunId.slice(0, 8)} not in priorRuns (deleted or stale) — falling back to priorWork`);
+      }
+    }
+    const workspaceHandoffBlock = buildWorkspaceContextBlock(workspaceContext);
+    const workspaceDecompositionPreview = buildWorkspaceContextSummary(workspaceContext);
 
     // Touch session to keep it alive
     session.touchSession(sessionId).catch(err => console.warn('[orchestrator]', err?.message ?? err));
@@ -309,17 +357,19 @@ export function createOrchestrator({
 
     try {
       if (decision.intent === "direct") {
-        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock, priorWorkByAgent, decision.missingRole);
+        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock, priorWorkByAgent, workspaceHandoffBlock, workspaceDecompositionPreview, decision.missingRole);
       } else if (decision.intent === "single_agent") {
         yield* handleSingleAgent(
           decision.agentId, message, history, conversationId,
           baseSections, allSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
+          workspaceHandoffBlock, workspaceDecompositionPreview,
           { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
         );
       } else {
         yield* handleTeam(
           message, history, conversationId,
           baseSections, allSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
+          workspaceHandoffBlock, workspaceDecompositionPreview,
           { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
         );
       }
@@ -349,6 +399,8 @@ export function createOrchestrator({
     userId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
     priorWorkByAgent: Map<string, PriorAgentWork>,
+    workspaceHandoffBlock: string | null,
+    workspaceDecompositionPreview: string | null,
     routerMissingRole?: string,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
@@ -395,6 +447,7 @@ export function createOrchestrator({
             yield* handleSingleAgent(
               targetAgent.id, input.task, history, conversationId,
               baseSections, contextSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
+              workspaceHandoffBlock, workspaceDecompositionPreview,
             );
             return;
           }
@@ -416,7 +469,13 @@ export function createOrchestrator({
     }
 
     // ── Normal direct response (team lead answers) ──────────────────────────────
-    const envelope = assembleDirectHandoff(directAnswerPrompt, message, history, contextSections, memoryBlock);
+    // Inject the workspace context block (the run the user is currently viewing)
+    // into the user message so the team lead can answer accurately about
+    // "the blog post" / "this revision" instead of hallucinating.
+    const envelope = assembleDirectHandoff(
+      directAnswerPrompt, message, history, contextSections, memoryBlock,
+      workspaceHandoffBlock,
+    );
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
     const directResolved = tools.resolveToolsForAgent("team_lead");
@@ -721,6 +780,8 @@ export function createOrchestrator({
     sessionId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
     priorWorkByAgent: Map<string, PriorAgentWork>,
+    workspaceHandoffBlock: string | null,
+    workspaceDecompositionPreview: string | null,
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
@@ -736,7 +797,7 @@ export function createOrchestrator({
     if (!agent) {
       // NOTE: When falling back to direct, we don't have baseSections available here.
       // Use allContextSections for both parameters as a fallback.
-      yield* handleDirect(message, history, conversationId, allContextSections, allContextSections, sessionId, userId, getAgentMemoryBlock, priorWorkByAgent);
+      yield* handleDirect(message, history, conversationId, allContextSections, allContextSections, sessionId, userId, getAgentMemoryBlock, priorWorkByAgent, workspaceHandoffBlock, workspaceDecompositionPreview);
       return;
     }
     const memoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
@@ -766,9 +827,16 @@ export function createOrchestrator({
     const debouncer = createContentDebouncer();
 
     // Decompose the request into a scoped brief for this specialist
-    const decomposition = await decomposeTask(message, history, [agent], memoryBlock, false, sessionId);
+    const decomposition = await decomposeTask(message, history, [agent], memoryBlock, false, sessionId, workspaceDecompositionPreview);
     const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
     console.log(`[orchestrator] single_agent decomposition: ${decomposition ? 'success' : 'null'}, brief: ${brief ? 'found' : 'missing'}`);
+
+    // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
+    // Only fires once per run (decomposition runs once before dispatch).
+    if (runId && decomposition?.title) {
+      const aiTitle = decomposition.title;
+      wfSafe(runId, () => workflow?.setTitle({ runId, title: aiTitle }));
+    }
 
     // Emit decomposition event for workspace panel — ALWAYS, even on fallback,
     // so the panel never silently shows empty state while the specialist runs.
@@ -812,7 +880,7 @@ export function createOrchestrator({
     }
 
     const priorWork = priorWorkByAgent.get(agent.id);
-    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock, brief, priorWork);
+    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock, brief, priorWork, workspaceHandoffBlock);
     const verb = ROLE_VERBS[agent.role] ?? "working";
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
     console.log(`[orchestrator] Agent "${agent.name}" (archetype: ${agent.archetype ?? "none"}) → ${agentResolved.tools.length} tools, executor: ${agentResolved.executor ? "yes" : "no"}`);
@@ -926,6 +994,8 @@ export function createOrchestrator({
     sessionId: string,
     getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
     priorWorkByAgent: Map<string, PriorAgentWork>,
+    workspaceHandoffBlock: string | null,
+    workspaceDecompositionPreview: string | null,
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
@@ -940,6 +1010,7 @@ export function createOrchestrator({
       yield* handleSingleAgent(
         specialists[0].id, message, history, conversationId,
         contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock, priorWorkByAgent,
+        workspaceHandoffBlock, workspaceDecompositionPreview,
         wfOpts,
       );
       return;
@@ -977,8 +1048,14 @@ export function createOrchestrator({
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
     const teamLeadMemory = await getAgentMemoryBlock("team_lead", teamLead?.id);
-    const decomposition = await decomposeTask(message, history, specialists, teamLeadMemory, needsSequential, sessionId);
+    const decomposition = await decomposeTask(message, history, specialists, teamLeadMemory, needsSequential, sessionId, workspaceDecompositionPreview);
     console.log(`[orchestrator] team decomposition: ${decomposition ? 'success' : 'null'}, briefs: ${decomposition?.briefs.length ?? 0}`);
+
+    // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
+    if (runId && decomposition?.title) {
+      const aiTitle = decomposition.title;
+      wfSafe(runId, () => workflow?.setTitle({ runId, title: aiTitle }));
+    }
 
     // Build agentMeta for the workspace panel (used in both success and fallback paths)
     const agentMeta: Record<string, { archetype?: string; role?: string }> = {};
@@ -1048,13 +1125,13 @@ export function createOrchestrator({
           : message;
 
         // Each agent receives the prior agents' outputs as context.
-        // priorWork is only meaningful for the FIRST agent in a sequential pipeline
-        // (outputs is empty then); downstream agents already have outputs from the
-        // upstream specialists in this run, so assembleAgentHandoff will discard
-        // priorWork via the `priorOutputs.length === 0` guard.
+        // priorWork / workspaceHandoffBlock are only meaningful for the FIRST agent
+        // in a sequential pipeline (outputs is empty then); downstream agents
+        // already have outputs from the upstream specialists in this run, so
+        // assembleAgentHandoff discards both via the `priorOutputs.length === 0` guard.
         const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
         const agentPriorWork = priorWorkByAgent.get(agent.id);
-        const envelope = assembleAgentHandoff(agent, effectiveMessage, history, outputs, contextSections, agentMemoryBlock, brief, agentPriorWork);
+        const envelope = assembleAgentHandoff(agent, effectiveMessage, history, outputs, contextSections, agentMemoryBlock, brief, agentPriorWork, workspaceHandoffBlock);
         const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
         // Downstream agents in a sequential pipeline (e.g., Writer after Researcher) don't get
@@ -1181,7 +1258,7 @@ export function createOrchestrator({
           const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
           const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
           const agentPriorWork = priorWorkByAgent.get(agent.id);
-          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, agentMemoryBlock, brief, agentPriorWork);
+          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, agentMemoryBlock, brief, agentPriorWork, workspaceHandoffBlock);
           let fullContent = "";
           let wasTruncated = false;
           const chunks: OrchestratorEvent[] = [];

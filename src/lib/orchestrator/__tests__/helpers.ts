@@ -197,6 +197,13 @@ export function createMockMemory(): MemoryModule {
   };
 }
 
+/** Mock workflow module augmented with a few inspection hooks tests can read.
+ *  `__setTitleCalls` records each call to `setTitle` so tests can assert that
+ *  the orchestrator wired the decomposition title through to persistence. */
+export type MockWorkflow = WorkflowModule & {
+  __setTitleCalls: ReadonlyArray<{ runId: string; title: string }>;
+};
+
 /** Creates a mock WorkflowModule that tracks run state in memory.
  *  Mutation methods update an internal state object the same way the real
  *  workflow module would update rows in Postgres — so tests can drain an
@@ -213,7 +220,7 @@ export function createMockMemory(): MemoryModule {
  *  should return. Use this to simulate "Casey wrote a blog post earlier in
  *  this conversation" for follow-up-dispatch tests.
  */
-export function createMockWorkflow(options?: { runId?: string; priorRuns?: WorkflowRun[] }): WorkflowModule {
+export function createMockWorkflow(options?: { runId?: string; priorRuns?: WorkflowRun[] }): MockWorkflow {
   const runId = options?.runId ?? "run-test";
   const priorRuns = options?.priorRuns ?? [];
 
@@ -224,9 +231,13 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
     specialistOutputs: [] as SpecialistOutput[],
     reviewVerdict: null as ReviewVerdict | null,
     reviewFeedback: null as string | null,
+    title: null as string | null,
     status: "running" as WorkflowRunStatus,
     endedAt: null as Date | null,
   };
+
+  /** Captured `setTitle` calls — tests assert against this. */
+  const setTitleCalls: Array<{ runId: string; title: string }> = [];
 
   function snapshot(): WorkflowRun {
     return {
@@ -242,6 +253,7 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
       userMessage: "",
       kickoffMessage: state.kickoffMessage,
       executionMode: "interactive",
+      title: state.title,
       status: state.status,
       briefs: [...state.briefs],
       taskStatuses: { ...state.taskStatuses },
@@ -301,10 +313,17 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
       state.reviewVerdict = input.verdict;
       state.reviewFeedback = input.feedback ?? null;
     },
+    setTitle: async (input) => {
+      const trimmed = input.title?.trim() ?? "";
+      if (trimmed.length === 0) throw new Error("[mock-workflow] empty title");
+      state.title = trimmed;
+      setTitleCalls.push({ runId: input.runId, title: trimmed });
+    },
     finalize: async (input) => {
       state.status = input.status;
       state.endedAt = new Date();
     },
+    __setTitleCalls: setTitleCalls,
     getRunById: async ({ runId: queryId }) => {
       if (queryId === runId) return snapshot();
       const match = priorRuns.find((r) => r.id === queryId);
@@ -364,7 +383,8 @@ export function createMockContextProfile(): ContextProfileModule {
 
 /**
  * Build a mock executeAgent result for the decomposition step (decompose_task tool call).
- * Pass the same briefs array you want the orchestrator to dispatch with.
+ * Pass the same briefs array you want the orchestrator to dispatch with. Optionally
+ * provide a `title` to simulate Haiku producing a run title (otherwise omitted).
  */
 export function decompositionResult(
   briefs: Array<{
@@ -376,17 +396,17 @@ export function decompositionResult(
     relevantContext?: string;
     downstreamNote?: string;
   }>,
+  options?: { title?: string },
 ): { content: string; inputTokens: number; outputTokens: number; toolCalls: Array<{ name: string; input: Record<string, unknown> }> } {
+  const input: Record<string, unknown> = {
+    kickoffMessage: "Test kickoff message",
+    briefs,
+  };
+  if (options?.title) input.title = options.title;
   return {
     content: "",
     inputTokens: 100,
     outputTokens: 50,
-    toolCalls: [{
-      name: "decompose_task",
-      input: {
-        kickoffMessage: "Test kickoff message",
-        briefs,
-      },
-    }],
+    toolCalls: [{ name: "decompose_task", input }],
   };
 }

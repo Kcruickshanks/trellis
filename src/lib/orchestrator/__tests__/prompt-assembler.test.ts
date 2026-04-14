@@ -12,9 +12,11 @@ import {
   assembleSynthesisHandoff,
   buildMemoryBlock,
   truncateForPriorWork,
+  buildWorkspaceContextBlock,
+  buildWorkspaceContextSummary,
 } from "../prompt-assembler";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
-import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts, PriorAgentWork } from "../types";
+import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts, PriorAgentWork, WorkspaceRunContext } from "../types";
 import { createToolCounts, recordToolUse } from "../types";
 import type { ContextSection } from "../../context-profile/types";
 import type { ScoredMemory } from "../../memory/types";
@@ -269,6 +271,340 @@ describe("truncateForPriorWork", () => {
     const input = "🚀".repeat(3000); // each emoji = 2 code units
     const result = truncateForPriorWork(input, 2000);
     expect(result).toContain("[…truncated");
+  });
+});
+
+// ─── Workspace context helpers ─────────────────────────────────────────────
+
+function makeWorkspaceCtx(overrides?: Partial<WorkspaceRunContext>): WorkspaceRunContext {
+  return {
+    runId: "run-fixture",
+    userMessage: "Write a blog post about AI workflows",
+    startedAt: new Date(Date.now() - 30 * 60 * 1000), // 30m ago
+    outputs: [
+      {
+        agentId: "writer",
+        agentName: "Morgan",
+        role: "Writer",
+        archetype: "writer",
+        content: "Blog post body about AI workflows. Hook: ...",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe("buildWorkspaceContextBlock", () => {
+  it("returns null when ctx is null", () => {
+    expect(buildWorkspaceContextBlock(null)).toBeNull();
+  });
+
+  it("returns null when ctx has zero outputs", () => {
+    const ctx = makeWorkspaceCtx({ outputs: [] });
+    expect(buildWorkspaceContextBlock(ctx)).toBeNull();
+  });
+
+  it("includes a header, the user's original message, agent name, and content", () => {
+    const block = buildWorkspaceContextBlock(makeWorkspaceCtx());
+    expect(block).toBeTruthy();
+    expect(block!).toContain("## Content in the User's Workspace Panel");
+    expect(block!).toContain("Write a blog post about AI workflows");
+    expect(block!).toContain("Morgan");
+    expect(block!).toContain("Writer Output");
+    expect(block!).toContain("Blog post body about AI workflows");
+    expect(block!).toContain("The user is viewing this run right now");
+  });
+
+  it("includes all specialist outputs when there are multiple", () => {
+    const ctx = makeWorkspaceCtx({
+      outputs: [
+        { agentId: "researcher", agentName: "Riley", role: "Researcher", content: "Research findings on llamas." },
+        { agentId: "writer", agentName: "Morgan", role: "Writer", content: "Blog draft about llamas." },
+        { agentId: "reviewer", agentName: "Casey", role: "Reviewer", content: "Review notes on the draft." },
+      ],
+    });
+    const block = buildWorkspaceContextBlock(ctx);
+    expect(block).toContain("Riley");
+    expect(block).toContain("Research findings on llamas");
+    expect(block).toContain("Morgan");
+    expect(block).toContain("Blog draft about llamas");
+    expect(block).toContain("Casey");
+    expect(block).toContain("Review notes on the draft");
+  });
+
+  it("truncates per-output content over the cap with the shared marker", () => {
+    const longBody = "x".repeat(6000);
+    const ctx = makeWorkspaceCtx({
+      outputs: [{ agentId: "writer", agentName: "Morgan", role: "Writer", content: longBody }],
+    });
+    const block = buildWorkspaceContextBlock(ctx);
+    expect(block).toContain("[…truncated — full version visible in the workspace panel]");
+  });
+
+  it("enforces the overall cap by giving each output a fair share", () => {
+    // Three outputs of 5000 chars each = 15000 raw, well over 8000 default cap.
+    // Each output should get ~2666 chars (8000 / 3).
+    const ctx = makeWorkspaceCtx({
+      outputs: [
+        { agentId: "a", agentName: "A", role: "Researcher", content: "a".repeat(5000) },
+        { agentId: "b", agentName: "B", role: "Writer", content: "b".repeat(5000) },
+        { agentId: "c", agentName: "C", role: "Reviewer", content: "c".repeat(5000) },
+      ],
+    });
+    const block = buildWorkspaceContextBlock(ctx);
+    expect(block).toBeTruthy();
+    // All three agents should have content (none dropped entirely).
+    expect(block!).toContain("A's Researcher Output");
+    expect(block!).toContain("B's Writer Output");
+    expect(block!).toContain("C's Reviewer Output");
+    // Each output should have been truncated (the marker appears for at least one).
+    expect(block!).toContain("[…truncated");
+    // The combined block should be bounded — well below the raw 15000 chars.
+    expect(block!.length).toBeLessThan(11000);
+  });
+
+  it("respects custom perOutputMaxChars + totalMaxChars", () => {
+    const ctx = makeWorkspaceCtx({
+      outputs: [
+        { agentId: "a", agentName: "A", role: "Writer", content: "a".repeat(3000) },
+      ],
+    });
+    const block = buildWorkspaceContextBlock(ctx, 1000, 2000);
+    expect(block).toContain("[…truncated");
+  });
+});
+
+describe("buildWorkspaceContextSummary", () => {
+  it("returns null when ctx is null or empty", () => {
+    expect(buildWorkspaceContextSummary(null)).toBeNull();
+    expect(buildWorkspaceContextSummary(makeWorkspaceCtx({ outputs: [] }))).toBeNull();
+  });
+
+  it("includes agent names, roles, and short previews — but not full content", () => {
+    const summary = buildWorkspaceContextSummary(makeWorkspaceCtx({
+      outputs: [
+        { agentId: "writer", agentName: "Morgan", role: "Writer", content: "z".repeat(400) },
+      ],
+    }));
+    expect(summary).toBeTruthy();
+    expect(summary!).toContain("Workspace Context");
+    expect(summary!).toContain("Morgan");
+    expect(summary!).toContain("Writer");
+    // The 400-char body should be truncated to 200 chars + ellipsis
+    expect(summary!).toContain("…");
+    // Critically, summary tells Haiku NOT to copy content into the brief
+    expect(summary!).toContain("do NOT copy");
+  });
+
+  it("includes the user's original message in the summary header", () => {
+    const summary = buildWorkspaceContextSummary(makeWorkspaceCtx());
+    expect(summary).toContain("Write a blog post about AI workflows");
+  });
+});
+
+describe("assembleAgentHandoff with workspaceBlock", () => {
+  const casey = contentTeam.agents[2];
+  const blockText =
+    "\n\n## Content in the User's Workspace Panel\nMorgan's blog body here.\n---\nReference it.";
+
+  it("injects the workspace block onto the brief when priorOutputs is empty", () => {
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Revise the blog",
+      focus: "Make it less AI-like",
+      avoidance: "Do not start over",
+    };
+    const envelope = assembleAgentHandoff(
+      casey,
+      "Make it less AI-sounding",
+      history,
+      [],
+      undefined,
+      undefined,
+      brief,
+      undefined,
+      blockText,
+    );
+    const content = envelope.messages[0].content;
+    expect(content).toContain("Revise the blog");
+    expect(content).toContain("Content in the User's Workspace Panel");
+    expect(content).toContain("Morgan's blog body here");
+  });
+
+  it("workspaceBlock takes precedence over priorWork when both are present", () => {
+    const priorWork: PriorAgentWork = {
+      agentName: "Casey",
+      role: "Reviewer",
+      content: "Casey's stale review notes from a different run.",
+      runStartedAt: new Date(Date.now() - 60 * 60 * 1000),
+    };
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Revise the blog",
+      focus: "Less AI-like",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(
+      casey,
+      "Make it less AI-sounding",
+      history,
+      [],
+      undefined,
+      undefined,
+      brief,
+      priorWork,
+      blockText,
+    );
+    const content = envelope.messages[0].content;
+    // Workspace block wins
+    expect(content).toContain("Morgan's blog body here");
+    // Per-agent prior work is suppressed
+    expect(content).not.toContain("Casey's stale review notes");
+    expect(content).not.toContain("Your Most Recent Work in This Conversation");
+  });
+
+  it("workspaceBlock is ignored when priorOutputs is non-empty (pipeline continuation)", () => {
+    const priorOutputs: AgentOutput[] = [
+      { agentId: "researcher", agentName: "Riley", role: "Researcher", content: "Fresh research" },
+    ];
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Review the draft",
+      focus: "Grammar",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(
+      casey,
+      "Review",
+      history,
+      priorOutputs,
+      undefined,
+      undefined,
+      brief,
+      undefined,
+      blockText,
+    );
+    const content = envelope.messages[0].content;
+    expect(content).not.toContain("Content in the User's Workspace Panel");
+    expect(content).toContain("Fresh research");
+  });
+});
+
+describe("assembleDirectHandoff with workspaceBlock", () => {
+  it("appends workspaceBlock onto the user message", () => {
+    const block = "\n\n## Content in the User's Workspace Panel\nMorgan's blog body here.";
+    const envelope = assembleDirectHandoff(
+      directAnswerPrompt,
+      "Tell me about the blog post",
+      [],
+      undefined,
+      undefined,
+      block,
+    );
+    expect(envelope.messages).toHaveLength(1);
+    const userMsg = envelope.messages[0];
+    expect(userMsg.role).toBe("user");
+    expect(userMsg.content).toContain("Tell me about the blog post");
+    expect(userMsg.content).toContain("Content in the User's Workspace Panel");
+    expect(userMsg.content).toContain("Morgan's blog body here");
+  });
+
+  it("ignores undefined workspaceBlock (legacy behavior preserved)", () => {
+    const envelope = assembleDirectHandoff(directAnswerPrompt, "Hi", []);
+    expect(envelope.messages[0].content).toBe("Hi");
+  });
+});
+
+describe("assembleDecomposition with workspaceSummary", () => {
+  it("appends workspaceSummary into the system prompt", () => {
+    const summary = "\n\n## Workspace Context (User Is Viewing This Run)\nMorgan wrote a blog. Pick the right specialist.";
+    const envelope = assembleDecomposition(
+      directAnswerPrompt,
+      "Make it shorter",
+      [],
+      contentTeam.agents.filter((a) => !a.isTeamLead),
+      "",
+      false,
+      summary,
+    );
+    expect(envelope.systemPrompt).toContain("Workspace Context");
+    expect(envelope.systemPrompt).toContain("Morgan wrote a blog");
+  });
+
+  it("does not append anything when workspaceSummary is undefined", () => {
+    const envelope = assembleDecomposition(
+      directAnswerPrompt,
+      "Make it shorter",
+      [],
+      contentTeam.agents.filter((a) => !a.isTeamLead),
+      "",
+      false,
+    );
+    expect(envelope.systemPrompt).not.toContain("Workspace Context (User Is Viewing This Run)");
+  });
+});
+
+describe("parseDecompositionToolCall — title field", () => {
+  it("extracts title when Haiku provides it", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        title: "Llama market research",
+        kickoffMessage: "I'll research the llama market.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research llamas", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBe("Llama market research");
+  });
+
+  it("returns undefined title when Haiku omits it", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        kickoffMessage: "Doing the work.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBeUndefined();
+  });
+
+  it("trims and length-caps the title", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        title: "  Padded title  ",
+        kickoffMessage: "Doing it.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBe("Padded title");
+  });
+
+  it("drops oversize titles (>120 chars) instead of crashing", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        title: "x".repeat(200),
+        kickoffMessage: "Doing it.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBeUndefined();
   });
 });
 

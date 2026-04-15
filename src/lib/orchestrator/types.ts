@@ -1,4 +1,5 @@
 import type { ChatMessage } from "../agent-execution/types";
+import type { ContextSection } from "../context-profile/types";
 
 export type { ChatMessage };
 
@@ -130,15 +131,15 @@ export interface DecompositionResult {
 /** Events yielded by the orchestrator for streaming */
 export type OrchestratorEvent =
   | { type: "status"; content: string; agent?: string }
-  | { type: "agent_start"; agent: string; role: string; agentId?: string }
-  | { type: "text"; content: string }
-  | { type: "agent_done"; agent: string }
+  | { type: "agent_start"; agent: string; role: string; agentId?: string; runId?: string }
+  | { type: "text"; content: string; runId?: string }
+  | { type: "agent_done"; agent: string; runId?: string }
   | { type: "done" }
   | { type: "error"; content: string }
   | { type: "memory_saved"; content: string; memoryType: string }
   | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string }
-  | { type: "tool_activity"; toolName: string; detail?: string }
-  | { type: "agent_text"; agent: string; content: string }
+  | { type: "tool_activity"; toolName: string; detail?: string; runId?: string }
+  | { type: "agent_text"; agent: string; content: string; runId?: string }
   /**
    * Code-level capability gap detection — emitted after a response when the router
    * identified that the task needed a specialist role that doesn't exist on the team.
@@ -157,14 +158,60 @@ export type OrchestratorEvent =
    * and the team lead's kickoff summary. The frontend uses this to populate the workspace
    * panel with task cards.
    */
-  | { type: "decomposition"; briefs: TaskBrief[]; kickoffMessage: string; agentMeta?: Record<string, { archetype?: string; role?: string }>; title?: string }
+  | { type: "decomposition"; briefs: TaskBrief[]; kickoffMessage: string; agentMeta?: Record<string, { archetype?: string; role?: string }>; title?: string; runId?: string }
   /**
    * Emitted at agent execution boundaries to update individual task card status in the
    * workspace panel. Transitions: pending → running (at agent_start), running → done
    * (at agent_done). Future phases add skipped/cancelled via TaskController.
    */
-  | { type: "task_status"; agentId: string; agentName: string; status: "pending" | "running" | "done" | "skipped" | "cancelled" }
-  | { type: "source_url"; url: string; title?: string; toolName?: string; agentId?: string };
+  | { type: "task_status"; agentId: string; agentName: string; status: "pending" | "running" | "done" | "skipped" | "cancelled"; runId?: string }
+  | { type: "source_url"; url: string; title?: string; toolName?: string; agentId?: string; runId?: string };
+
+/**
+ * Bundled routing context built once at the top of `handleMessage` and threaded
+ * into every routing decision point + dispatch handler. Replaces the multi-parameter
+ * threading that grew organically as the orchestrator picked up new context sources
+ * (PCP, memory, workspace context, prior work). Having one bundle makes it
+ * structurally impossible for one decision point to see different context than another.
+ *
+ * Built once in `handleMessage` after all DB reads complete; passed by reference into
+ * `handleDirect`, `handleSingleAgent`, `handleTeam`, and (in commit 4) the merged
+ * `teamLeadDecision()` call.
+ */
+export interface RoutingContext {
+  /** The user's current message */
+  message: string;
+  /** Filtered chat history (user + assistant turns, [SYSTEM:] messages stripped) */
+  history: ChatMessage[];
+  /** Authenticated app user id */
+  userId: string;
+  /** Active session id (for token logging + telemetry) */
+  sessionId: string;
+  /** Conversation this message belongs to */
+  conversationId: string;
+  /** Project id for project-aware memory scoping (null = unassigned/General) */
+  projectId: string | null;
+  /** DB id of the user message just persisted (for workflow_runs.message_id linkage) */
+  messageId: string | null;
+  /** PCP base sections (communication_style + preferences_and_constraints) — injected into every specialist */
+  baseSections: ContextSection[];
+  /** PCP all sections — injected into team lead direct answers + decomposition */
+  allSections: ContextSection[];
+  /** Per-agent most-recent done output map (fallback when no activeRunId is pinned) */
+  priorWorkByAgent: Map<string, PriorAgentWork>;
+  /** Full workspace context block for the dispatched specialist's handoff (null if no activeRunId) */
+  workspaceHandoffBlock: string | null;
+  /** Lightweight workspace summary for routing/decomposition decisions (null if no activeRunId) */
+  workspaceDecompositionPreview: string | null;
+  /** The raw workspace run context (full outputs), kept available for the merged call in commit 4 */
+  workspaceContext: WorkspaceRunContext | null;
+  /** Last specialist who produced output in this conversation, for follow-up routing */
+  lastAgentId: string | undefined;
+  /** "auto" dispatches immediately; "interactive" reserves room for the future countdown gate */
+  executionMode: "auto" | "interactive";
+  /** Just-in-time per-agent memory retrieval closure (each agent gets its filtered slice) */
+  getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>;
+}
 
 /** Optional execution-mode parameters threaded from the API adapter */
 export interface HandleMessageOptions {

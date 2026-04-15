@@ -6,10 +6,18 @@ import { ARCHETYPES } from "@/lib/agent-management/archetypes";
 export function TabBar() {
   const panelTab = usePanelStore((s) => s.panelTab);
   const briefs = usePanelStore((s) => s.briefs);
-  const specialistTabs = usePanelStore((s) => s.specialistTabs);
+  const allSpecialistTabs = usePanelStore((s) => s.specialistTabs);
+  const activeRunId = usePanelStore((s) => s.activeRunId);
   const activeSpecialistTab = usePanelStore((s) => s.activeSpecialistTab);
   const setPanelTab = usePanelStore((s) => s.setPanelTab);
   const setActiveSpecialistTab = usePanelStore((s) => s.setActiveSpecialistTab);
+
+  // specialistTabs is keyed by composite (runId, agentId) and may contain tabs
+  // from multiple runs simultaneously (mid-stream pill click etc.). Filter to
+  // just the currently-active run before rendering.
+  const specialistTabs = activeRunId
+    ? allSpecialistTabs.filter((t) => t.runId === activeRunId)
+    : [];
 
   const hasSpecialists = specialistTabs.length > 0;
   if (!hasSpecialists && briefs.length === 0) return null;

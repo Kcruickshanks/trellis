@@ -144,6 +144,7 @@ describe("panel-store — runHistory", () => {
     usePanelStore.getState().setRunHistory([run]);
     usePanelStore.getState().setBriefs([brief("reviewer", "Casey")]);
     usePanelStore.getState().addSpecialistTab({
+      runId: "run-stale",
       agentId: "reviewer",
       agentName: "Casey",
       role: "Reviewer",
@@ -173,12 +174,13 @@ describe("panel-store — beginNewRun", () => {
     usePanelStore.getState().setBriefs([brief("researcher", "Riley")]);
     usePanelStore.getState().setTaskStatus("researcher", "done");
     usePanelStore.getState().addSpecialistTab({
+      runId: "run-prior",
       agentId: "researcher",
       agentName: "Riley",
       role: "Researcher",
       archetype: "researcher",
     });
-    usePanelStore.getState().updateSpecialistTabContent("researcher", "Prior output");
+    usePanelStore.getState().updateSpecialistTabContent("run-prior", "researcher", "Prior output");
     usePanelStore.getState().setActiveSpecialistTab("researcher");
 
     usePanelStore.getState().beginNewRun("run-new-id");
@@ -216,6 +218,7 @@ describe("panel-store — beginNewRun", () => {
     // Pre-seed some history and tabs
     usePanelStore.getState().setRunHistory([summary({ id: "run-old" })]);
     usePanelStore.getState().addSpecialistTab({
+      runId: "run-old",
       agentId: "reviewer",
       agentName: "Casey",
       role: "Reviewer",
@@ -363,5 +366,160 @@ describe("panel-store — hydrateFromRun alongside runHistory", () => {
     expect(state.runHistory.map((r) => r.id)).toEqual(["run-a", "run-b", "run-c"]);
     expect(state.specialistTabs).toHaveLength(1);
     expect(state.specialistTabs[0].content).toBe("Old run content");
+    // Commit 2: hydrated tabs are stamped with the run's id
+    expect(state.specialistTabs[0].runId).toBe("run-a");
+  });
+});
+
+describe("panel-store — composite (runId, agentId) keying", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  it("pill-click mid-stream preserves both runs (hydrateFromRun merges, doesn't wipe)", () => {
+    // Run A is mid-stream — Casey is the in-flight specialist.
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-A",
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+    });
+    usePanelStore.getState().updateSpecialistTabContent("run-A", "reviewer", "Run A streaming...");
+    usePanelStore.getState().setActiveRunId("run-A");
+
+    // User clicks pill for Run B (older run) mid-stream.
+    // hydrateFromRun(B) should NOT wipe Run A's tabs — only merge B's in.
+    const runB: HydratableRun = {
+      id: "run-B",
+      briefs: [brief("reviewer", "Casey")],
+      taskStatuses: { reviewer: "done" },
+      specialistOutputs: [
+        {
+          agentId: "reviewer",
+          agentName: "Casey",
+          role: "Reviewer",
+          content: "Run B old content",
+          status: "done",
+          toolActivities: [],
+          sourceUrls: [],
+        },
+      ],
+    };
+    usePanelStore.getState().hydrateFromRun(runB);
+
+    const state = usePanelStore.getState();
+    // Both runs' tabs are now in the array
+    expect(state.specialistTabs).toHaveLength(2);
+    // Run A's tab is preserved
+    const runATab = state.specialistTabs.find((t) => t.runId === "run-A");
+    expect(runATab?.content).toBe("Run A streaming...");
+    // Run B's tab is hydrated alongside
+    const runBTab = state.specialistTabs.find((t) => t.runId === "run-B");
+    expect(runBTab?.content).toBe("Run B old content");
+    // Active run is now B (the one the user clicked)
+    expect(state.activeRunId).toBe("run-B");
+  });
+
+  it("two runs sharing the same agentId each persist their own content", () => {
+    // Both runs have a "reviewer" specialist (same agentId, different runs)
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-1",
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+    });
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-2",
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+    });
+    usePanelStore.getState().updateSpecialistTabContent("run-1", "reviewer", "Content for run 1");
+    usePanelStore.getState().updateSpecialistTabContent("run-2", "reviewer", "Content for run 2");
+
+    const tabs = usePanelStore.getState().specialistTabs;
+    expect(tabs).toHaveLength(2);
+    expect(tabs.find((t) => t.runId === "run-1")?.content).toBe("Content for run 1");
+    expect(tabs.find((t) => t.runId === "run-2")?.content).toBe("Content for run 2");
+  });
+
+  it("mutations targeting a runId not in the store no-op silently", () => {
+    // Set up only run-1
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-1",
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+    });
+
+    // Try to update a different run — should be a no-op
+    usePanelStore.getState().updateSpecialistTabContent("run-nonexistent", "reviewer", "ghost content");
+    usePanelStore.getState().addToolActivity("run-nonexistent", "reviewer", { toolName: "web_search" });
+    usePanelStore.getState().setSpecialistTabDone("run-nonexistent", "reviewer");
+
+    // run-1's tab is untouched
+    const tabs = usePanelStore.getState().specialistTabs;
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0].runId).toBe("run-1");
+    expect(tabs[0].content).toBe(""); // never updated
+    expect(tabs[0].toolActivities).toEqual([]);
+    expect(tabs[0].status).toBe("running");
+  });
+
+  it("addSpecialistTab is idempotent for the same (runId, agentId)", () => {
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-1",
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+    });
+    // Adding the same tab twice should not duplicate
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-1",
+      agentId: "reviewer",
+      agentName: "Casey",
+      role: "Reviewer",
+    });
+
+    expect(usePanelStore.getState().specialistTabs).toHaveLength(1);
+  });
+
+  it("hydrateFromRun replaces tabs for the same runId on re-hydration", () => {
+    // Initial hydrate
+    const run1: HydratableRun = {
+      id: "run-1",
+      briefs: [],
+      taskStatuses: {},
+      specialistOutputs: [
+        {
+          agentId: "reviewer",
+          agentName: "Casey",
+          role: "Reviewer",
+          content: "First version",
+          status: "done",
+          toolActivities: [],
+          sourceUrls: [],
+        },
+      ],
+    };
+    usePanelStore.getState().hydrateFromRun(run1);
+    expect(usePanelStore.getState().specialistTabs).toHaveLength(1);
+
+    // Re-hydrate same run with updated content (fresh fetch from API)
+    const run1Updated: HydratableRun = {
+      ...run1,
+      specialistOutputs: [
+        {
+          ...run1.specialistOutputs[0],
+          content: "Updated version",
+        },
+      ],
+    };
+    usePanelStore.getState().hydrateFromRun(run1Updated);
+
+    // Should be ONE tab (replaced), not two
+    const tabs = usePanelStore.getState().specialistTabs;
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0].content).toBe("Updated version");
   });
 });

@@ -30,8 +30,17 @@ export interface SourceUrl {
   toolName?: string;
 }
 
-/** A specialist's output tab in the workspace panel */
+/**
+ * A specialist's output tab in the workspace panel.
+ *
+ * Keyed by composite `(runId, agentId)` — multiple runs can coexist in
+ * `specialistTabs` simultaneously, so an in-flight stream's mutations can't
+ * accidentally land on a different run's tab when the user clicks a pill mid-stream.
+ * Components that render tabs filter by `activeRunId` first.
+ */
 export interface SpecialistTab {
+  /** The workflow run this tab belongs to. Required — used as part of the composite key. */
+  runId: string;
   agentId: string;
   agentName: string;
   role: string;
@@ -134,13 +143,22 @@ interface PanelState {
   setTaskStatus: (agentId: string, status: TaskStatus) => void;
   clearTasks: () => void;
   setActiveRunId: (runId: string | null) => void;
-  /** Sprint 2: rebuild the entire panel from a saved workflow run. */
+  /**
+   * Sprint 2: rebuild the panel from a saved workflow run.
+   *
+   * MERGE semantics (commit 2 of routing simplification): the hydrated run's
+   * tabs are added to `specialistTabs` and any pre-existing tabs for the SAME
+   * runId are replaced. Tabs from OTHER runs (e.g., an in-flight stream the
+   * user clicked away from) stay in the array. This fixes the tab-switch
+   * corruption bug where pill-clicking mid-stream would wipe the streaming
+   * run's tabs and let subsequent SSE events corrupt the hydrated run.
+   */
   hydrateFromRun: (run: HydratableRun) => void;
   addSpecialistTab: (tab: Omit<SpecialistTab, "content" | "status" | "toolActivities" | "sourceUrls">) => void;
-  updateSpecialistTabContent: (agentId: string, content: string) => void;
-  addToolActivity: (agentId: string, activity: ToolActivity) => void;
-  addSourceUrl: (agentId: string, source: SourceUrl) => void;
-  setSpecialistTabDone: (agentId: string) => void;
+  updateSpecialistTabContent: (runId: string, agentId: string, content: string) => void;
+  addToolActivity: (runId: string, agentId: string, activity: ToolActivity) => void;
+  addSourceUrl: (runId: string, agentId: string, source: SourceUrl) => void;
+  setSpecialistTabDone: (runId: string, agentId: string) => void;
   setActiveSpecialistTab: (agentId: string | null) => void;
   clearSpecialistTabs: () => void;
   /**
@@ -218,11 +236,14 @@ export const usePanelStore = create<PanelState>()(
         }),
       setActiveRunId: (runId) => set({ activeRunId: runId }),
       hydrateFromRun: (run) =>
-        set({
-          activeRunId: run.id,
-          briefs: run.briefs,
-          taskStatuses: run.taskStatuses,
-          specialistTabs: run.specialistOutputs.map((o) => ({
+        set((state) => {
+          // MERGE semantics: replace any existing tabs for THIS runId, but keep
+          // tabs from OTHER runs (e.g., an in-flight stream the user clicked
+          // away from). Previously this action wiped specialistTabs entirely,
+          // which caused the tab-switch corruption bug (audit §4b).
+          const otherRunTabs = state.specialistTabs.filter((t) => t.runId !== run.id);
+          const hydratedTabs: SpecialistTab[] = run.specialistOutputs.map((o) => ({
+            runId: run.id,
             agentId: o.agentId,
             agentName: o.agentName,
             role: o.role,
@@ -231,46 +252,63 @@ export const usePanelStore = create<PanelState>()(
             status: o.status,
             toolActivities: o.toolActivities,
             sourceUrls: o.sourceUrls,
-          })),
-          activeSpecialistTab: run.specialistOutputs[0]?.agentId ?? null,
-          // Auto-route to the most useful tab: specialist if any output exists, else tasks
-          panelTab: run.specialistOutputs.length > 0 ? "specialist" : "tasks",
+          }));
+          return {
+            activeRunId: run.id,
+            briefs: run.briefs,
+            taskStatuses: run.taskStatuses,
+            specialistTabs: [...otherRunTabs, ...hydratedTabs],
+            activeSpecialistTab: run.specialistOutputs[0]?.agentId ?? null,
+            // Auto-route to the most useful tab: specialist if any output exists, else tasks
+            panelTab: run.specialistOutputs.length > 0 ? "specialist" : "tasks",
+          };
         }),
 
-      // Specialist tab actions
+      // Specialist tab actions — all keyed by composite (runId, agentId).
+      // Mutations to a runId not present in specialistTabs no-op silently,
+      // which is the correct behavior for stream events arriving for a run
+      // the user has navigated away from (the canonical state lives in
+      // workflow_runs and the user can re-hydrate via a pill click).
       addSpecialistTab: (tab) =>
-        set((state) => ({
-          specialistTabs: [
-            ...state.specialistTabs,
-            { ...tab, content: "", status: "running", toolActivities: [], sourceUrls: [] },
-          ],
-        })),
-      updateSpecialistTabContent: (agentId, content) =>
+        set((state) => {
+          // Idempotent: don't double-add a tab that already exists for this (runId, agentId)
+          const exists = state.specialistTabs.some(
+            (t) => t.runId === tab.runId && t.agentId === tab.agentId,
+          );
+          if (exists) return {};
+          return {
+            specialistTabs: [
+              ...state.specialistTabs,
+              { ...tab, content: "", status: "running", toolActivities: [], sourceUrls: [] },
+            ],
+          };
+        }),
+      updateSpecialistTabContent: (runId, agentId, content) =>
         set((state) => ({
           specialistTabs: state.specialistTabs.map((t) =>
-            t.agentId === agentId ? { ...t, content } : t,
+            t.runId === runId && t.agentId === agentId ? { ...t, content } : t,
           ),
         })),
-      addToolActivity: (agentId, activity) =>
+      addToolActivity: (runId, agentId, activity) =>
         set((state) => ({
           specialistTabs: state.specialistTabs.map((t) =>
-            t.agentId === agentId
+            t.runId === runId && t.agentId === agentId
               ? { ...t, toolActivities: [...t.toolActivities, activity] }
               : t,
           ),
         })),
-      addSourceUrl: (agentId, source) =>
+      addSourceUrl: (runId, agentId, source) =>
         set((state) => ({
           specialistTabs: state.specialistTabs.map((t) =>
-            t.agentId === agentId && !t.sourceUrls.some((s) => s.url === source.url)
+            t.runId === runId && t.agentId === agentId && !t.sourceUrls.some((s) => s.url === source.url)
               ? { ...t, sourceUrls: [...t.sourceUrls, source] }
               : t,
           ),
         })),
-      setSpecialistTabDone: (agentId) =>
+      setSpecialistTabDone: (runId, agentId) =>
         set((state) => ({
           specialistTabs: state.specialistTabs.map((t) =>
-            t.agentId === agentId ? { ...t, status: "done" } : t,
+            t.runId === runId && t.agentId === agentId ? { ...t, status: "done" } : t,
           ),
         })),
       setActiveSpecialistTab: (agentId) => set({ activeSpecialistTab: agentId }),

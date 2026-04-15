@@ -203,14 +203,18 @@ interface TaskPanelProps {
 }
 
 export function TaskPanel({ briefs, taskStatuses }: TaskPanelProps) {
-  const specialistTabs = usePanelStore((s) => s.specialistTabs);
+  const allSpecialistTabs = usePanelStore((s) => s.specialistTabs);
+  const activeRunId = usePanelStore((s) => s.activeRunId);
 
   if (briefs.length === 0) {
     return <EmptyState />;
   }
 
   const doneCount = briefs.filter((b) => taskStatuses[b.agentId] === "done").length;
-  const specialistIds = new Set(specialistTabs.map((t) => t.agentId));
+  // Only tabs from the active run count as "has a specialist tab" for click-through routing
+  const specialistIds = new Set(
+    allSpecialistTabs.filter((t) => t.runId === activeRunId).map((t) => t.agentId),
+  );
 
   return (
     <div className="flex-1 overflow-y-auto px-3 py-3">

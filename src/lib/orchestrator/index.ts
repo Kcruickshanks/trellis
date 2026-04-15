@@ -54,6 +54,17 @@ const ROLE_VERBS: Record<string, string> = {
 const TEAM_LEAD_DECISION_MODEL =
   process.env.TRELLIS_ROUTING_MODEL ?? "claude-haiku-4-5-20251001";
 
+// Boot-time telemetry: log the routing model once per Node process (cold start
+// on Vercel). Makes it instantly visible in the function logs whether the
+// deployment is on Haiku (default) or Sonnet (env override). Skipped in vitest
+// because every test file would spam the console on import.
+if (process.env.NODE_ENV !== "test" && process.env.VITEST === undefined) {
+  console.log(
+    `[orchestrator] TEAM_LEAD_DECISION_MODEL=${TEAM_LEAD_DECISION_MODEL} ` +
+    `(${process.env.TRELLIS_ROUTING_MODEL ? 'from TRELLIS_ROUTING_MODEL env var' : 'default'})`,
+  );
+}
+
 interface OrchestratorDeps {
   agentExecution: AgentExecutionModule;
   team: TeamTemplate;
@@ -454,15 +465,22 @@ export function createOrchestrator({
     // everything in one shot — no asymmetric blindness across decision points.
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const teamLeadMemory = await getAgentMemoryBlock("team_lead", teamLead?.id);
+    const routingStartedAt = Date.now();
     const decision = await teamLeadDecision(ctx, teamLeadMemory);
+    const routingLatencyMs = Date.now() - routingStartedAt;
 
     if (decision) {
       console.log(
-        `[orchestrator] team_lead_decision: route=${decision.route}, ` +
-        `briefs=${decision.briefs.length}, missingRole=${decision.missingRole ?? 'none'}`,
+        `[orchestrator] team_lead_decision: ` +
+        `model=${TEAM_LEAD_DECISION_MODEL}, latencyMs=${routingLatencyMs}, ` +
+        `route=${decision.route}, briefs=${decision.briefs.length}, ` +
+        `missingRole=${decision.missingRole ?? 'none'}`,
       );
     } else {
-      console.warn('[orchestrator] team_lead_decision returned null — falling back to direct');
+      console.warn(
+        `[orchestrator] team_lead_decision returned null — falling back to direct ` +
+        `(model=${TEAM_LEAD_DECISION_MODEL}, latencyMs=${routingLatencyMs})`,
+      );
     }
 
     try {

@@ -485,7 +485,7 @@ export function createOrchestrator({
             // behavior of pre-check dispatches not creating workflow_runs rows.
             // (That latent gap goes away in commit 4b when the pre-check is removed.)
             const dispatchCtx: RoutingContext = { ...ctx, message: input.task };
-            yield* handleSingleAgent(dispatchCtx, targetAgent.id);
+            yield* handleSingleAgent(dispatchCtx, targetAgent.id, undefined, "precheck");
             return;
           }
           // Dispatch to nonexistent specialist — the failed dispatch IS evidence of a gap.
@@ -814,14 +814,28 @@ export function createOrchestrator({
       messageId: string | null;
       executionMode: "auto" | "interactive";
     },
+    /**
+     * How this dispatch was selected. Used in the final-dispatch log so
+     * future routing-bug investigations can immediately see whether the
+     * router, the pre-check, or the team→single downgrade picked the
+     * specialist. Defaults to "router" because that's the most common
+     * call site (handleMessage's single_agent branch).
+     */
+    dispatchSource: "router" | "precheck" | "team-downgrade" = "router",
   ): AsyncIterable<OrchestratorEvent> {
-    // Find the specialist. Fallback to first non-team-lead specialist, NOT the team lead.
-    const specialists = team.agents.filter((a) => !a.isTeamLead);
-    const agent = team.agents.find((a) => a.id === agentId && !a.isTeamLead)
-      ?? specialists[0];
+    // Find the specialist BY ID — no silent fallback to specialists[0].
+    // Audit §4: the silent fallback was the most likely cause of Riley
+    // being dispatched when Casey or Morgan should have been. With the
+    // fallback killed, an invalid agentId now degrades cleanly to the
+    // direct path (with a visible `via=fallback` log) instead of routing
+    // to whichever specialist happens to be first in the team roster.
+    const agent = team.agents.find((a) => a.id === agentId && !a.isTeamLead);
 
-    // If no specialist found (all agents are team lead, or agentId was invalid), fall through to direct
     if (!agent) {
+      console.warn(
+        `[orchestrator] final dispatch: agent=<none> via=fallback runId=<none> ` +
+        `requestedAgentId=${agentId ?? '<missing>'} — degrading to direct`,
+      );
       yield* handleDirect(ctx);
       return;
     }
@@ -905,7 +919,10 @@ export function createOrchestrator({
     }
 
     const priorWork = ctx.priorWorkByAgent.get(agent.id);
-    console.log(`[diag] dispatch ${agent.name} (single_agent): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${priorWork?.content?.length ?? 0}`);
+    console.log(
+      `[orchestrator] final dispatch: agent=${agent.name} via=${dispatchSource} runId=${runId ?? '<none>'} ` +
+      `workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0} priorWorkChars=${priorWork?.content?.length ?? 0}`,
+    );
     const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, memoryBlock, brief, priorWork, ctx.workspaceHandoffBlock);
     const verb = ROLE_VERBS[agent.role] ?? "working";
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
@@ -1023,7 +1040,7 @@ export function createOrchestrator({
 
     // If only 1 specialist, fall through to single agent instead of a "team" run
     if (specialists.length <= 1 && specialists[0]) {
-      yield* handleSingleAgent(ctx, specialists[0].id, wfOpts);
+      yield* handleSingleAgent(ctx, specialists[0].id, wfOpts, "team-downgrade");
       return;
     }
 

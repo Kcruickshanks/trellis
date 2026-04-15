@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createOrchestrator } from "../index";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
 import {
@@ -135,6 +135,106 @@ describe("orchestrator — single_agent intent", () => {
     expect(textEvents.some((e) => e.type === "text" && e.content === "Reviewed!")).toBe(true);
 
     expect(events[events.length - 1]).toEqual({ type: "done" });
+  });
+});
+
+describe("orchestrator — handleSingleAgent silent-fallback removed (commit 3)", () => {
+  // Audit §4 / §3 #1: previously, handleSingleAgent silently fell back to
+  // specialists[0] when the router returned an invalid or missing agentId.
+  // On the default Content Team, specialists[0] is Riley — which is almost
+  // certainly how Kyle's "make it less AI-like" message ended up dispatched
+  // to Riley (Researcher) instead of Casey (Reviewer) or Morgan (Writer).
+  //
+  // Commit 3 removes the fallback. Invalid agentId now degrades to handleDirect
+  // with a `via=fallback` log, leaving an audit trail in the function logs.
+
+  it("invalid agentId no longer silently dispatches to specialists[0] — degrades to direct", async () => {
+    let executeCallCount = 0;
+    let streamCallCount = 0;
+    const dispatchedSpecialists: string[] = [];
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Router returns single_agent with a BOGUS agentId (not in roster).
+        if (executeCallCount === 1) return routerResult("single_agent", "this-agent-does-not-exist");
+        // Pre-check (called only because we degraded to direct).
+        if (executeCallCount === 2) return { content: "answer" } as ReturnType<typeof routerResult>;
+        return reviewResult("approve");
+      },
+      streamAgent: async function* (config) {
+        streamCallCount++;
+        // Capture which agent's system prompt was used so we can assert
+        // that NO specialist was dispatched (only the team lead's prompt).
+        dispatchedSpecialists.push(config.systemPrompt.slice(0, 30));
+        yield { type: "text" as const, content: "Direct answer." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Some ambiguous request", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    // No specialist agent_start should appear — only the team lead's
+    const agentStarts = events.filter((e) => e.type === "agent_start");
+    expect(agentStarts.length).toBeGreaterThan(0);
+    // Every agent_start should be the Team Lead (Trellis), NOT a specialist
+    for (const start of agentStarts) {
+      if (start.type === "agent_start") {
+        expect(start.role).toBe("Team Lead");
+      }
+    }
+    // Riley/Morgan/Casey should never appear as a dispatched agent
+    const specialistNames = ["Riley", "Morgan", "Casey"];
+    for (const start of agentStarts) {
+      if (start.type === "agent_start") {
+        expect(specialistNames).not.toContain(start.agent);
+      }
+    }
+  });
+
+  it("logs via=fallback when invalid agentId triggers the degradation path", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        if (executeCallCount === 1) return routerResult("single_agent", "bogus-id");
+        if (executeCallCount === 2) return { content: "answer" } as ReturnType<typeof routerResult>;
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Direct answer." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+    });
+    await collectEvents(orchestrator.handleMessage("Some message", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    // Assert the fallback log fired with via=fallback
+    const fallbackLogs = warnSpy.mock.calls.filter((args: unknown[]) =>
+      typeof args[0] === "string" && args[0].includes("final dispatch") && args[0].includes("via=fallback"),
+    );
+    expect(fallbackLogs.length).toBeGreaterThan(0);
+    // And the requested agentId is captured in the log for diagnosis
+    expect(fallbackLogs[0][0]).toContain("bogus-id");
+    warnSpy.mockRestore();
   });
 });
 

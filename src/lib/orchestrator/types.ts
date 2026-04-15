@@ -136,6 +136,23 @@ export type OrchestratorEvent =
   | { type: "agent_done"; agent: string; runId?: string }
   | { type: "done" }
   | { type: "error"; content: string }
+  /**
+   * Skeleton-first workspace UX (commit 5). Emitted as the FIRST SSE event in
+   * `handleMessage`, before any routing work happens. The frontend uses this
+   * to slide the workspace panel open IMMEDIATELY (~200ms after Send) with a
+   * skeleton placeholder, so the ~600-1200ms of routing latency happens on a
+   * visible, alive-looking surface instead of a blank chat. Carries no payload —
+   * the user's message is already known client-side.
+   */
+  | { type: "workspace_open" }
+  /**
+   * Skeleton-first workspace UX (commit 5). Emitted on the `direct` route
+   * BEFORE the team lead's first agent_start, so the skeleton fades out
+   * cleanly when the orchestrator decides not to dispatch. ChatPanel listens
+   * and calls `closeSkeletonGracefully()` which fades the skeleton over 150ms
+   * and (if no other runs are in history) closes the panel.
+   */
+  | { type: "workspace_close" }
   | { type: "memory_saved"; content: string; memoryType: string }
   | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string }
   | { type: "tool_activity"; toolName: string; detail?: string; runId?: string }

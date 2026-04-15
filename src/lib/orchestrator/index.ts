@@ -272,6 +272,12 @@ export function createOrchestrator({
     sessionId: string,
     options?: HandleMessageOptions,
   ): AsyncIterable<OrchestratorEvent> {
+    // Skeleton-first workspace UX (commit 5): emit workspace_open as the
+    // VERY FIRST event, before any routing work. The frontend opens the
+    // panel immediately with a skeleton, so the routing latency happens on
+    // a visible surface instead of a blank chat.
+    yield { type: "workspace_open" };
+
     const executionMode = options?.executionMode ?? "interactive";
     const activeRunId = options?.activeRunId ?? null;
     console.log(`[orchestrator] mode=${executionMode}${activeRunId ? `, activeRunId=${activeRunId}` : ''}`);
@@ -469,6 +475,10 @@ export function createOrchestrator({
     try {
       // Null decision → degrade to direct (no kickoff, no briefs)
       if (!decision || decision.route === "direct") {
+        // Skeleton-first UX: close the skeleton before the team lead's
+        // direct response starts streaming. The frontend fades the skeleton
+        // over 150ms while the first agent_start fires.
+        yield { type: "workspace_close" };
         yield* handleDirect(ctx, decision?.missingRole);
       } else if (decision.briefs.length === 1) {
         // Single specialist dispatch — pre-built briefs from the merged call

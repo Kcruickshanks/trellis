@@ -3,6 +3,7 @@
 import { motion, AnimatePresence } from "framer-motion";
 import { ARCHETYPES } from "@/lib/agent-management/archetypes";
 import { usePanelStore, type TaskBriefInfo, type TaskStatus } from "@/stores/panel-store";
+import { TaskPanelSkeleton } from "./TaskPanelSkeleton";
 
 /* ── Status badge ─────────────────────────────────────────────────── */
 
@@ -205,6 +206,16 @@ interface TaskPanelProps {
 export function TaskPanel({ briefs, taskStatuses }: TaskPanelProps) {
   const allSpecialistTabs = usePanelStore((s) => s.specialistTabs);
   const activeRunId = usePanelStore((s) => s.activeRunId);
+  const skeletonMode = usePanelStore((s) => s.skeletonMode);
+
+  // Skeleton-first workspace UX (commit 5): if we're in the skeleton phase
+  // (between workspace_open and decomposition/workspace_close), show the
+  // skeleton placeholder instead of either the briefs grid or the empty
+  // state. The conditional is FIRST so the user's request lands as soon
+  // as the panel opens (~200ms after Send).
+  if (skeletonMode) {
+    return <TaskPanelSkeleton />;
+  }
 
   if (briefs.length === 0) {
     return <EmptyState />;

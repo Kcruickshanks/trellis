@@ -117,6 +117,20 @@ interface PanelState {
   specialistTabs: SpecialistTab[];
   activeSpecialistTab: string | null;
   /**
+   * Skeleton-first workspace UX (commit 5): true between `openSkeletonRun`
+   * and either `exitSkeletonIntoRealRun` (decomposition arrived) or
+   * `closeSkeletonGracefully` (route was direct). When true, TaskPanel
+   * renders <TaskPanelSkeleton /> instead of the empty state. NOT persisted —
+   * a page refresh should never rehydrate into skeleton limbo.
+   */
+  skeletonMode: boolean;
+  /**
+   * The user's message echoed during the skeleton phase. Rendered prominently
+   * at the top of the skeleton so the user sees their request reflected back
+   * immediately. Cleared on exit.
+   */
+  skeletonUserMessage: string;
+  /**
    * Sprint 2: ID of the currently displayed workflow run. Set when:
    *   1. The orchestrator emits `workflow_run_id` mid-stream (live request).
    *   2. The user opens a conversation and we hydrate from the latest run.
@@ -191,6 +205,28 @@ interface PanelState {
    * the panel from the prior run to the new one in a single React commit.
    */
   beginNewRun: (runId: string) => void;
+  /**
+   * Skeleton-first workspace UX (commit 5). Called by ChatPanel when the
+   * `workspace_open` SSE event arrives — usually within ~200ms of Send.
+   * Sets skeletonMode=true and stashes the user's message for display in
+   * the skeleton card. Does NOT touch runHistory or specialistTabs (which
+   * may still be holding the previous run's content).
+   */
+  openSkeletonRun: (args: { userMessage: string }) => void;
+  /**
+   * Called when route="direct" — fades the skeleton out cleanly. ChatPanel
+   * follows this with `closePanel()` if runHistory is empty (no prior runs
+   * to leave on screen). Sets skeletonMode=false and clears
+   * skeletonUserMessage.
+   */
+  closeSkeletonGracefully: () => void;
+  /**
+   * Called when the merged-call decomposition arrives with a real runId.
+   * Combines `setSkeletonMode(false)` with `beginNewRun(runId)` in one
+   * atomic React commit, so the skeleton fades out as the real task cards
+   * stagger in.
+   */
+  exitSkeletonIntoRealRun: (runId: string) => void;
 }
 
 export { PANEL_MIN_WIDTH, PANEL_MAX_WIDTH };
@@ -208,6 +244,8 @@ export const usePanelStore = create<PanelState>()(
       activeSpecialistTab: null,
       activeRunId: null,
       runHistory: [],
+      skeletonMode: false,
+      skeletonUserMessage: "",
 
       openPanel: () => set({ panelOpen: true }),
       closePanel: () => set({ panelOpen: false }),
@@ -261,6 +299,9 @@ export const usePanelStore = create<PanelState>()(
             activeSpecialistTab: run.specialistOutputs[0]?.agentId ?? null,
             // Auto-route to the most useful tab: specialist if any output exists, else tasks
             panelTab: run.specialistOutputs.length > 0 ? "specialist" : "tasks",
+            // Defensive: hydrating a real run always exits skeleton mode.
+            skeletonMode: false,
+            skeletonUserMessage: "",
           };
         }),
 
@@ -341,6 +382,30 @@ export const usePanelStore = create<PanelState>()(
           specialistTabs: [],
           activeSpecialistTab: null,
           activeRunId: runId,
+        }),
+
+      // ─── Skeleton-first workspace UX (commit 5) ──────────────────────────
+      openSkeletonRun: ({ userMessage }) =>
+        set({
+          panelOpen: true,
+          panelTab: "tasks",
+          skeletonMode: true,
+          skeletonUserMessage: userMessage,
+        }),
+      closeSkeletonGracefully: () =>
+        set({
+          skeletonMode: false,
+          skeletonUserMessage: "",
+        }),
+      exitSkeletonIntoRealRun: (runId) =>
+        set({
+          briefs: [],
+          taskStatuses: {},
+          specialistTabs: [],
+          activeSpecialistTab: null,
+          activeRunId: runId,
+          skeletonMode: false,
+          skeletonUserMessage: "",
         }),
     }),
     {

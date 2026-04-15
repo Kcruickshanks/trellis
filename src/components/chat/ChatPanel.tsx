@@ -413,6 +413,24 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               onConversationCreated(json.id as string);
             } else if (json.type === "session_id") {
               setActiveSessionId(json.id as string);
+            } else if (json.type === "workspace_open") {
+              // Skeleton-first workspace UX (commit 5): the orchestrator
+              // emits this as the FIRST event, before any routing work
+              // happens. Slide the panel open immediately with a skeleton
+              // showing the user's request + a "your team is planning…"
+              // pulse — so the routing latency (~600-1200ms) happens on a
+              // visible, alive surface instead of a blank chat.
+              usePanelStore.getState().openSkeletonRun({ userMessage: content });
+            } else if (json.type === "workspace_close") {
+              // Route resolved to "direct" — fade the skeleton out cleanly
+              // before the team lead's first agent_start. If runHistory is
+              // empty (no prior runs to leave on screen), close the panel
+              // entirely so we don't leave a stranded empty state.
+              const store = usePanelStore.getState();
+              store.closeSkeletonGracefully();
+              if (store.runHistory.length === 0) {
+                store.closePanel();
+              }
             } else if (json.type === "workflow_run_id") {
               // Sprint 2: orchestrator created a workflow_runs row — store the ID.
               // Append a pill stub to runHistory so the RunHistoryStrip immediately
@@ -685,11 +703,13 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 }));
               const store = usePanelStore.getState();
               // Swap the panel to the tail of runHistory (which was appended on
-              // `workflow_run_id`). Resets briefs/tabs/activeSpecialistTab and
-              // sets activeRunId so the content div re-keys and fades in.
+              // `workflow_run_id`). Uses `exitSkeletonIntoRealRun` so the
+              // skeleton flag flips false in the SAME React commit that
+              // resets briefs/tabs/activeSpecialistTab — atomic crossfade
+              // from skeleton placeholders to real task cards.
               const currentRunId = store.runHistory.at(-1)?.id;
               if (currentRunId) {
-                store.beginNewRun(currentRunId);
+                store.exitSkeletonIntoRealRun(currentRunId);
               }
               store.setBriefs(briefs);
               // Patch the run-history pill with agent metadata so the strip

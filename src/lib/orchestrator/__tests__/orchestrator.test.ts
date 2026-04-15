@@ -117,12 +117,18 @@ describe("orchestrator — direct intent", () => {
     });
     const events = await collectEvents(orchestrator.handleMessage("Hi!", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    expect(events[0]).toEqual({ type: "status", content: "Thinking..." });
-    expect(events[1]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
-    expect(events[2]).toEqual({ type: "text", content: "Hello " });
-    expect(events[3]).toEqual({ type: "text", content: "there!" });
-    expect(events[4]).toEqual({ type: "agent_done", agent: "Trellis" });
-    expect(events[5]).toEqual({ type: "done" });
+    // Commit 5: workspace_open fires FIRST, before any routing work.
+    // workspace_close fires when the merged call resolves to direct,
+    // before the team lead's first agent_start (so the skeleton fades
+    // out as the team lead's response begins streaming).
+    expect(events[0]).toEqual({ type: "workspace_open" });
+    expect(events[1]).toEqual({ type: "status", content: "Thinking..." });
+    expect(events[2]).toEqual({ type: "workspace_close" });
+    expect(events[3]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
+    expect(events[4]).toEqual({ type: "text", content: "Hello " });
+    expect(events[5]).toEqual({ type: "text", content: "there!" });
+    expect(events[6]).toEqual({ type: "agent_done", agent: "Trellis" });
+    expect(events[7]).toEqual({ type: "done" });
   });
 });
 

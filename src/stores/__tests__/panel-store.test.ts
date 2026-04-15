@@ -56,6 +56,8 @@ function resetStore() {
     activeRunId: null,
     runHistory: [],
     executionMode: "interactive",
+    skeletonMode: false,
+    skeletonUserMessage: "",
   });
 }
 
@@ -482,6 +484,58 @@ describe("panel-store — composite (runId, agentId) keying", () => {
     });
 
     expect(usePanelStore.getState().specialistTabs).toHaveLength(1);
+  });
+
+  it("openSkeletonRun → exitSkeletonIntoRealRun lifecycle (commit 5)", () => {
+    // openSkeletonRun: panel opens, skeleton flag flips, user message stashed
+    usePanelStore.getState().openSkeletonRun({ userMessage: "Write me a blog post" });
+    let state = usePanelStore.getState();
+    expect(state.panelOpen).toBe(true);
+    expect(state.panelTab).toBe("tasks");
+    expect(state.skeletonMode).toBe(true);
+    expect(state.skeletonUserMessage).toBe("Write me a blog post");
+
+    // exitSkeletonIntoRealRun: skeleton flag flips back, fresh run takes over
+    usePanelStore.getState().exitSkeletonIntoRealRun("run-real-id");
+    state = usePanelStore.getState();
+    expect(state.skeletonMode).toBe(false);
+    expect(state.skeletonUserMessage).toBe("");
+    expect(state.activeRunId).toBe("run-real-id");
+    expect(state.briefs).toEqual([]);
+    expect(state.specialistTabs).toEqual([]);
+    // Panel stays open through the transition
+    expect(state.panelOpen).toBe(true);
+  });
+
+  it("openSkeletonRun → closeSkeletonGracefully on direct route (commit 5)", () => {
+    usePanelStore.getState().openSkeletonRun({ userMessage: "Hi!" });
+    expect(usePanelStore.getState().skeletonMode).toBe(true);
+
+    usePanelStore.getState().closeSkeletonGracefully();
+    const state = usePanelStore.getState();
+    expect(state.skeletonMode).toBe(false);
+    expect(state.skeletonUserMessage).toBe("");
+    // closeSkeletonGracefully does NOT close the panel itself —
+    // ChatPanel decides based on runHistory.length
+    expect(state.panelOpen).toBe(true);
+  });
+
+  it("hydrateFromRun resets skeletonMode (defensive — never rehydrate into skeleton limbo)", () => {
+    // Set up: skeleton is active
+    usePanelStore.getState().openSkeletonRun({ userMessage: "Skeleton message" });
+    expect(usePanelStore.getState().skeletonMode).toBe(true);
+
+    // Hydrate a real run — should kill the skeleton state
+    const run: HydratableRun = {
+      id: "run-x",
+      briefs: [],
+      taskStatuses: {},
+      specialistOutputs: [],
+    };
+    usePanelStore.getState().hydrateFromRun(run);
+    const state = usePanelStore.getState();
+    expect(state.skeletonMode).toBe(false);
+    expect(state.skeletonUserMessage).toBe("");
   });
 
   it("hydrateFromRun replaces tabs for the same runId on re-hydration", () => {

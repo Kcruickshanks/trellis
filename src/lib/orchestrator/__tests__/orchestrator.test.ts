@@ -395,6 +395,87 @@ describe("orchestrator — team intent", () => {
   });
 });
 
+describe("orchestrator — workflow_run_id-before-decomposition invariant (commit 6)", () => {
+  // The frontend's pill-history flow depends on workflow_run_id firing
+  // BEFORE the decomposition event. ChatPanel's workflow_run_id handler
+  // appends a stub to runHistory; ChatPanel's decomposition handler then
+  // reads runHistory.at(-1) to find the run id for exitSkeletonIntoRealRun.
+  // If the order ever flips, the panel will fail to swap to the new run
+  // and tabs will leak into stale state.
+  //
+  // After commit 4b, the merged team_lead_decision call may produce
+  // route="dispatch" for messages that today's router would have called
+  // "direct" (e.g., contextual follow-ups the team lead now correctly
+  // catches). That broadens the dispatch path's reach — making this
+  // ordering invariant more important to pin.
+
+  it("workflow_run_id fires before decomposition on single-agent dispatch", async () => {
+    const mock = createMockAgentExecution({
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "F", avoidance: "A" }],
+      }),
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Done." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: createMockWorkflow({ runId: "run-test" }),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Test", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    const runIdIndex = events.findIndex((e) => e.type === "workflow_run_id");
+    const decompositionIndex = events.findIndex((e) => e.type === "decomposition");
+    expect(runIdIndex).toBeGreaterThanOrEqual(0);
+    expect(decompositionIndex).toBeGreaterThanOrEqual(0);
+    // Invariant: workflow_run_id MUST precede decomposition
+    expect(runIdIndex).toBeLessThan(decompositionIndex);
+  });
+
+  it("workflow_run_id fires before decomposition on team dispatch", async () => {
+    const mock = createMockAgentExecution({
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research", focus: "F", avoidance: "A" },
+          { agentId: "writer", agentName: "Morgan", task: "Write", focus: "F", avoidance: "A" },
+        ],
+      }),
+      streamAgent: async function* () {
+        yield { type: "text" as const, content: "Done." };
+      },
+    });
+
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow: createMockWorkflow({ runId: "run-test-team" }),
+    });
+    const events = await collectEvents(orchestrator.handleMessage("Test team", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+
+    const runIdIndex = events.findIndex((e) => e.type === "workflow_run_id");
+    const decompositionIndex = events.findIndex((e) => e.type === "decomposition");
+    expect(runIdIndex).toBeGreaterThanOrEqual(0);
+    expect(decompositionIndex).toBeGreaterThanOrEqual(0);
+    expect(runIdIndex).toBeLessThan(decompositionIndex);
+  });
+});
+
 describe("orchestrator — merged-call failure degrades to direct (commit 4b)", () => {
   // After commit 4b, the legacy synthetic-briefs fallback in handleSingleAgent /
   // handleTeam is no longer reachable from handleMessage's flow. The merged

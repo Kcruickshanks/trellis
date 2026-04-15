@@ -9,7 +9,6 @@ import {
   createMockMemory,
   createMockTools,
   createMockWorkflow,
-  decompositionResult,
   mergedDecisionResult,
 } from "./helpers";
 import type { OrchestratorEvent } from "../types";
@@ -141,7 +140,6 @@ describe("orchestrator — single_agent intent", () => {
         executeCallCount++;
         // Call 1 = router, call 2 = decomposition, call 3 = review
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2) return decompositionResult([{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar and clarity", avoidance: "Do not rewrite content" }]);
         return reviewResult("approve");
       },
       streamAgent: async function* () {
@@ -296,13 +294,8 @@ describe("orchestrator — team intent", () => {
     const mock = createMockAgentExecution({
       executeAgent: async () => {
         executeCallCount++;
-        // Call 1 = router, call 2 = decomposition, call 3 = review
+        // Call 1 = merged team_lead_decision, call 2 = review
         if (executeCallCount === 1) return routerResult("team");
-        if (executeCallCount === 2) return decompositionResult([
-          { agentId: "researcher", agentName: "Riley", task: "Research the topic", focus: "Find current sources", avoidance: "Do not write content" },
-          { agentId: "writer", agentName: "Morgan", task: "Write a blog post", focus: "Use the research", avoidance: "Do not re-research" },
-          { agentId: "reviewer", agentName: "Casey", task: "Review the draft", focus: "Grammar and clarity", avoidance: "Do not rewrite content" },
-        ]);
         return reviewResult("approve");
       },
       streamAgent: async function* () {
@@ -626,10 +619,6 @@ describe("orchestrator — message persistence", () => {
         executeCallCount++;
         // Call 1 = router, call 2 = decomposition, call 3 = review
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Proofread", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* () {
@@ -671,10 +660,6 @@ describe("orchestrator — message persistence", () => {
       executeAgent: async () => {
         executeCallCount++;
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Proofread", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* () {
@@ -719,12 +704,6 @@ describe("orchestrator — message persistence", () => {
         executeCallCount++;
         // Call 1 = router, call 2 = decomposition, call 3 = review
         if (executeCallCount === 1) return routerResult("team");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Facts", avoidance: "No writing" },
-            { agentId: "writer", agentName: "Morgan", task: "Write", focus: "Prose", avoidance: "No research" },
-            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* () {
@@ -901,10 +880,6 @@ describe("orchestrator — prior specialist work threading", () => {
       executeAgent: async () => {
         executeCallCount++;
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Review this draft", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* (_config, messages) {
@@ -947,12 +922,6 @@ describe("orchestrator — prior specialist work threading", () => {
       executeAgent: async () => {
         executeCallCount++;
         if (executeCallCount === 1) return routerResult("team");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "researcher", agentName: "Riley", task: "Research the latest on dogs", focus: "Newest sources", avoidance: "No writing" },
-            { agentId: "writer", agentName: "Morgan", task: "Write a blog post using the research", focus: "Prose", avoidance: "No re-research" },
-            { agentId: "reviewer", agentName: "Casey", task: "Review the draft", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* (_config, messages) {
@@ -1071,10 +1040,6 @@ describe("orchestrator — workspace context (activeRunId)", () => {
       executeAgent: async () => {
         executeCallCount++;
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Revise the blog post", focus: "Less AI-sounding", avoidance: "Do not start over" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* (_config, messages) {
@@ -1148,10 +1113,6 @@ describe("orchestrator — workspace context (activeRunId)", () => {
       executeAgent: async () => {
         executeCallCount++;
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* (_config, messages) {
@@ -1209,10 +1170,6 @@ describe("orchestrator — workspace context (activeRunId)", () => {
       executeAgent: async () => {
         executeCallCount++;
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* (_config, messages) {
@@ -1414,10 +1371,6 @@ describe("orchestrator — workspace context (activeRunId)", () => {
       executeAgent: async () => {
         executeCallCount++;
         if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Revise the blog", focus: "Less AI-sounding", avoidance: "No restart" },
-          ]);
         return reviewResult("approve");
       },
       streamAgent: async function* (_config, messages) {

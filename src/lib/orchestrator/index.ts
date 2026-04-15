@@ -23,8 +23,6 @@ import type { WorkflowModule, SpecialistOutput } from "../workflow/types";
 import {
   assembleAgentHandoff,
   assembleDirectHandoff,
-  assembleDecomposition,
-  parseDecompositionToolCall,
   assembleReviewHandoff,
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
@@ -134,53 +132,6 @@ export function createOrchestrator({
       return parseTeamLeadDecision(result.toolCalls?.[0], specialists.map((s) => s.id));
     } catch (err) {
       console.warn('[orchestrator] teamLeadDecision failed:', err instanceof Error ? err.message : err);
-      return null;
-    }
-  }
-
-  /**
-   * Decompose a user request into scoped task briefs for specialists.
-   * LEGACY: kept as a fallback path for handlers that don't receive
-   * pre-computed briefs from the merged teamLeadDecision call. After
-   * commit 4b, all production flow goes through the merged call and
-   * passes briefs into handlers explicitly — this fallback is dead code
-   * for normal dispatches and only fires in unit tests that bypass the
-   * merged call. Will be removed in a follow-up cleanup commit once
-   * test reshape is verified stable.
-   */
-  async function decomposeTask(
-    message: string,
-    history: ChatMessage[],
-    specialists: AgentTemplate[],
-    memoryBlock: string,
-    isSequential: boolean,
-    sessionId: string,
-    workspaceSummary?: string | null,
-  ): Promise<DecompositionResult | null> {
-    try {
-      const envelope = assembleDecomposition(
-        directAnswerPrompt,
-        message,
-        history,
-        specialists,
-        memoryBlock,
-        isSequential,
-        workspaceSummary,
-      );
-      const result = await agentExecution.executeAgent(
-        {
-          systemPrompt: envelope.systemPrompt,
-          model: "claude-haiku-4-5-20251001",
-          maxTokens: 1024,
-          tools: [envelope.tool],
-          toolChoice: envelope.toolChoice,
-        },
-        envelope.messages,
-      );
-      session.logTokens(sessionId, result.inputTokens, result.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-      return parseDecompositionToolCall(result.toolCalls?.[0], specialists.map(s => s.id));
-    } catch (err) {
-      console.warn('[orchestrator] decomposition failed:', err instanceof Error ? err.message : err);
       return null;
     }
   }
@@ -496,24 +447,24 @@ export function createOrchestrator({
         yield* handleSingleAgent(
           ctx,
           decision.briefs[0].agentId,
+          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
           {
             projectId: ctx.projectId,
             messageId: ctx.messageId,
             executionMode: ctx.executionMode,
           },
           "router",
-          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
         );
       } else {
         // Multi-specialist team dispatch — pre-built briefs from the merged call
         yield* handleTeam(
           ctx,
+          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
           {
             projectId: ctx.projectId,
             messageId: ctx.messageId,
             executionMode: ctx.executionMode,
           },
-          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
         );
       }
     } catch (error) {
@@ -846,6 +797,18 @@ export function createOrchestrator({
   async function* handleSingleAgent(
     ctx: RoutingContext,
     agentId: string | undefined,
+    /**
+     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
+     * call. REQUIRED — the legacy decomposeTask fallback was removed in the
+     * Phase 11 cleanup pass. All production flow goes through the merged
+     * call; tests use `mergedDecisionResult()` in `helpers.ts` to produce
+     * the same shape.
+     */
+    prefetched: {
+      briefs: TaskBrief[];
+      kickoffMessage: string;
+      title?: string;
+    },
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
@@ -859,19 +822,6 @@ export function createOrchestrator({
      * most common call site (handleMessage's dispatch branch).
      */
     dispatchSource: "router" | "precheck" | "team-downgrade" = "router",
-    /**
-     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
-     * call (commit 4b). When provided, handleSingleAgent skips its internal
-     * decomposeTask call and uses these directly — eliminating the second
-     * Haiku roundtrip the legacy code path made. When undefined, falls back
-     * to the legacy decomposeTask call (preserves test paths that don't go
-     * through the merged call).
-     */
-    prefetched?: {
-      briefs: TaskBrief[];
-      kickoffMessage: string;
-      title?: string;
-    },
   ): AsyncIterable<OrchestratorEvent> {
     // Find the specialist BY ID — no silent fallback to specialists[0].
     // Audit §4: the silent fallback was the most likely cause of Riley
@@ -915,51 +865,30 @@ export function createOrchestrator({
     }
     const debouncer = createContentDebouncer();
 
-    // Use pre-computed briefs from the merged teamLeadDecision call (commit 4b)
-    // when available. Otherwise fall back to the legacy decomposeTask call —
-    // preserves test paths that bypass the merged call. The fallback path
-    // becomes dead code in production once the merged call is the only
-    // dispatch entry point.
-    const decomposition: DecompositionResult | null = prefetched
-      ? { briefs: prefetched.briefs, kickoffMessage: prefetched.kickoffMessage, title: prefetched.title }
-      : await decomposeTask(ctx.message, ctx.history, [agent], memoryBlock, false, ctx.sessionId, ctx.workspaceDecompositionPreview);
-    const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
-    console.log(`[orchestrator] single_agent decomposition: ${decomposition ? (prefetched ? 'prefetched' : 'inline') : 'null'}, brief: ${brief ? 'found' : 'missing'}`);
+    // Briefs come from the merged teamLeadDecision call (Phase 11). No
+    // fallback path — decomposeTask was removed in the Phase 11 cleanup.
+    const decomposition: DecompositionResult = {
+      briefs: prefetched.briefs,
+      kickoffMessage: prefetched.kickoffMessage,
+      title: prefetched.title,
+    };
+    const brief = decomposition.briefs.find(b => b.agentId === agent.id) ?? undefined;
+    console.log(`[orchestrator] single_agent dispatch: brief: ${brief ? 'found' : 'missing'}`);
 
     // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
-    // Only fires once per run (decomposition runs once before dispatch).
-    if (runId && decomposition?.title) {
+    // Only fires once per run.
+    if (runId && decomposition.title) {
       const aiTitle = decomposition.title;
       wfSafe(runId, () => workflow?.setTitle({ runId, title: aiTitle }));
     }
 
-    // Emit decomposition event for workspace panel — ALWAYS, even on fallback,
-    // so the panel never silently shows empty state while the specialist runs.
+    // Emit decomposition event for workspace panel
     const agentMeta: Record<string, { archetype?: string; role?: string }> = {
       [agent.id]: { archetype: agent.archetype ?? undefined, role: agent.role },
     };
-    let effectiveBriefs: TaskBrief[];
-    let effectiveKickoff: string;
-    if (decomposition) {
-      effectiveBriefs = decomposition.briefs;
-      effectiveKickoff = decomposition.kickoffMessage;
-      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title, runId: runId ?? undefined };
-    } else {
-      // Synthesize a minimal brief from agent metadata so the panel still gets task cards
-      const truncated = ctx.message.slice(0, 120) + (ctx.message.length > 120 ? "…" : "");
-      effectiveBriefs = [
-        {
-          agentId: agent.id,
-          agentName: agent.name,
-          task: `${agent.role}: ${truncated}`,
-          focus: "See full conversation context",
-          avoidance: "",
-        },
-      ];
-      effectiveKickoff = `${agent.name} is on it.`;
-      console.warn(`[orchestrator] single_agent decomposition fallback — synthetic brief emitted for ${agent.name}`);
-      yield { type: "decomposition", briefs: effectiveBriefs, kickoffMessage: effectiveKickoff, agentMeta, runId: runId ?? undefined };
-    }
+    const effectiveBriefs: TaskBrief[] = decomposition.briefs;
+    const effectiveKickoff: string = decomposition.kickoffMessage;
+    yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title, runId: runId ?? undefined };
 
     // Persist briefs + kickoff to the workflow run
     if (runId) {
@@ -967,7 +896,7 @@ export function createOrchestrator({
     }
 
     // Stream the team lead's kickoff message (work breakdown) before specialist execution
-    if (decomposition?.kickoffMessage) {
+    if (decomposition.kickoffMessage) {
       const leadName = team.agents.find(a => a.isTeamLead)?.name ?? "Trellis";
       yield { type: "agent_start", agent: leadName, role: "Team Lead", runId: runId ?? undefined };
       yield { type: "text", content: decomposition.kickoffMessage, runId: runId ?? undefined };
@@ -1076,7 +1005,7 @@ export function createOrchestrator({
     yield* reviewAndSynthesize(
       ctx.message, ctx.history, outputs, ctx.conversationId,
       ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
-      decomposition?.briefs, toolUsage, runId ?? undefined,
+      decomposition.briefs, toolUsage, runId ?? undefined,
     );
 
     // Finalize the workflow run — fire-and-forget
@@ -1085,21 +1014,21 @@ export function createOrchestrator({
 
   async function* handleTeam(
     ctx: RoutingContext,
+    /**
+     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
+     * call. REQUIRED — the legacy decomposeTask fallback was removed in the
+     * Phase 11 cleanup pass. Tests use `mergedDecisionResult()` in helpers.ts
+     * to produce the same shape.
+     */
+    prefetched: {
+      briefs: TaskBrief[];
+      kickoffMessage: string;
+      title?: string;
+    },
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
       executionMode: "auto" | "interactive";
-    },
-    /**
-     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
-     * call (commit 4b). When provided, handleTeam skips its internal
-     * decomposeTask call and uses these directly. When undefined, falls back
-     * to the legacy decomposeTask call (preserves test paths).
-     */
-    prefetched?: {
-      briefs: TaskBrief[];
-      kickoffMessage: string;
-      title?: string;
     },
   ): AsyncIterable<OrchestratorEvent> {
     // Only run specialist agents — the team lead is the orchestrator, not a worker
@@ -1107,7 +1036,7 @@ export function createOrchestrator({
 
     // If only 1 specialist, fall through to single agent instead of a "team" run
     if (specialists.length <= 1 && specialists[0]) {
-      yield* handleSingleAgent(ctx, specialists[0].id, wfOpts, "team-downgrade", prefetched);
+      yield* handleSingleAgent(ctx, specialists[0].id, prefetched, wfOpts, "team-downgrade");
       return;
     }
 
@@ -1139,57 +1068,34 @@ export function createOrchestrator({
     }
     const debouncer = createContentDebouncer();
 
-    // ── Task decomposition — pre-computed by the merged call, or fall back ──
+    // Briefs come from the merged teamLeadDecision call (Phase 11). No
+    // fallback path — decomposeTask was removed in the Phase 11 cleanup.
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
-    let decomposition: DecompositionResult | null;
-    if (prefetched) {
-      decomposition = { briefs: prefetched.briefs, kickoffMessage: prefetched.kickoffMessage, title: prefetched.title };
-    } else {
-      // Legacy fallback path (test-only after commit 4b)
-      const teamLeadMemory = await ctx.getAgentMemoryBlock("team_lead", teamLead?.id);
-      decomposition = await decomposeTask(ctx.message, ctx.history, specialists, teamLeadMemory, needsSequential, ctx.sessionId, ctx.workspaceDecompositionPreview);
-    }
-    console.log(`[orchestrator] team decomposition: ${decomposition ? (prefetched ? 'prefetched' : 'inline') : 'null'}, briefs: ${decomposition?.briefs.length ?? 0}`);
+    const decomposition: DecompositionResult = {
+      briefs: prefetched.briefs,
+      kickoffMessage: prefetched.kickoffMessage,
+      title: prefetched.title,
+    };
+    console.log(`[orchestrator] team dispatch: briefs=${decomposition.briefs.length}`);
 
     // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
-    if (runId && decomposition?.title) {
+    if (runId && decomposition.title) {
       const aiTitle = decomposition.title;
       wfSafe(runId, () => workflow?.setTitle({ runId, title: aiTitle }));
     }
 
-    // Build agentMeta for the workspace panel (used in both success and fallback paths)
+    // Build agentMeta for the workspace panel
     const agentMeta: Record<string, { archetype?: string; role?: string }> = {};
     for (const spec of specialists) {
       agentMeta[spec.id] = { archetype: spec.archetype ?? undefined, role: spec.role };
     }
 
     // ── Team lead kickoff — brief intro before specialists start ──────────
-    const specialistNames = specialists.map((a) => `${a.name} (${a.role})`);
-    const kickoff = decomposition?.kickoffMessage
-      ?? (specialistNames.length === 2
-        ? `${specialistNames[0]} will go first, then ${specialistNames[1]} will build on that work.`
-        : `The team is on it — ${specialistNames.join(", ")}.`);
+    const kickoff = decomposition.kickoffMessage;
+    const effectiveBriefs: TaskBrief[] = decomposition.briefs;
 
-    // Emit decomposition event for workspace panel — ALWAYS, even on fallback,
-    // so the panel never silently shows empty state while specialists run.
-    let effectiveBriefs: TaskBrief[];
-    if (decomposition) {
-      effectiveBriefs = decomposition.briefs;
-      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title, runId: runId ?? undefined };
-    } else {
-      // Synthesize minimal briefs from agent metadata
-      const truncated = ctx.message.slice(0, 120) + (ctx.message.length > 120 ? "…" : "");
-      effectiveBriefs = specialists.map((spec) => ({
-        agentId: spec.id,
-        agentName: spec.name,
-        task: `${spec.role}: ${truncated}`,
-        focus: "See full conversation context",
-        avoidance: "",
-      }));
-      console.warn(`[orchestrator] team decomposition fallback — synthetic briefs emitted for ${specialists.length} specialists`);
-      yield { type: "decomposition", briefs: effectiveBriefs, kickoffMessage: kickoff, agentMeta, runId: runId ?? undefined };
-    }
+    yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title, runId: runId ?? undefined };
     // Persist briefs + kickoff to the workflow run
     if (runId) {
       wfSafe(runId, () => workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: kickoff }));
@@ -1217,7 +1123,7 @@ export function createOrchestrator({
         }
 
         // Find this specialist's brief (if decomposition succeeded)
-        const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
+        const brief = decomposition.briefs.find(b => b.agentId === agent.id) ?? undefined;
 
         // Fallback: if no brief, use Phase 7c scoping note as safety net
         const isFirstInPipeline = i === 0 && specialists.length > 1;
@@ -1334,7 +1240,7 @@ export function createOrchestrator({
       yield* reviewAndSynthesize(
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
-        decomposition?.briefs, toolUsage, runId ?? undefined,
+        decomposition.briefs, toolUsage, runId ?? undefined,
       );
       if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
     } else {
@@ -1358,7 +1264,7 @@ export function createOrchestrator({
         specialists.map(async (agent) => {
           const agentMemoryBlock = await ctx.getAgentMemoryBlock(agent.archetype, agent.id);
           const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
-          const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
+          const brief = decomposition.briefs.find(b => b.agentId === agent.id) ?? undefined;
           const agentPriorWork = ctx.priorWorkByAgent.get(agent.id);
           console.log(`[orchestrator] dispatch ${agent.name} (team-parallel): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
           const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock);
@@ -1472,7 +1378,7 @@ export function createOrchestrator({
       yield* reviewAndSynthesize(
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
-        decomposition?.briefs, toolUsage, runId ?? undefined,
+        decomposition.briefs, toolUsage, runId ?? undefined,
       );
       if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
     }

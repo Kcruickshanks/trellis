@@ -386,35 +386,10 @@ export function createMockContextProfile(): ContextProfileModule {
  * Pass the same briefs array you want the orchestrator to dispatch with. Optionally
  * provide a `title` to simulate Haiku producing a run title (otherwise omitted).
  */
-export function decompositionResult(
-  briefs: Array<{
-    agentId: string;
-    agentName: string;
-    task: string;
-    focus: string;
-    avoidance: string;
-    relevantContext?: string;
-    downstreamNote?: string;
-  }>,
-  options?: { title?: string },
-): { content: string; inputTokens: number; outputTokens: number; toolCalls: Array<{ name: string; input: Record<string, unknown> }> } {
-  const input: Record<string, unknown> = {
-    kickoffMessage: "Test kickoff message",
-    briefs,
-  };
-  if (options?.title) input.title = options.title;
-  return {
-    content: "",
-    inputTokens: 100,
-    outputTokens: 50,
-    toolCalls: [{ name: "decompose_task", input }],
-  };
-}
-
 /**
- * Build a mock executeAgent result for the merged team_lead_decision tool call (commit 4b).
- * This replaces the combo of routerResult + decompositionResult — the merged call produces
- * route + briefs + kickoff + title in one tool output.
+ * Build a mock executeAgent result for the merged team_lead_decision tool call (Phase 11).
+ * The merged call produces route + briefs + kickoff + title in one tool output —
+ * this replaces the legacy combo of separate router + decomposition results.
  */
 export function mergedDecisionResult(args: {
   route: "direct" | "dispatch";

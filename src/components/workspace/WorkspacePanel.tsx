@@ -6,6 +6,7 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import { TaskPanel } from "./TaskPanel";
 import { TabBar } from "./TabBar";
 import { SpecialistTabContent } from "./SpecialistTabContent";
+import { RunHistoryStrip } from "./RunHistoryStrip";
 
 export function WorkspacePanel() {
   const panelOpen = usePanelStore((s) => s.panelOpen);
@@ -15,6 +16,9 @@ export function WorkspacePanel() {
   const setPanelWidth = usePanelStore((s) => s.setPanelWidth);
   const briefs = usePanelStore((s) => s.briefs);
   const taskStatuses = usePanelStore((s) => s.taskStatuses);
+  // activeRunId keys the content wrapper below so React remounts on swap,
+  // triggering a 300ms CSS fade-in. Nothing downstream reads this directly.
+  const activeRunId = usePanelStore((s) => s.activeRunId);
   const projectName = useWorkspaceStore((s) => s.activeProjectName);
 
   const panelRef = useRef<HTMLElement>(null);
@@ -91,15 +95,25 @@ export function WorkspacePanel() {
           </button>
         </div>
 
+        {/* Run history strip — prior runs in this conversation, newest on the right */}
+        <RunHistoryStrip />
+
         {/* Tab bar — appears when there's content to navigate */}
         <TabBar />
 
-        {/* Content — switches based on active tab */}
-        {panelTab === "specialist" ? (
-          <SpecialistTabContent />
-        ) : (
-          <TaskPanel briefs={briefs} taskStatuses={taskStatuses} />
-        )}
+        {/* Content — switches based on active tab. Keyed on activeRunId so
+            React remounts when switching between runs, letting the fade-in
+            animation re-play and softening the visual swap. */}
+        <div
+          key={activeRunId ?? "empty"}
+          className="flex-1 min-h-0 flex flex-col animate-[fade-in_var(--duration-element)_var(--ease-default)]"
+        >
+          {panelTab === "specialist" ? (
+            <SpecialistTabContent />
+          ) : (
+            <TaskPanel briefs={briefs} taskStatuses={taskStatuses} />
+          )}
+        </div>
       </div>
     </aside>
   );

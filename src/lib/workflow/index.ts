@@ -36,6 +36,10 @@ interface WorkflowRunRow {
   user_message: string;
   kickoff_message: string | null;
   execution_mode: string;
+  // Nullable + optional on the row type so the read path doesn't crash on
+  // pre-migration databases. The Supabase REST response simply omits the
+  // column when it doesn't exist; rowToRun coalesces to null.
+  title?: string | null;
   status: string;
   briefs: TaskBrief[] | null;
   task_statuses: TaskStatusMap | null;
@@ -61,6 +65,7 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
     userMessage: row.user_message,
     kickoffMessage: row.kickoff_message,
     executionMode: row.execution_mode as ExecutionMode,
+    title: row.title ?? null,
     status: row.status as WorkflowRunStatus,
     briefs: row.briefs ?? [],
     taskStatuses: row.task_statuses ?? {},
@@ -206,6 +211,24 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         })
         .eq("id", input.runId);
       if (error) throw new Error(`[workflow] setReview failed: ${error.message}`);
+    },
+
+    async setTitle(input): Promise<void> {
+      // Validate at module boundary — empty/oversize titles are rejected here so
+      // adapters don't have to repeat the check. 120 chars matches the pill UI
+      // budget; longer values would just be truncated visually anyway.
+      const trimmed = input.title?.trim() ?? "";
+      if (trimmed.length === 0) {
+        throw new Error("[workflow] setTitle: title cannot be empty");
+      }
+      if (trimmed.length > 120) {
+        throw new Error("[workflow] setTitle: title exceeds 120 characters");
+      }
+      const { error } = await db
+        .from("workflow_runs")
+        .update({ title: trimmed })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setTitle failed: ${error.message}`);
     },
 
     async finalize(input: FinalizeInput): Promise<void> {

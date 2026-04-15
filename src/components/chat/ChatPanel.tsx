@@ -150,6 +150,47 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         if (workflowsRes.ok) {
           const { runs } = await workflowsRes.json();
           if (Array.isArray(runs) && runs.length > 0) {
+            // The API returns newest-first but runHistory is stored newest-last
+            // (so the right edge of the strip naturally maps to "most recent").
+            // Reverse once here so every consumer can assume tail = newest.
+            type ApiRunForHistory = {
+              id: string;
+              startedAt: string;
+              status: string;
+              userMessage?: string;
+              title?: string | null;
+              briefs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
+              specialistOutputs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
+            };
+            const typedRuns = runs as ApiRunForHistory[];
+            const summaries = [...typedRuns].reverse().map((r) => {
+              // Prefer briefs for agent identity (what the team lead planned).
+              // Fall back to specialistOutputs for runs whose briefs never landed.
+              const briefList = r.briefs ?? [];
+              const outputs = r.specialistOutputs ?? [];
+              const source = briefList.length > 0 ? briefList : outputs;
+              const agentNames = source.map((s) => s.agentName);
+              const archetypes = source
+                .map((s) => s.archetype)
+                .filter((a): a is string => Boolean(a));
+              const allowed: Array<"running" | "done" | "cancelled" | "abandoned"> = [
+                "running", "done", "cancelled", "abandoned",
+              ];
+              const normalizedStatus = allowed.includes(r.status as "running" | "done" | "cancelled" | "abandoned")
+                ? (r.status as "running" | "done" | "cancelled" | "abandoned")
+                : "done";
+              return {
+                id: r.id,
+                startedAt: r.startedAt,
+                status: normalizedStatus,
+                agentNames,
+                archetypes,
+                briefCount: briefList.length,
+                userMessage: r.userMessage,
+                title: r.title ?? null,
+              };
+            });
+            store.setRunHistory(summaries);
             // Most recent first (server orders by started_at DESC)
             store.hydrateFromRun(runs[0]);
             setHasWorkflowRuns(true);
@@ -242,7 +283,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       }
       setIsLoading(true);
       setHasStartedResponse(false);
-      usePanelStore.getState().clearTasks();
+      // Deliberately NOT calling clearTasks() here. The prior run stays visible
+      // in the workspace panel until the new run's `decomposition` event arrives
+      // and triggers `beginNewRun` — that's the moment the panel swaps to the
+      // fresh run in a single React commit, without the ~500ms empty gap the
+      // click-time clear used to cause.
 
       // 80ms interval throttle — batches text chunks, skips Markdown re-parse during streaming
       let currentAgentId: string | null = null;
@@ -252,6 +297,14 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       const parallelAccumulated = new Map<string, string>();
       // Track the real agentId of the current specialist (for panel store routing)
       let currentSpecialistAgentId: string | null = null;
+      // Sprint 2 / commit 2 of routing simplification: track the runId of the
+      // CURRENT in-flight workflow run. Set when `workflow_run_id` SSE event
+      // arrives. Threaded into every panel-store mutation so events for run A
+      // can't accidentally land on run B's tabs when the user clicks a pill
+      // mid-stream. Falls back to `usePanelStore.getState().activeRunId` for
+      // the rare case where streaming events arrive before the workflow_run_id
+      // event (shouldn't happen, but safe default).
+      let currentRunId: string | null = null;
 
       const startFlushing = () => {
         if (flushTimer) return;
@@ -264,16 +317,24 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: true } : m)),
             );
           }
-          // Flush sequential specialist → update panel store tab
-          if (currentSpecialistAgentId) {
-            usePanelStore.getState().updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
+          // Flush sequential specialist → update panel store tab.
+          // Skip if we don't have a runId — the panel store keys by composite
+          // (runId, agentId) and a null runId can't be reconciled. Production
+          // always has workflow_run_id firing first; this is a defensive guard
+          // for the rare/test path where workflow persistence isn't wired.
+          if (currentSpecialistAgentId && currentRunId) {
+            usePanelStore.getState().updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);
           }
           // Flush parallel specialists → update panel store tabs
-          if (parallelAccumulated.size > 0) {
+          if (parallelAccumulated.size > 0 && currentRunId) {
             const store = usePanelStore.getState();
             for (const [name, content] of parallelAccumulated) {
-              const tab = store.specialistTabs.find((t) => t.agentName === name);
-              if (tab) store.updateSpecialistTabContent(tab.agentId, content);
+              // Lookup must filter by current runId — multiple runs may have a
+              // tab with the same agentName from different dispatches.
+              const tab = store.specialistTabs.find(
+                (t) => t.agentName === name && t.runId === currentRunId,
+              );
+              if (tab) store.updateSpecialistTabContent(currentRunId, tab.agentId, content);
             }
           }
         }, 80);
@@ -311,6 +372,12 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             // Sprint 1.3: thread the user's chosen execution mode (auto vs interactive).
             // Server stores it but doesn't act on it yet — Sprint 4 (10a.4) adds the countdown gate.
             executionMode: usePanelStore.getState().executionMode,
+            // The workflow run currently displayed in the workspace panel, if any.
+            // The orchestrator uses this as deterministic context: when the user
+            // says "revise this", it knows which run "this" refers to. Read at send
+            // time so it reflects the run shown in the panel right now (e.g. if
+            // the user clicked an older pill, that pill's run is the context).
+            activeRunId: usePanelStore.getState().activeRunId ?? undefined,
           }),
         });
 
@@ -346,10 +413,46 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               onConversationCreated(json.id as string);
             } else if (json.type === "session_id") {
               setActiveSessionId(json.id as string);
+            } else if (json.type === "workspace_open") {
+              // Skeleton-first workspace UX (commit 5): the orchestrator
+              // emits this as the FIRST event, before any routing work
+              // happens. Slide the panel open immediately with a skeleton
+              // showing the user's request + a "your team is planning…"
+              // pulse — so the routing latency (~600-1200ms) happens on a
+              // visible, alive surface instead of a blank chat.
+              usePanelStore.getState().openSkeletonRun({ userMessage: content });
+            } else if (json.type === "workspace_close") {
+              // Route resolved to "direct" — fade the skeleton out cleanly
+              // before the team lead's first agent_start. If runHistory is
+              // empty (no prior runs to leave on screen), close the panel
+              // entirely so we don't leave a stranded empty state.
+              const store = usePanelStore.getState();
+              store.closeSkeletonGracefully();
+              if (store.runHistory.length === 0) {
+                store.closePanel();
+              }
             } else if (json.type === "workflow_run_id") {
-              // Sprint 2: orchestrator created a workflow_runs row — store the ID
-              // so the panel can correlate the live request with the persisted run.
-              usePanelStore.getState().setActiveRunId(json.runId as string);
+              // Sprint 2: orchestrator created a workflow_runs row — store the ID.
+              // Append a pill stub to runHistory so the RunHistoryStrip immediately
+              // reflects the new in-flight run on the right edge. The panel DOES
+              // NOT swap to this run yet — that happens on the `decomposition`
+              // event via `beginNewRun`, so the prior run stays visible until
+              // there's real new-run data to display.
+              //
+              // Pass `content` (the user's request) as `userMessage` so the new
+              // pill has a meaningful label immediately, even before Haiku's
+              // AI-generated title arrives via the decomposition step.
+              currentRunId = json.runId as string;
+              usePanelStore.getState().appendToRunHistory({
+                id: json.runId as string,
+                startedAt: new Date().toISOString(),
+                status: "running",
+                agentNames: [],
+                archetypes: [],
+                briefCount: 0,
+                userMessage: content,
+                title: null,
+              });
               // Live request created a run → this conversation now has runs.
               // After the stream finishes, MessageBubble will use pills for any
               // saved specialist messages from this dispatch.
@@ -419,9 +522,12 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                   { id: uuid(), role: "status" as const, content: `${display.icon} ${display.label}`, isToolActivity: true },
                 ];
               });
-              // Also log to current specialist tab for source transparency
-              if (currentSpecialistAgentId) {
-                usePanelStore.getState().addToolActivity(currentSpecialistAgentId, {
+              // Also log to current specialist tab for source transparency.
+              // Prefer the event's own runId (commit 1 plumbed it through),
+              // falling back to the closure's currentRunId (set on workflow_run_id).
+              const toolRunId = (json.runId as string | undefined) ?? currentRunId;
+              if (currentSpecialistAgentId && toolRunId) {
+                usePanelStore.getState().addToolActivity(toolRunId, currentSpecialistAgentId, {
                   toolName: json.toolName as string,
                   detail: json.detail as string | undefined,
                 });
@@ -452,17 +558,21 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               if (currentAgentId) {
                 stopFlushing(currentAgentId);
               }
-              if (currentSpecialistAgentId) {
+              if (currentSpecialistAgentId && currentRunId) {
                 // Previous specialist — final flush to panel store
                 if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
-                usePanelStore.getState().updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
+                usePanelStore.getState().updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);
                 currentSpecialistAgentId = null;
                 accumulated = "";
               }
               setHasStartedResponse(true);
               const isSpecialist = json.role !== "Team Lead" && json.role !== "Assistant";
 
-              if (isSpecialist && json.agentId) {
+              // Prefer the event's runId (commit 1 plumbed it through), fall
+              // back to closure currentRunId (set on workflow_run_id).
+              const startRunId = (json.runId as string | undefined) ?? currentRunId;
+
+              if (isSpecialist && json.agentId && startRunId) {
                 // Specialist — redirect output to workspace panel (no chat bubble)
                 currentAgentId = null;
                 currentSpecialistAgentId = json.agentId as string;
@@ -470,6 +580,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 const store = usePanelStore.getState();
                 const briefInfo = store.briefs.find((b) => b.agentId === json.agentId);
                 store.addSpecialistTab({
+                  runId: startRunId,
                   agentId: json.agentId as string,
                   agentName: json.agent as string,
                   role: json.role as string,
@@ -504,12 +615,14 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 stopFlushing(currentAgentId);
                 currentAgentId = null;
               }
+              // Prefer the event's runId, fall back to closure currentRunId
+              const doneRunId = (json.runId as string | undefined) ?? currentRunId;
               // Sequential specialist done — finalize panel store tab
-              if (currentSpecialistAgentId) {
+              if (currentSpecialistAgentId && doneRunId) {
                 if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
                 const store = usePanelStore.getState();
-                store.updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
-                store.setSpecialistTabDone(currentSpecialistAgentId);
+                store.updateSpecialistTabContent(doneRunId, currentSpecialistAgentId, accumulated);
+                store.setSpecialistTabDone(doneRunId, currentSpecialistAgentId);
                 currentSpecialistAgentId = null;
                 accumulated = "";
               }
@@ -518,13 +631,17 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               // Final flush for a parallel specialist → panel store
               const agentName = json.agent as string;
               const agentBuffer = parallelAccumulated.get(agentName);
-              if (agentBuffer !== undefined) {
+              if (agentBuffer !== undefined && doneRunId) {
                 parallelAccumulated.delete(agentName);
                 const store = usePanelStore.getState();
-                const tab = store.specialistTabs.find((t) => t.agentName === agentName);
+                // Filter by current runId — multiple runs may have a tab with
+                // the same agentName from different dispatches.
+                const tab = store.specialistTabs.find(
+                  (t) => t.agentName === agentName && t.runId === doneRunId,
+                );
                 if (tab) {
-                  store.updateSpecialistTabContent(tab.agentId, agentBuffer);
-                  store.setSpecialistTabDone(tab.agentId);
+                  store.updateSpecialistTabContent(doneRunId, tab.agentId, agentBuffer);
+                  store.setSpecialistTabDone(doneRunId, tab.agentId);
                 }
               }
             } else if (json.type === "agent_text") {
@@ -570,7 +687,10 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               }
               currentAgentId = null;
             } else if (json.type === "decomposition") {
-              // Task decomposition arrived — populate workspace panel with brief cards
+              // Task decomposition arrived — this is the moment we swap the
+              // workspace panel from the prior run (still visible since
+              // handleSend no longer clears) to the fresh run. The swap is
+              // atomic via beginNewRun + setBriefs in the same React commit.
               const meta = (json.agentMeta ?? {}) as Record<string, { archetype?: string; role?: string }>;
               const briefs = (json.briefs as Array<{ agentId: string; agentName: string; task: string; focus: string }>)
                 .map((b) => ({
@@ -582,7 +702,30 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                   role: meta[b.agentId]?.role,
                 }));
               const store = usePanelStore.getState();
+              // Swap the panel to the tail of runHistory (which was appended on
+              // `workflow_run_id`). Uses `exitSkeletonIntoRealRun` so the
+              // skeleton flag flips false in the SAME React commit that
+              // resets briefs/tabs/activeSpecialistTab — atomic crossfade
+              // from skeleton placeholders to real task cards.
+              const currentRunId = store.runHistory.at(-1)?.id;
+              if (currentRunId) {
+                store.exitSkeletonIntoRealRun(currentRunId);
+              }
               store.setBriefs(briefs);
+              // Patch the run-history pill with agent metadata so the strip
+              // reflects the real specialists (dots, count) instead of an empty
+              // stub. Also include the AI-generated title here when Haiku
+              // produced one — this is what makes the title visible mid-stream
+              // without waiting for a conversation reload.
+              const aiTitle = typeof json.title === "string" && json.title.trim().length > 0
+                ? json.title.trim()
+                : undefined;
+              store.patchCurrentRunSummary({
+                agentNames: briefs.map((b) => b.agentName),
+                archetypes: briefs.map((b) => b.archetype).filter((a): a is string => Boolean(a)),
+                briefCount: briefs.length,
+                ...(aiTitle ? { title: aiTitle } : {}),
+              });
               store.openPanel();
               store.setPanelTab("tasks");
             } else if (json.type === "task_status") {
@@ -592,10 +735,12 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 json.status as "pending" | "running" | "done" | "skipped" | "cancelled",
               );
             } else if (json.type === "source_url") {
-              // Source URL — prefer event-level agentId (parallel), fall back to current specialist (sequential)
+              // Source URL — prefer event-level agentId (parallel), fall back to current specialist (sequential).
+              // RunId comes from the event (commit 1) or the closure as fallback.
               const targetId = (json.agentId as string | undefined) ?? currentSpecialistAgentId;
-              if (targetId) {
-                usePanelStore.getState().addSourceUrl(targetId, {
+              const sourceRunId = (json.runId as string | undefined) ?? currentRunId;
+              if (targetId && sourceRunId) {
+                usePanelStore.getState().addSourceUrl(sourceRunId, targetId, {
                   url: json.url as string,
                   title: json.title as string | undefined,
                   toolName: json.toolName as string | undefined,
@@ -612,9 +757,9 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           stopFlushing(currentAgentId);
           currentAgentId = null;
         }
-        if (currentSpecialistAgentId) {
+        if (currentSpecialistAgentId && currentRunId) {
           if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
-          usePanelStore.getState().updateSpecialistTabContent(currentSpecialistAgentId, accumulated);
+          usePanelStore.getState().updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);
           currentSpecialistAgentId = null;
         }
       } catch (error) {

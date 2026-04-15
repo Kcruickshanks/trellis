@@ -3,6 +3,7 @@
 import { motion, AnimatePresence } from "framer-motion";
 import { ARCHETYPES } from "@/lib/agent-management/archetypes";
 import { usePanelStore, type TaskBriefInfo, type TaskStatus } from "@/stores/panel-store";
+import { TaskPanelSkeleton } from "./TaskPanelSkeleton";
 
 /* ── Status badge ─────────────────────────────────────────────────── */
 
@@ -203,14 +204,28 @@ interface TaskPanelProps {
 }
 
 export function TaskPanel({ briefs, taskStatuses }: TaskPanelProps) {
-  const specialistTabs = usePanelStore((s) => s.specialistTabs);
+  const allSpecialistTabs = usePanelStore((s) => s.specialistTabs);
+  const activeRunId = usePanelStore((s) => s.activeRunId);
+  const skeletonMode = usePanelStore((s) => s.skeletonMode);
+
+  // Skeleton-first workspace UX (commit 5): if we're in the skeleton phase
+  // (between workspace_open and decomposition/workspace_close), show the
+  // skeleton placeholder instead of either the briefs grid or the empty
+  // state. The conditional is FIRST so the user's request lands as soon
+  // as the panel opens (~200ms after Send).
+  if (skeletonMode) {
+    return <TaskPanelSkeleton />;
+  }
 
   if (briefs.length === 0) {
     return <EmptyState />;
   }
 
   const doneCount = briefs.filter((b) => taskStatuses[b.agentId] === "done").length;
-  const specialistIds = new Set(specialistTabs.map((t) => t.agentId));
+  // Only tabs from the active run count as "has a specialist tab" for click-through routing
+  const specialistIds = new Set(
+    allSpecialistTabs.filter((t) => t.runId === activeRunId).map((t) => t.agentId),
+  );
 
   return (
     <div className="flex-1 overflow-y-auto px-3 py-3">

@@ -327,7 +327,11 @@ function MessageBubbleInner({
         const store = usePanelStore.getState();
         store.openPanel();
         store.setPanelTab("specialist");
-        const matching = store.specialistTabs.find((t) => t.agentName === msg.agent);
+        // After hydrateFromRun, the panel store may contain tabs from multiple
+        // runs (commit 2 of routing simplification — composite key by runId).
+        // Filter to just the active run's tabs before matching by agent name.
+        const activeRunTabs = store.specialistTabs.filter((t) => t.runId === store.activeRunId);
+        const matching = activeRunTabs.find((t) => t.agentName === msg.agent);
         if (matching) {
           store.setActiveSpecialistTab(matching.agentId);
         } else if (msg.workflowRunId) {
@@ -342,8 +346,8 @@ function MessageBubbleInner({
             msg.agent,
             "in run",
             msg.workflowRunId,
-            "— available tabs:",
-            store.specialistTabs.map((t) => t.agentName),
+            "— available tabs in active run:",
+            activeRunTabs.map((t) => t.agentName),
           );
         }
       };

@@ -9,6 +9,9 @@ import type {
   DecompositionResult,
   ToolCounts,
   HandleMessageOptions,
+  PriorAgentWork,
+  WorkspaceRunContext,
+  RoutingContext,
 } from "./types";
 import { createToolCounts, recordToolUse } from "./types";
 import type { TeamTemplate } from "../shared-types/team";
@@ -17,19 +20,20 @@ import type { ContextProfileModule, ContextSection } from "../context-profile/ty
 import type { SessionModule } from "../session/types";
 import type { MemoryModule } from "../memory/types";
 import type { WorkflowModule, SpecialistOutput } from "../workflow/types";
-import { createRouter } from "./router";
 import {
   assembleAgentHandoff,
   assembleDirectHandoff,
-  assembleDirectIntentCheck,
-  assembleDecomposition,
-  parseDecompositionToolCall,
   assembleReviewHandoff,
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
   parseReviewToolCall,
   buildMemoryBlock,
+  buildWorkspaceContextBlock,
+  buildWorkspaceContextSummary,
+  assembleTeamLeadDecision,
+  parseTeamLeadDecision,
   type ReviewResult,
+  type TeamLeadDecisionResult,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
 
@@ -38,6 +42,26 @@ const ROLE_VERBS: Record<string, string> = {
   Writer: "writing",
   Reviewer: "reviewing",
 };
+
+/**
+ * The Anthropic model used for the merged team_lead_decision call.
+ * Defaults to Haiku 4.5 for speed + cost. Override with TRELLIS_ROUTING_MODEL
+ * env var to swap to Sonnet (e.g., "claude-sonnet-4-20250514") if Haiku
+ * fails the validation corpus from commit 7. One-line swap, no code change.
+ */
+const TEAM_LEAD_DECISION_MODEL =
+  process.env.TRELLIS_ROUTING_MODEL ?? "claude-haiku-4-5-20251001";
+
+// Boot-time telemetry: log the routing model once per Node process (cold start
+// on Vercel). Makes it instantly visible in the function logs whether the
+// deployment is on Haiku (default) or Sonnet (env override). Skipped in vitest
+// because every test file would spam the console on import.
+if (process.env.NODE_ENV !== "test" && process.env.VITEST === undefined) {
+  console.log(
+    `[orchestrator] TEAM_LEAD_DECISION_MODEL=${TEAM_LEAD_DECISION_MODEL} ` +
+    `(${process.env.TRELLIS_ROUTING_MODEL ? 'from TRELLIS_ROUTING_MODEL env var' : 'default'})`,
+  );
+}
 
 interface OrchestratorDeps {
   agentExecution: AgentExecutionModule;
@@ -68,43 +92,46 @@ export function createOrchestrator({
   tools,
   workflow,
 }: OrchestratorDeps): OrchestratorModule {
-  const router = createRouter(agentExecution, team);
-
   /**
-   * Decompose a user request into scoped task briefs for specialists.
-   * Uses Haiku for fast, cheap structured output. Returns null on any failure.
+   * The merged team_lead_decision call (commit 4b). Replaces the previous
+   * 3-call chain: router.classifyIntent → assembleDirectIntentCheck (pre-check)
+   * → assembleDecomposition. The team lead now sees full context (PCP + memory
+   * + workspace summary + team roster with triggers + archetype reference) and
+   * produces ONE decision: route + briefs + kickoffMessage + title + missingRole.
+   *
+   * Uses TEAM_LEAD_DECISION_MODEL (Haiku 4.5 by default, swappable to Sonnet
+   * via the TRELLIS_ROUTING_MODEL env var if Haiku flakes on the merged task).
+   * Returns null on any failure — caller falls back to direct.
    */
-  async function decomposeTask(
-    message: string,
-    history: ChatMessage[],
-    specialists: AgentTemplate[],
-    memoryBlock: string,
-    isSequential: boolean,
-    sessionId: string,
-  ): Promise<DecompositionResult | null> {
+  async function teamLeadDecision(
+    ctx: RoutingContext,
+    teamLeadMemory: string,
+  ): Promise<TeamLeadDecisionResult | null> {
+    const specialists = team.agents.filter((a) => !a.isTeamLead);
     try {
-      const envelope = assembleDecomposition(
+      const envelope = assembleTeamLeadDecision(
         directAnswerPrompt,
-        message,
-        history,
+        ctx.message,
+        ctx.history,
         specialists,
-        memoryBlock,
-        isSequential,
+        teamLeadMemory,
+        ctx.allSections,
+        ctx.workspaceDecompositionPreview,
       );
       const result = await agentExecution.executeAgent(
         {
           systemPrompt: envelope.systemPrompt,
-          model: "claude-haiku-4-5-20251001",
-          maxTokens: 1024,
+          model: TEAM_LEAD_DECISION_MODEL,
+          maxTokens: 2048,
           tools: [envelope.tool],
           toolChoice: envelope.toolChoice,
         },
         envelope.messages,
       );
-      session.logTokens(sessionId, result.inputTokens, result.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-      return parseDecompositionToolCall(result.toolCalls?.[0], specialists.map(s => s.id));
+      session.logTokens(ctx.sessionId, result.inputTokens, result.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+      return parseTeamLeadDecision(result.toolCalls?.[0], specialists.map((s) => s.id));
     } catch (err) {
-      console.warn('[orchestrator] decomposition failed:', err instanceof Error ? err.message : err);
+      console.warn('[orchestrator] teamLeadDecision failed:', err instanceof Error ? err.message : err);
       return null;
     }
   }
@@ -207,20 +234,106 @@ export function createOrchestrator({
     sessionId: string,
     options?: HandleMessageOptions,
   ): AsyncIterable<OrchestratorEvent> {
+    // Skeleton-first workspace UX (commit 5): emit workspace_open as the
+    // VERY FIRST event, before any routing work. The frontend opens the
+    // panel immediately with a skeleton, so the routing latency happens on
+    // a visible surface instead of a blank chat.
+    yield { type: "workspace_open" };
+
     const executionMode = options?.executionMode ?? "interactive";
-    console.log(`[orchestrator] mode=${executionMode}`);
+    const activeRunId = options?.activeRunId ?? null;
+    console.log(`[orchestrator] mode=${executionMode}${activeRunId ? `, activeRunId=${activeRunId}` : ''}`);
     // Sprint 1.3: executionMode is wired but not yet acted on. Sprint 4 (10a.4)
     // adds the countdown gate that branches on this value.
     // Load PCP sections up front:
     // - baseSections: always injected into every agent (style + constraints)
     // - allSections: injected into the team lead (direct answers)
     // Phase 7 enhancement: filter allSections by agent.contextRequirements for specialists
-    const [conv, storedMessages, baseSections, allSections] = await Promise.all([
+    // Prior runs: read at handleMessage entry so follow-up dispatches ("revise this
+    // blog post") can carry the specialist's previous output forward into the new
+    // handoff. Fails gracefully to [] when the workflow module isn't wired (tests).
+    const [conv, storedMessages, baseSections, allSections, priorRuns] = await Promise.all([
       conversation.get(conversationId),
       conversation.getMessages(conversationId),
       contextProfile.getSections(userId, ['communication_style', 'preferences_and_constraints']),
       contextProfile.getAllSections(userId),
+      workflow
+        ? workflow
+            .getRunsByConversation({ userId, conversationId })
+            .catch(err => {
+              console.warn('[orchestrator] getRunsByConversation failed:', err?.message ?? err);
+              return [];
+            })
+        : Promise.resolve([]),
     ]);
+
+    // Defensive output-status check: per-output status may be stale on legacy
+    // runs that lost markSpecialistDone updates to the wfSafe race (fixed in
+    // commit 57f6b50). If the run as a whole is finalized, we accept any
+    // non-empty output regardless of its individual status. For in-flight runs
+    // (`run.status === "running"`), only outputs explicitly marked `"done"`
+    // count, so we never accidentally inject partial mid-stream content.
+    function isUsableOutput(
+      output: { status: string; content: string },
+      runStatus: string,
+    ): boolean {
+      if (!output.content || output.content.trim().length === 0) return false;
+      if (output.status === "done") return true;
+      return runStatus === "done" || runStatus === "cancelled";
+    }
+
+    // Collapse prior runs into a "most-recent output per agent" map. The workflow
+    // module orders runs newest-first, so the first entry we see per agentId is
+    // the freshest and subsequent duplicates are skipped.
+    const priorWorkByAgent = new Map<string, PriorAgentWork>();
+    for (const run of priorRuns) {
+      for (const output of run.specialistOutputs) {
+        if (!isUsableOutput(output, run.status)) continue;
+        if (priorWorkByAgent.has(output.agentId)) continue;
+        priorWorkByAgent.set(output.agentId, {
+          agentName: output.agentName,
+          role: output.role,
+          content: output.content,
+          runStartedAt: new Date(run.startedAt),
+        });
+      }
+    }
+
+    // Workspace context: when the user is viewing a specific run in the panel,
+    // build a deterministic block containing ALL of that run's usable outputs.
+    // This is the user's explicit "I mean THIS run" signal — overrides the
+    // per-agent priorWork map for the dispatched specialist and gives the
+    // team lead + decomposition step the same context the user is looking at.
+    let workspaceContext: WorkspaceRunContext | null = null;
+    if (activeRunId) {
+      const activeRun = priorRuns.find((r) => r.id === activeRunId);
+      if (activeRun) {
+        const doneOutputs = activeRun.specialistOutputs.filter((o) =>
+          isUsableOutput(o, activeRun.status),
+        );
+        if (doneOutputs.length > 0) {
+          workspaceContext = {
+            runId: activeRun.id,
+            userMessage: activeRun.userMessage,
+            startedAt: new Date(activeRun.startedAt),
+            outputs: doneOutputs.map((o) => ({
+              agentId: o.agentId,
+              agentName: o.agentName,
+              role: o.role,
+              archetype: o.archetype,
+              content: o.content,
+            })),
+          };
+          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} with ${doneOutputs.length} outputs (run.status=${activeRun.status})`);
+        } else {
+          console.log(`[orchestrator] workspace context: run ${activeRunId.slice(0, 8)} found but has no usable outputs (run.status=${activeRun.status}) — falling back to priorWork`);
+        }
+      } else {
+        console.log(`[orchestrator] workspace context: activeRunId ${activeRunId.slice(0, 8)} not in priorRuns (deleted or stale) — falling back to priorWork`);
+      }
+    }
+    const workspaceHandoffBlock = buildWorkspaceContextBlock(workspaceContext);
+    const workspaceDecompositionPreview = buildWorkspaceContextSummary(workspaceContext);
 
     // Touch session to keep it alive
     session.touchSession(sessionId).catch(err => console.warn('[orchestrator]', err?.message ?? err));
@@ -253,14 +366,7 @@ export function createOrchestrator({
       ? lastAgentId
       : undefined;
 
-    const decision = await router.classifyIntent(message, history, lastAgentTemplateId);
-    console.log(`[orchestrator] router: intent=${decision.intent}, missingRole=${decision.missingRole ?? 'none'}`);
-    // Log router token usage
-    if (decision.inputTokens !== undefined) {
-      session.logTokens(sessionId, decision.inputTokens, decision.outputTokens ?? 0).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-    }
-
-    // Await the embedding (started above, likely finished during router call)
+    // Await the embedding (started above, likely finished during the merged routing call)
     const queryVector = await embedPromise;
 
     // Extract project ID from the conversation for project-aware memory scoping
@@ -277,20 +383,88 @@ export function createOrchestrator({
       }
     }
 
+    // ── Build RoutingContext bundle ────────────────────────────────────────
+    // One object containing every input every routing decision point + dispatch
+    // handler needs. Eliminates the ~12-parameter threading and makes it
+    // structurally impossible for one decision point to see different context
+    // than another. Threaded into the merged teamLeadDecision call AND every
+    // dispatch handler.
+    const ctx: RoutingContext = {
+      message,
+      history,
+      userId,
+      sessionId,
+      conversationId,
+      projectId: conversationProjectId ?? null,
+      messageId: userMessageId,
+      baseSections,
+      allSections,
+      priorWorkByAgent,
+      workspaceHandoffBlock,
+      workspaceDecompositionPreview,
+      workspaceContext,
+      lastAgentId: lastAgentTemplateId,
+      executionMode,
+      getAgentMemoryBlock,
+    };
+
+    // ── ONE merged routing call (commit 4b) ──────────────────────────────
+    // Replaces the previous router.classifyIntent → pre-check → decomposition
+    // chain with a single call that produces route + briefs + kickoff + title +
+    // missingRole. The team lead sees full context (PCP + memory + workspace
+    // summary + roster with triggers + archetype reference) and decides
+    // everything in one shot — no asymmetric blindness across decision points.
+    const teamLead = team.agents.find((a) => a.isTeamLead);
+    const teamLeadMemory = await getAgentMemoryBlock("team_lead", teamLead?.id);
+    const routingStartedAt = Date.now();
+    const decision = await teamLeadDecision(ctx, teamLeadMemory);
+    const routingLatencyMs = Date.now() - routingStartedAt;
+
+    if (decision) {
+      console.log(
+        `[orchestrator] team_lead_decision: ` +
+        `model=${TEAM_LEAD_DECISION_MODEL}, latencyMs=${routingLatencyMs}, ` +
+        `route=${decision.route}, briefs=${decision.briefs.length}, ` +
+        `missingRole=${decision.missingRole ?? 'none'}`,
+      );
+    } else {
+      console.warn(
+        `[orchestrator] team_lead_decision returned null — falling back to direct ` +
+        `(model=${TEAM_LEAD_DECISION_MODEL}, latencyMs=${routingLatencyMs})`,
+      );
+    }
+
     try {
-      if (decision.intent === "direct") {
-        yield* handleDirect(message, history, conversationId, baseSections, allSections, sessionId, userId, getAgentMemoryBlock, decision.missingRole);
-      } else if (decision.intent === "single_agent") {
+      // Null decision → degrade to direct (no kickoff, no briefs)
+      if (!decision || decision.route === "direct") {
+        // Skeleton-first UX: close the skeleton before the team lead's
+        // direct response starts streaming. The frontend fades the skeleton
+        // over 150ms while the first agent_start fires.
+        yield { type: "workspace_close" };
+        yield* handleDirect(ctx, decision?.missingRole);
+      } else if (decision.briefs.length === 1) {
+        // Single specialist dispatch — pre-built briefs from the merged call
         yield* handleSingleAgent(
-          decision.agentId, message, history, conversationId,
-          baseSections, allSections, userId, sessionId, getAgentMemoryBlock,
-          { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
+          ctx,
+          decision.briefs[0].agentId,
+          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
+          {
+            projectId: ctx.projectId,
+            messageId: ctx.messageId,
+            executionMode: ctx.executionMode,
+          },
+          "router",
         );
       } else {
+        // Multi-specialist team dispatch — pre-built briefs from the merged call
         yield* handleTeam(
-          message, history, conversationId,
-          baseSections, allSections, userId, sessionId, getAgentMemoryBlock,
-          { projectId: conversationProjectId ?? null, messageId: userMessageId, executionMode },
+          ctx,
+          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
+          {
+            projectId: ctx.projectId,
+            messageId: ctx.messageId,
+            executionMode: ctx.executionMode,
+          },
         );
       }
     } catch (error) {
@@ -299,10 +473,11 @@ export function createOrchestrator({
       yield { type: "error", content: errMsg };
     }
 
-    // Code-level capability gap detection: if the router identified a missing role,
-    // emit a guaranteed gap suggestion regardless of which path executed.
-    // This replaces scattered prompt-level gap detection across 5 different prompts.
-    if (decision.missingRole) {
+    // Code-level capability gap detection: if the merged call identified a
+    // missing role, emit a guaranteed gap suggestion regardless of which path
+    // executed. The frontend renders this as a persistent suggestion card
+    // with a [Create teammate] button.
+    if (decision?.missingRole) {
       yield { type: "gap_suggestion", archetype: decision.missingRole };
     }
 
@@ -310,82 +485,28 @@ export function createOrchestrator({
   }
 
   async function* handleDirect(
-    message: string,
-    history: ChatMessage[],
-    conversationId: string,
-    baseSections: ContextSection[],
-    contextSections: ContextSection[],
-    sessionId: string,
-    userId: string,
-    getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
-    routerMissingRole?: string,
+    ctx: RoutingContext,
+    _missingRole?: string,
   ): AsyncIterable<OrchestratorEvent> {
+    // After commit 4b: handleDirect is the pure "team lead answers" path.
+    // The pre-check / dispatch override is gone — the merged teamLeadDecision
+    // call already decided this is a direct response. handleDirect just
+    // streams the team lead's answer with full context. Gap detection is
+    // handled in handleMessage (decision.missingRole emits gap_suggestion).
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
     const teamLeadId = teamLead?.id;
 
     // Retrieve memories for the team lead just-in-time
-    const memoryBlock = await getAgentMemoryBlock('team_lead', teamLeadId);
+    const memoryBlock = await ctx.getAgentMemoryBlock('team_lead', teamLeadId);
 
-    // ── Team lead pre-check: confirm or override the router's "direct" decision ──
-    // The team lead has full context and can dispatch to a specialist if the router
-    // got it wrong (e.g., contextual follow-ups like "Ya lets do it" or "What?").
-    // Skip when there are no specialists — pre-check can't dispatch to anyone, so it's pure latency.
-    const hasSpecialists = team.agents.some(a => !a.isTeamLead);
-    let precheckMissingRole: string | undefined;
-    if (hasSpecialists) try {
-      const intentEnvelope = assembleDirectIntentCheck(
-        directAnswerPrompt, message, history, contextSections, memoryBlock,
-      );
-      const intentResult = await agentExecution.executeAgent(
-        {
-          systemPrompt: intentEnvelope.systemPrompt,
-          model: "claude-haiku-4-5-20251001", // Pre-check is a classification call — Haiku is fast and sufficient
-          tools: [intentEnvelope.tool],
-          toolChoice: intentEnvelope.toolChoice,
-          maxTokens: 256,
-        },
-        intentEnvelope.messages,
-      );
-      session.logTokens(sessionId, intentResult.inputTokens, intentResult.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-
-      const toolCall = intentResult.toolCalls?.[0];
-      if (toolCall?.name === "resolve_direct_intent") {
-        const input = toolCall.input as { action: string; agentName?: string; task?: string; missingRole?: string };
-        const confirmed = input.action === "answer";
-        precheckMissingRole = input.missingRole;
-        session.logPrecheckDecision(sessionId, confirmed).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-        console.log(`[orchestrator] pre-check: ${confirmed ? 'confirmed direct' : `overridden → ${input.agentName ?? 'unknown'}`}`);
-        if (input.action === "dispatch" && input.agentName && input.task) {
-          const targetAgent = team.agents.find(
-            (a) => a.name.toLowerCase() === input.agentName!.toLowerCase() && !a.isTeamLead,
-          );
-          if (targetAgent) {
-            yield* handleSingleAgent(
-              targetAgent.id, input.task, history, conversationId,
-              baseSections, contextSections, userId, sessionId, getAgentMemoryBlock,
-            );
-            return;
-          }
-          // Dispatch to nonexistent specialist — the failed dispatch IS evidence of a gap.
-          // Infer archetype from the name the pre-check tried to dispatch to.
-          if (!precheckMissingRole && !routerMissingRole) {
-            const knownArchetypes = ["researcher", "writer", "analyst", "strategist", "engineer", "reviewer"];
-            const inferred = knownArchetypes.find(a => input.agentName!.toLowerCase().includes(a));
-            if (inferred) {
-              precheckMissingRole = inferred;
-              console.log(`[orchestrator] pre-check gap inferred from failed dispatch: ${inferred}`);
-            }
-          }
-        }
-      }
-    } catch (preCheckErr) {
-      console.error("[orchestrator] pre-check failed:", preCheckErr);
-      // Pre-check failed — fall through to normal direct response
-    }
-
-    // ── Normal direct response (team lead answers) ──────────────────────────────
-    const envelope = assembleDirectHandoff(directAnswerPrompt, message, history, contextSections, memoryBlock);
+    // Inject the workspace context block (the run the user is currently viewing)
+    // into the user message so the team lead can answer accurately about
+    // "the blog post" / "this revision" instead of hallucinating.
+    const envelope = assembleDirectHandoff(
+      directAnswerPrompt, ctx.message, ctx.history, ctx.allSections, memoryBlock,
+      ctx.workspaceHandoffBlock,
+    );
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
     const directResolved = tools.resolveToolsForAgent("team_lead");
@@ -406,7 +527,7 @@ export function createOrchestrator({
       } else if (chunk.type === "truncated") {
         lastStreamTruncated = true;
       } else if (chunk.type === "usage") {
-        session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+        session.logTokens(ctx.sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
       } else if (chunk.type === "server_tool_start") {
         yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
       } else if (chunk.type === "tool_call") {
@@ -417,18 +538,12 @@ export function createOrchestrator({
     }
 
     // Save the direct response to DB (no agent_id — it's the team lead) — fire-and-forget
-    conversation.addMessage(conversationId, {
+    conversation.addMessage(ctx.conversationId, {
       role: "assistant",
       content: fullContent,
     }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
     yield { type: "agent_done", agent: leadName };
-
-    // Pre-check safety net: if the pre-check detected a gap the router missed, emit it.
-    // The router's own gap_suggestion fires in handleMessage (line ~187); this covers pre-check only.
-    if (precheckMissingRole && !routerMissingRole) {
-      yield { type: "gap_suggestion", archetype: precheckMissingRole };
-    }
   }
 
   /**
@@ -680,34 +795,51 @@ export function createOrchestrator({
   }
 
   async function* handleSingleAgent(
+    ctx: RoutingContext,
     agentId: string | undefined,
-    message: string,
-    history: ChatMessage[],
-    conversationId: string,
-    contextSections: ContextSection[],
-    allContextSections: ContextSection[] = [],
-    userId: string,
-    sessionId: string,
-    getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    /**
+     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
+     * call. REQUIRED — the legacy decomposeTask fallback was removed in the
+     * Phase 11 cleanup pass. All production flow goes through the merged
+     * call; tests use `mergedDecisionResult()` in `helpers.ts` to produce
+     * the same shape.
+     */
+    prefetched: {
+      briefs: TaskBrief[];
+      kickoffMessage: string;
+      title?: string;
+    },
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
       executionMode: "auto" | "interactive";
     },
+    /**
+     * How this dispatch was selected. Used in the final-dispatch log so
+     * future routing-bug investigations can immediately see whether the
+     * merged call, the team→single downgrade, or the silent fallback
+     * picked the specialist. Defaults to "router" because that's the
+     * most common call site (handleMessage's dispatch branch).
+     */
+    dispatchSource: "router" | "precheck" | "team-downgrade" = "router",
   ): AsyncIterable<OrchestratorEvent> {
-    // Find the specialist. Fallback to first non-team-lead specialist, NOT the team lead.
-    const specialists = team.agents.filter((a) => !a.isTeamLead);
-    const agent = team.agents.find((a) => a.id === agentId && !a.isTeamLead)
-      ?? specialists[0];
+    // Find the specialist BY ID — no silent fallback to specialists[0].
+    // Audit §4: the silent fallback was the most likely cause of Riley
+    // being dispatched when Casey or Morgan should have been. With the
+    // fallback killed, an invalid agentId now degrades cleanly to the
+    // direct path (with a visible `via=fallback` log) instead of routing
+    // to whichever specialist happens to be first in the team roster.
+    const agent = team.agents.find((a) => a.id === agentId && !a.isTeamLead);
 
-    // If no specialist found (all agents are team lead, or agentId was invalid), fall through to direct
     if (!agent) {
-      // NOTE: When falling back to direct, we don't have baseSections available here.
-      // Use allContextSections for both parameters as a fallback.
-      yield* handleDirect(message, history, conversationId, allContextSections, allContextSections, sessionId, userId, getAgentMemoryBlock);
+      console.warn(
+        `[orchestrator] final dispatch: agent=<none> via=fallback runId=<none> ` +
+        `requestedAgentId=${agentId ?? '<missing>'} — degrading to direct`,
+      );
+      yield* handleDirect(ctx);
       return;
     }
-    const memoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
+    const memoryBlock = await ctx.getAgentMemoryBlock(agent.archetype, agent.id);
 
     // ─── Sprint 2: create workflow run BEFORE decomposition ───────────────────
     // Use the message as the initial `user_message` column. Briefs + kickoff will
@@ -716,12 +848,12 @@ export function createOrchestrator({
     if (workflow && wfOpts) {
       try {
         const run = await workflow.createRun({
-          userId,
+          userId: ctx.userId,
           projectId: wfOpts.projectId,
-          conversationId,
-          sessionId,
+          conversationId: ctx.conversationId,
+          sessionId: ctx.sessionId,
           messageId: wfOpts.messageId,
-          userMessage: message,
+          userMessage: ctx.message,
           executionMode: wfOpts.executionMode,
           triggerSource: "chat",
         });
@@ -733,38 +865,30 @@ export function createOrchestrator({
     }
     const debouncer = createContentDebouncer();
 
-    // Decompose the request into a scoped brief for this specialist
-    const decomposition = await decomposeTask(message, history, [agent], memoryBlock, false, sessionId);
-    const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
-    console.log(`[orchestrator] single_agent decomposition: ${decomposition ? 'success' : 'null'}, brief: ${brief ? 'found' : 'missing'}`);
+    // Briefs come from the merged teamLeadDecision call (Phase 11). No
+    // fallback path — decomposeTask was removed in the Phase 11 cleanup.
+    const decomposition: DecompositionResult = {
+      briefs: prefetched.briefs,
+      kickoffMessage: prefetched.kickoffMessage,
+      title: prefetched.title,
+    };
+    const brief = decomposition.briefs.find(b => b.agentId === agent.id) ?? undefined;
+    console.log(`[orchestrator] single_agent dispatch: brief: ${brief ? 'found' : 'missing'}`);
 
-    // Emit decomposition event for workspace panel — ALWAYS, even on fallback,
-    // so the panel never silently shows empty state while the specialist runs.
+    // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
+    // Only fires once per run.
+    if (runId && decomposition.title) {
+      const aiTitle = decomposition.title;
+      wfSafe(runId, () => workflow?.setTitle({ runId, title: aiTitle }));
+    }
+
+    // Emit decomposition event for workspace panel
     const agentMeta: Record<string, { archetype?: string; role?: string }> = {
       [agent.id]: { archetype: agent.archetype ?? undefined, role: agent.role },
     };
-    let effectiveBriefs: TaskBrief[];
-    let effectiveKickoff: string;
-    if (decomposition) {
-      effectiveBriefs = decomposition.briefs;
-      effectiveKickoff = decomposition.kickoffMessage;
-      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
-    } else {
-      // Synthesize a minimal brief from agent metadata so the panel still gets task cards
-      const truncated = message.slice(0, 120) + (message.length > 120 ? "…" : "");
-      effectiveBriefs = [
-        {
-          agentId: agent.id,
-          agentName: agent.name,
-          task: `${agent.role}: ${truncated}`,
-          focus: "See full conversation context",
-          avoidance: "",
-        },
-      ];
-      effectiveKickoff = `${agent.name} is on it.`;
-      console.warn(`[orchestrator] single_agent decomposition fallback — synthetic brief emitted for ${agent.name}`);
-      yield { type: "decomposition", briefs: effectiveBriefs, kickoffMessage: effectiveKickoff, agentMeta };
-    }
+    const effectiveBriefs: TaskBrief[] = decomposition.briefs;
+    const effectiveKickoff: string = decomposition.kickoffMessage;
+    yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title, runId: runId ?? undefined };
 
     // Persist briefs + kickoff to the workflow run
     if (runId) {
@@ -772,21 +896,26 @@ export function createOrchestrator({
     }
 
     // Stream the team lead's kickoff message (work breakdown) before specialist execution
-    if (decomposition?.kickoffMessage) {
+    if (decomposition.kickoffMessage) {
       const leadName = team.agents.find(a => a.isTeamLead)?.name ?? "Trellis";
-      yield { type: "agent_start", agent: leadName, role: "Team Lead" };
-      yield { type: "text", content: decomposition.kickoffMessage };
-      yield { type: "agent_done", agent: leadName };
+      yield { type: "agent_start", agent: leadName, role: "Team Lead", runId: runId ?? undefined };
+      yield { type: "text", content: decomposition.kickoffMessage, runId: runId ?? undefined };
+      yield { type: "agent_done", agent: leadName, runId: runId ?? undefined };
     }
 
-    const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, memoryBlock, brief);
+    const priorWork = ctx.priorWorkByAgent.get(agent.id);
+    console.log(
+      `[orchestrator] final dispatch: agent=${agent.name} via=${dispatchSource} runId=${runId ?? '<none>'} ` +
+      `workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0} priorWorkChars=${priorWork?.content?.length ?? 0}`,
+    );
+    const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, memoryBlock, brief, priorWork, ctx.workspaceHandoffBlock);
     const verb = ROLE_VERBS[agent.role] ?? "working";
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
     console.log(`[orchestrator] Agent "${agent.name}" (archetype: ${agent.archetype ?? "none"}) → ${agentResolved.tools.length} tools, executor: ${agentResolved.executor ? "yes" : "no"}`);
 
-    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running" };
+    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running", runId: runId ?? undefined };
     yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
-    yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
+    yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id, runId: runId ?? undefined };
 
     // Persist task status running + initial specialist output record
     if (runId) {
@@ -807,17 +936,17 @@ export function createOrchestrator({
       envelope.messages,
     )) {
       if (chunk.type === "text") {
-        yield { type: "text", content: chunk.content };
+        yield { type: "text", content: chunk.content, runId: runId ?? undefined };
         fullContent += chunk.content;
         // Debounced content write — ~2/sec/agent instead of every chunk
         if (runId) debouncer.update(runId, agent.id, fullContent);
       } else if (chunk.type === "truncated") {
         wasTruncated = true;
       } else if (chunk.type === "usage") {
-        session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+        session.logTokens(ctx.sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
       } else if (chunk.type === "server_tool_start") {
         recordToolUse(agentToolCounts, chunk.toolName);
-        yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
+        yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching...", runId: runId ?? undefined };
         if (runId) {
           wfSafe(runId, () => workflow?.addToolActivity({
             runId, agentId: agent.id,
@@ -826,7 +955,7 @@ export function createOrchestrator({
         }
       } else if (chunk.type === "tool_call") {
         recordToolUse(agentToolCounts, chunk.name);
-        yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
+        yield { type: "tool_activity", toolName: chunk.name, detail: "executing...", runId: runId ?? undefined };
         if (runId) {
           wfSafe(runId, () => workflow?.addToolActivity({
             runId, agentId: agent.id,
@@ -834,7 +963,7 @@ export function createOrchestrator({
           }));
         }
       } else if (chunk.type === "source_url") {
-        yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName };
+        yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName, runId: runId ?? undefined };
         if (runId) {
           wfSafe(runId, () => workflow?.addSourceUrl({
             runId, agentId: agent.id,
@@ -858,25 +987,25 @@ export function createOrchestrator({
     }
 
     // Save specialist output to DB — fire-and-forget (doesn't block review step)
-    conversation.addMessage(conversationId, {
+    conversation.addMessage(ctx.conversationId, {
       role: "assistant",
       agentId: agent.id,
       content: fullContent,
       workflowRunId: runId ?? undefined,
     }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-    conversation.updateLastAgent(conversationId, agent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+    conversation.updateLastAgent(ctx.conversationId, agent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
-    yield { type: "agent_done", agent: agent.name };
-    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
+    yield { type: "agent_done", agent: agent.name, runId: runId ?? undefined };
+    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done", runId: runId ?? undefined };
     if (runId) wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
 
     // Team lead reviews and synthesizes — pass tool counts for evidence-based verdict
     const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent, archetype: agent.archetype ?? undefined }];
     const toolUsage = new Map<string, ToolCounts>([[agent.id, agentToolCounts]]);
     yield* reviewAndSynthesize(
-      message, history, outputs, conversationId,
-      contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
-      decomposition?.briefs, toolUsage, runId ?? undefined,
+      ctx.message, ctx.history, outputs, ctx.conversationId,
+      ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
+      decomposition.briefs, toolUsage, runId ?? undefined,
     );
 
     // Finalize the workflow run — fire-and-forget
@@ -884,14 +1013,18 @@ export function createOrchestrator({
   }
 
   async function* handleTeam(
-    message: string,
-    history: ChatMessage[],
-    conversationId: string,
-    contextSections: ContextSection[],
-    allContextSections: ContextSection[] = [],
-    userId: string,
-    sessionId: string,
-    getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>,
+    ctx: RoutingContext,
+    /**
+     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
+     * call. REQUIRED — the legacy decomposeTask fallback was removed in the
+     * Phase 11 cleanup pass. Tests use `mergedDecisionResult()` in helpers.ts
+     * to produce the same shape.
+     */
+    prefetched: {
+      briefs: TaskBrief[];
+      kickoffMessage: string;
+      title?: string;
+    },
     wfOpts?: {
       projectId: string | null;
       messageId: string | null;
@@ -903,11 +1036,7 @@ export function createOrchestrator({
 
     // If only 1 specialist, fall through to single agent instead of a "team" run
     if (specialists.length <= 1 && specialists[0]) {
-      yield* handleSingleAgent(
-        specialists[0].id, message, history, conversationId,
-        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
-        wfOpts,
-      );
+      yield* handleSingleAgent(ctx, specialists[0].id, prefetched, wfOpts, "team-downgrade");
       return;
     }
 
@@ -922,12 +1051,12 @@ export function createOrchestrator({
     if (workflow && wfOpts) {
       try {
         const run = await workflow.createRun({
-          userId,
+          userId: ctx.userId,
           projectId: wfOpts.projectId,
-          conversationId,
-          sessionId,
+          conversationId: ctx.conversationId,
+          sessionId: ctx.sessionId,
           messageId: wfOpts.messageId,
-          userMessage: message,
+          userMessage: ctx.message,
           executionMode: wfOpts.executionMode,
           triggerSource: "chat",
         });
@@ -939,53 +1068,42 @@ export function createOrchestrator({
     }
     const debouncer = createContentDebouncer();
 
-    // ── Task decomposition — team lead writes scoped briefs before dispatch ──
+    // Briefs come from the merged teamLeadDecision call (Phase 11). No
+    // fallback path — decomposeTask was removed in the Phase 11 cleanup.
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
-    const teamLeadMemory = await getAgentMemoryBlock("team_lead", teamLead?.id);
-    const decomposition = await decomposeTask(message, history, specialists, teamLeadMemory, needsSequential, sessionId);
-    console.log(`[orchestrator] team decomposition: ${decomposition ? 'success' : 'null'}, briefs: ${decomposition?.briefs.length ?? 0}`);
+    const decomposition: DecompositionResult = {
+      briefs: prefetched.briefs,
+      kickoffMessage: prefetched.kickoffMessage,
+      title: prefetched.title,
+    };
+    console.log(`[orchestrator] team dispatch: briefs=${decomposition.briefs.length}`);
 
-    // Build agentMeta for the workspace panel (used in both success and fallback paths)
+    // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
+    if (runId && decomposition.title) {
+      const aiTitle = decomposition.title;
+      wfSafe(runId, () => workflow?.setTitle({ runId, title: aiTitle }));
+    }
+
+    // Build agentMeta for the workspace panel
     const agentMeta: Record<string, { archetype?: string; role?: string }> = {};
     for (const spec of specialists) {
       agentMeta[spec.id] = { archetype: spec.archetype ?? undefined, role: spec.role };
     }
 
     // ── Team lead kickoff — brief intro before specialists start ──────────
-    const specialistNames = specialists.map((a) => `${a.name} (${a.role})`);
-    const kickoff = decomposition?.kickoffMessage
-      ?? (specialistNames.length === 2
-        ? `${specialistNames[0]} will go first, then ${specialistNames[1]} will build on that work.`
-        : `The team is on it — ${specialistNames.join(", ")}.`);
+    const kickoff = decomposition.kickoffMessage;
+    const effectiveBriefs: TaskBrief[] = decomposition.briefs;
 
-    // Emit decomposition event for workspace panel — ALWAYS, even on fallback,
-    // so the panel never silently shows empty state while specialists run.
-    let effectiveBriefs: TaskBrief[];
-    if (decomposition) {
-      effectiveBriefs = decomposition.briefs;
-      yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta };
-    } else {
-      // Synthesize minimal briefs from agent metadata
-      const truncated = message.slice(0, 120) + (message.length > 120 ? "…" : "");
-      effectiveBriefs = specialists.map((spec) => ({
-        agentId: spec.id,
-        agentName: spec.name,
-        task: `${spec.role}: ${truncated}`,
-        focus: "See full conversation context",
-        avoidance: "",
-      }));
-      console.warn(`[orchestrator] team decomposition fallback — synthetic briefs emitted for ${specialists.length} specialists`);
-      yield { type: "decomposition", briefs: effectiveBriefs, kickoffMessage: kickoff, agentMeta };
-    }
+    yield { type: "decomposition", briefs: decomposition.briefs, kickoffMessage: decomposition.kickoffMessage, agentMeta, title: decomposition.title, runId: runId ?? undefined };
     // Persist briefs + kickoff to the workflow run
     if (runId) {
       wfSafe(runId, () => workflow?.setBriefs({ runId, briefs: effectiveBriefs, kickoffMessage: kickoff }));
     }
-    yield { type: "agent_start", agent: leadName, role: "Team Lead" };
-    yield { type: "text", content: kickoff };
-    yield { type: "agent_done", agent: leadName };
-    conversation.addMessage(conversationId, { role: "assistant", content: kickoff }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+    yield { type: "agent_start", agent: leadName, role: "Team Lead", runId: runId ?? undefined };
+    yield { type: "text", content: kickoff, runId: runId ?? undefined };
+    yield { type: "agent_done", agent: leadName, runId: runId ?? undefined };
+    conversation.addMessage(ctx.conversationId, { role: "assistant", content: kickoff }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
     if (needsSequential) {
       // ── Sequential path: agents build on each other's output ──────────────
@@ -996,26 +1114,32 @@ export function createOrchestrator({
       for (let i = 0; i < specialists.length; i++) {
         const agent = specialists[i];
         const verb = ROLE_VERBS[agent.role] ?? "working";
-        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running" };
+        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running", runId: runId ?? undefined };
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
-        yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
+        yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id, runId: runId ?? undefined };
         if (runId) {
           wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
           wfSafe(runId, () => workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
         }
 
         // Find this specialist's brief (if decomposition succeeded)
-        const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
+        const brief = decomposition.briefs.find(b => b.agentId === agent.id) ?? undefined;
 
         // Fallback: if no brief, use Phase 7c scoping note as safety net
         const isFirstInPipeline = i === 0 && specialists.length > 1;
         const effectiveMessage = (!brief && isFirstInPipeline)
-          ? `${message}\n\n[NOTE: You are the ${agent.role} in a team pipeline. Focus ONLY on your ${agent.role.toLowerCase()} work. Other specialists will handle the rest of the request — do not do their work for them.]`
-          : message;
+          ? `${ctx.message}\n\n[NOTE: You are the ${agent.role} in a team pipeline. Focus ONLY on your ${agent.role.toLowerCase()} work. Other specialists will handle the rest of the request — do not do their work for them.]`
+          : ctx.message;
 
-        // Each agent receives the prior agents' outputs as context
-        const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
-        const envelope = assembleAgentHandoff(agent, effectiveMessage, history, outputs, contextSections, agentMemoryBlock, brief);
+        // Each agent receives the prior agents' outputs as context.
+        // priorWork / workspaceHandoffBlock are only meaningful for the FIRST agent
+        // in a sequential pipeline (outputs is empty then); downstream agents
+        // already have outputs from the upstream specialists in this run, so
+        // assembleAgentHandoff discards both via the `priorOutputs.length === 0` guard.
+        const agentMemoryBlock = await ctx.getAgentMemoryBlock(agent.archetype, agent.id);
+        const agentPriorWork = ctx.priorWorkByAgent.get(agent.id);
+        console.log(`[orchestrator] dispatch ${agent.name} (team-sequential, priorOutputs=${outputs.length}): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
+        const envelope = assembleAgentHandoff(agent, effectiveMessage, ctx.history, outputs, ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock);
         const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
         // Downstream agents in a sequential pipeline (e.g., Writer after Researcher) don't get
@@ -1040,16 +1164,16 @@ export function createOrchestrator({
           envelope.messages,
         )) {
           if (chunk.type === "text") {
-            yield { type: "text", content: chunk.content };
+            yield { type: "text", content: chunk.content, runId: runId ?? undefined };
             fullContent += chunk.content;
             if (runId) debouncer.update(runId, agent.id, fullContent);
           } else if (chunk.type === "truncated") {
             wasTruncated = true;
           } else if (chunk.type === "usage") {
-            session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+            session.logTokens(ctx.sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
           } else if (chunk.type === "server_tool_start") {
             recordToolUse(agentToolCounts, chunk.toolName);
-            yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching..." };
+            yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching...", runId: runId ?? undefined };
             if (runId) {
               wfSafe(runId, () => workflow?.addToolActivity({
                 runId, agentId: agent.id,
@@ -1058,7 +1182,7 @@ export function createOrchestrator({
             }
           } else if (chunk.type === "tool_call") {
             recordToolUse(agentToolCounts, chunk.name);
-            yield { type: "tool_activity", toolName: chunk.name, detail: "executing..." };
+            yield { type: "tool_activity", toolName: chunk.name, detail: "executing...", runId: runId ?? undefined };
             if (runId) {
               wfSafe(runId, () => workflow?.addToolActivity({
                 runId, agentId: agent.id,
@@ -1090,11 +1214,11 @@ export function createOrchestrator({
           wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: agent.id }));
         }
 
-        yield { type: "agent_done", agent: agent.name };
-        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done" };
+        yield { type: "agent_done", agent: agent.name, runId: runId ?? undefined };
+        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done", runId: runId ?? undefined };
         if (runId) wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
 
-        conversation.addMessage(conversationId, {
+        conversation.addMessage(ctx.conversationId, {
           role: "assistant",
           agentId: agent.id,
           content: fullContent,
@@ -1112,21 +1236,21 @@ export function createOrchestrator({
         lastAgent = agent;
       }
 
-      conversation.updateLastAgent(conversationId, lastAgent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+      conversation.updateLastAgent(ctx.conversationId, lastAgent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
       yield* reviewAndSynthesize(
-        message, history, outputs, conversationId,
-        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
-        decomposition?.briefs, toolUsage, runId ?? undefined,
+        ctx.message, ctx.history, outputs, ctx.conversationId,
+        ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
+        decomposition.briefs, toolUsage, runId ?? undefined,
       );
       if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
     } else {
       // ── Parallel path: independent specialists run simultaneously ──────────
       // Emit agent_start for all specialists upfront so bubbles appear immediately
       for (const agent of specialists) {
-        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running" };
+        yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running", runId: runId ?? undefined };
         const verb = ROLE_VERBS[agent.role] ?? "working";
         yield { type: "status", content: `${agent.name} is ${verb}...`, agent: agent.name };
-        yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id };
+        yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id, runId: runId ?? undefined };
         if (runId) {
           wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "running" }));
           wfSafe(runId, () => workflow?.appendSpecialistOutput({ runId, output: buildSpecialistOutput(agent) }));
@@ -1138,10 +1262,12 @@ export function createOrchestrator({
       // A future optimization: one broad fetch + in-memory archetype filtering to reduce to 1 call.
       const results = await Promise.all(
         specialists.map(async (agent) => {
-          const agentMemoryBlock = await getAgentMemoryBlock(agent.archetype, agent.id);
+          const agentMemoryBlock = await ctx.getAgentMemoryBlock(agent.archetype, agent.id);
           const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
-          const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
-          const envelope = assembleAgentHandoff(agent, message, history, [], contextSections, agentMemoryBlock, brief);
+          const brief = decomposition.briefs.find(b => b.agentId === agent.id) ?? undefined;
+          const agentPriorWork = ctx.priorWorkByAgent.get(agent.id);
+          console.log(`[orchestrator] dispatch ${agent.name} (team-parallel): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
+          const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock);
           let fullContent = "";
           let wasTruncated = false;
           const chunks: OrchestratorEvent[] = [];
@@ -1157,14 +1283,14 @@ export function createOrchestrator({
             envelope.messages,
           )) {
             if (chunk.type === "text") {
-              chunks.push({ type: "agent_text", agent: agent.name, content: chunk.content });
+              chunks.push({ type: "agent_text", agent: agent.name, content: chunk.content, runId: runId ?? undefined });
               fullContent += chunk.content;
               if (runId) debouncer.update(runId, agent.id, fullContent);
             } else if (chunk.type === "truncated") {
               wasTruncated = true;
             } else if (chunk.type === "server_tool_start") {
               recordToolUse(agentToolCounts, chunk.toolName);
-              chunks.push({ type: "tool_activity", toolName: chunk.toolName, detail: "searching..." });
+              chunks.push({ type: "tool_activity", toolName: chunk.toolName, detail: "searching...", runId: runId ?? undefined });
               if (runId) {
                 wfSafe(runId, () => workflow?.addToolActivity({
                   runId, agentId: agent.id,
@@ -1173,7 +1299,7 @@ export function createOrchestrator({
               }
             } else if (chunk.type === "tool_call") {
               recordToolUse(agentToolCounts, chunk.name);
-              chunks.push({ type: "tool_activity", toolName: chunk.name, detail: "executing..." });
+              chunks.push({ type: "tool_activity", toolName: chunk.name, detail: "executing...", runId: runId ?? undefined });
               if (runId) {
                 wfSafe(runId, () => workflow?.addToolActivity({
                   runId, agentId: agent.id,
@@ -1181,7 +1307,7 @@ export function createOrchestrator({
                 }));
               }
             } else if (chunk.type === "source_url") {
-              chunks.push({ type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName });
+              chunks.push({ type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName, runId: runId ?? undefined });
               if (runId) {
                 wfSafe(runId, () => workflow?.addSourceUrl({
                   runId, agentId: agent.id,
@@ -1189,7 +1315,7 @@ export function createOrchestrator({
                 }));
               }
             } else if (chunk.type === "usage") {
-              session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+              session.logTokens(ctx.sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
             }
           }
 
@@ -1204,7 +1330,7 @@ export function createOrchestrator({
             wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: agent.id }));
           }
 
-          conversation.addMessage(conversationId, {
+          conversation.addMessage(ctx.conversationId, {
             role: "assistant",
             agentId: agent.id,
             content: fullContent,
@@ -1231,14 +1357,14 @@ export function createOrchestrator({
             yield chunk;
           }
         }
-        yield { type: "agent_done", agent: result.agent.name };
-        yield { type: "task_status", agentId: result.agent.id, agentName: result.agent.name, status: "done" };
+        yield { type: "agent_done", agent: result.agent.name, runId: runId ?? undefined };
+        yield { type: "task_status", agentId: result.agent.id, agentName: result.agent.name, status: "done", runId: runId ?? undefined };
         if (runId) wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: result.agent.id, status: "done" }));
       }
 
       const lastAgent = specialists[specialists.length - 1];
       if (lastAgent) {
-        conversation.updateLastAgent(conversationId, lastAgent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+        conversation.updateLastAgent(ctx.conversationId, lastAgent.id).catch(err => console.warn('[orchestrator]', err?.message ?? err));
       }
 
       const outputs: AgentOutput[] = results.map((r) => ({
@@ -1250,9 +1376,9 @@ export function createOrchestrator({
       }));
 
       yield* reviewAndSynthesize(
-        message, history, outputs, conversationId,
-        contextSections, allContextSections, userId, sessionId, getAgentMemoryBlock,
-        decomposition?.briefs, toolUsage, runId ?? undefined,
+        ctx.message, ctx.history, outputs, ctx.conversationId,
+        ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
+        decomposition.briefs, toolUsage, runId ?? undefined,
       );
       if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
     }

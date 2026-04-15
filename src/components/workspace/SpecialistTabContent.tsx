@@ -310,8 +310,13 @@ function EmptySpecialistState() {
 export function SpecialistTabContent() {
   const specialistTabs = usePanelStore((s) => s.specialistTabs);
   const activeSpecialistTab = usePanelStore((s) => s.activeSpecialistTab);
+  const activeRunId = usePanelStore((s) => s.activeRunId);
 
-  const activeTab = specialistTabs.find((t) => t.agentId === activeSpecialistTab);
+  // Composite (runId, agentId) lookup — multiple runs can coexist in
+  // specialistTabs and we only want the active run's tab.
+  const activeTab = specialistTabs.find(
+    (t) => t.agentId === activeSpecialistTab && t.runId === activeRunId,
+  );
 
   if (!activeTab) {
     return <EmptySpecialistState />;

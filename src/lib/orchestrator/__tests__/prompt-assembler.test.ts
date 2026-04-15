@@ -11,9 +11,14 @@ import {
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
   buildMemoryBlock,
+  truncateForPriorWork,
+  buildWorkspaceContextBlock,
+  buildWorkspaceContextSummary,
+  assembleTeamLeadDecision,
+  parseTeamLeadDecision,
 } from "../prompt-assembler";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
-import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts } from "../types";
+import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts, PriorAgentWork, WorkspaceRunContext } from "../types";
 import { createToolCounts, recordToolUse } from "../types";
 import type { ContextSection } from "../../context-profile/types";
 import type { ScoredMemory } from "../../memory/types";
@@ -136,6 +141,472 @@ describe("assembleAgentHandoff", () => {
     const sections = [makeSection("identity", ""), makeSection("communication_style", "")];
     const envelope = assembleAgentHandoff(riley, "Research AI", history, [], sections);
     expect(envelope.systemPrompt).not.toContain("## About This User");
+  });
+
+  // ─── Prior-work injection ──────────────────────────────────────────────
+  // The point of these tests: when a user comes back and asks Casey to revise
+  // her earlier blog post ("this is too AI-sounding"), the specialist must
+  // actually receive her prior output in the handoff. Before this change she
+  // ran blind and had to ask the user to paste it back.
+
+  const casey = contentTeam.agents[2];
+
+  const caseyPriorWork: PriorAgentWork = {
+    agentName: "Casey",
+    role: "Reviewer",
+    content: "Original blog post about dogs with some AI-sounding phrases.",
+    runStartedAt: new Date(Date.now() - 10 * 60 * 1000), // 10 minutes ago
+  };
+
+  it("injects prior-work section into the brief message when priorOutputs is empty", () => {
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Rewrite the blog post to sound less AI-generated",
+      focus: "Make it sound natural",
+      avoidance: "Do not change the facts",
+    };
+    const envelope = assembleAgentHandoff(casey, "Make it less AI-sounding", history, [], undefined, undefined, brief, caseyPriorWork);
+    expect(envelope.messages).toHaveLength(1);
+    const content = envelope.messages[0].content;
+    expect(content).toContain("## Your Task");
+    expect(content).toContain("Rewrite the blog post");
+    expect(content).toContain("## Your Most Recent Work in This Conversation");
+    expect(content).toContain("Original blog post about dogs with some AI-sounding phrases.");
+    expect(content).toMatch(/From a run started .* ago\]/);
+  });
+
+  it("injects prior-work section into the legacy history+message path when no brief is provided", () => {
+    const envelope = assembleAgentHandoff(casey, "Fix the blog post", history, [], undefined, undefined, undefined, caseyPriorWork);
+    // Legacy path: history is present + final user message with prior-work appended
+    expect(envelope.messages.length).toBeGreaterThan(1);
+    const lastMessage = envelope.messages[envelope.messages.length - 1];
+    expect(lastMessage.role).toBe("user");
+    expect(lastMessage.content).toContain("Fix the blog post");
+    expect(lastMessage.content).toContain("## Your Most Recent Work in This Conversation");
+    expect(lastMessage.content).toContain("Original blog post about dogs");
+  });
+
+  it("does NOT inject prior-work section when priorOutputs is non-empty", () => {
+    // Pipeline continuation — priorOutputs already carries the upstream agents'
+    // content. Injecting prior-run content on top would be redundant noise.
+    const priorOutputs: AgentOutput[] = [
+      { agentId: "researcher", agentName: "Riley", role: "Researcher", content: "Research findings from earlier in this run" },
+    ];
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Review the researcher's output",
+      focus: "Accuracy",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(casey, "Fix the blog post", history, priorOutputs, undefined, undefined, brief, caseyPriorWork);
+    expect(envelope.messages[0].content).not.toContain("## Your Most Recent Work in This Conversation");
+    expect(envelope.messages[0].content).not.toContain("Original blog post about dogs");
+    // But the pipeline priorOutputs IS included
+    expect(envelope.messages[0].content).toContain("Research findings from earlier in this run");
+  });
+
+  it("omits the prior-work section entirely when priorWork is undefined", () => {
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Write something",
+      focus: "Clarity",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(casey, "Write something", history, [], undefined, undefined, brief);
+    expect(envelope.messages[0].content).not.toContain("## Your Most Recent Work in This Conversation");
+    expect(envelope.messages[0].content).not.toContain("truncated");
+  });
+
+  it("truncates long prior-work content with a visible marker", () => {
+    const bigContent = "X".repeat(8000);
+    const longPriorWork: PriorAgentWork = { ...caseyPriorWork, content: bigContent };
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Revise",
+      focus: "Length",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(casey, "Revise", history, [], undefined, undefined, brief, longPriorWork);
+    const content = envelope.messages[0].content;
+    expect(content).toContain("[…truncated — full version visible in the workspace panel]");
+    // Under the 4000-char cap for the prior-work body itself.
+    const priorWorkBodyMatch = content.match(/## Your Most Recent Work in This Conversation[\s\S]*/);
+    expect(priorWorkBodyMatch).toBeTruthy();
+    if (priorWorkBodyMatch) expect(priorWorkBodyMatch[0].length).toBeLessThan(5000);
+  });
+});
+
+describe("truncateForPriorWork", () => {
+  it("returns content unchanged when under the cap", () => {
+    const input = "short output";
+    expect(truncateForPriorWork(input)).toBe(input);
+  });
+
+  it("returns content unchanged when exactly at the cap", () => {
+    const input = "x".repeat(4000);
+    expect(truncateForPriorWork(input)).toBe(input);
+    expect(truncateForPriorWork(input).length).toBe(4000);
+  });
+
+  it("truncates over-cap content with a marker", () => {
+    const input = "x".repeat(10000);
+    const result = truncateForPriorWork(input);
+    expect(result).toContain("[…truncated — full version visible in the workspace panel]");
+    expect(result.length).toBeLessThan(4200); // body + marker stays under cap + small headroom
+    expect(result.startsWith("x")).toBe(true);
+  });
+
+  it("honors a custom maxChars argument", () => {
+    const input = "x".repeat(1000);
+    const result = truncateForPriorWork(input, 500);
+    expect(result).toContain("[…truncated");
+    expect(result.length).toBeLessThan(700);
+  });
+
+  it("does not mangle unicode on the boundary", () => {
+    // Ensure the truncation doesn't crash on multi-byte characters — simple
+    // sanity test since we're using .slice() on a JS string (UTF-16 code units).
+    const input = "🚀".repeat(3000); // each emoji = 2 code units
+    const result = truncateForPriorWork(input, 2000);
+    expect(result).toContain("[…truncated");
+  });
+});
+
+// ─── Workspace context helpers ─────────────────────────────────────────────
+
+function makeWorkspaceCtx(overrides?: Partial<WorkspaceRunContext>): WorkspaceRunContext {
+  return {
+    runId: "run-fixture",
+    userMessage: "Write a blog post about AI workflows",
+    startedAt: new Date(Date.now() - 30 * 60 * 1000), // 30m ago
+    outputs: [
+      {
+        agentId: "writer",
+        agentName: "Morgan",
+        role: "Writer",
+        archetype: "writer",
+        content: "Blog post body about AI workflows. Hook: ...",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe("buildWorkspaceContextBlock", () => {
+  it("returns null when ctx is null", () => {
+    expect(buildWorkspaceContextBlock(null)).toBeNull();
+  });
+
+  it("returns null when ctx has zero outputs", () => {
+    const ctx = makeWorkspaceCtx({ outputs: [] });
+    expect(buildWorkspaceContextBlock(ctx)).toBeNull();
+  });
+
+  it("includes a header, the user's original message, agent name, and content", () => {
+    const block = buildWorkspaceContextBlock(makeWorkspaceCtx());
+    expect(block).toBeTruthy();
+    expect(block!).toContain("## Content in the User's Workspace Panel");
+    expect(block!).toContain("Write a blog post about AI workflows");
+    expect(block!).toContain("Morgan");
+    expect(block!).toContain("Writer Output");
+    expect(block!).toContain("Blog post body about AI workflows");
+    expect(block!).toContain("The user is viewing this run right now");
+  });
+
+  it("includes all specialist outputs when there are multiple", () => {
+    const ctx = makeWorkspaceCtx({
+      outputs: [
+        { agentId: "researcher", agentName: "Riley", role: "Researcher", content: "Research findings on llamas." },
+        { agentId: "writer", agentName: "Morgan", role: "Writer", content: "Blog draft about llamas." },
+        { agentId: "reviewer", agentName: "Casey", role: "Reviewer", content: "Review notes on the draft." },
+      ],
+    });
+    const block = buildWorkspaceContextBlock(ctx);
+    expect(block).toContain("Riley");
+    expect(block).toContain("Research findings on llamas");
+    expect(block).toContain("Morgan");
+    expect(block).toContain("Blog draft about llamas");
+    expect(block).toContain("Casey");
+    expect(block).toContain("Review notes on the draft");
+  });
+
+  it("truncates per-output content over the cap with the shared marker", () => {
+    const longBody = "x".repeat(6000);
+    const ctx = makeWorkspaceCtx({
+      outputs: [{ agentId: "writer", agentName: "Morgan", role: "Writer", content: longBody }],
+    });
+    const block = buildWorkspaceContextBlock(ctx);
+    expect(block).toContain("[…truncated — full version visible in the workspace panel]");
+  });
+
+  it("enforces the overall cap by giving each output a fair share", () => {
+    // Three outputs of 5000 chars each = 15000 raw, well over 8000 default cap.
+    // Each output should get ~2666 chars (8000 / 3).
+    const ctx = makeWorkspaceCtx({
+      outputs: [
+        { agentId: "a", agentName: "A", role: "Researcher", content: "a".repeat(5000) },
+        { agentId: "b", agentName: "B", role: "Writer", content: "b".repeat(5000) },
+        { agentId: "c", agentName: "C", role: "Reviewer", content: "c".repeat(5000) },
+      ],
+    });
+    const block = buildWorkspaceContextBlock(ctx);
+    expect(block).toBeTruthy();
+    // All three agents should have content (none dropped entirely).
+    expect(block!).toContain("A's Researcher Output");
+    expect(block!).toContain("B's Writer Output");
+    expect(block!).toContain("C's Reviewer Output");
+    // Each output should have been truncated (the marker appears for at least one).
+    expect(block!).toContain("[…truncated");
+    // The combined block should be bounded — well below the raw 15000 chars.
+    expect(block!.length).toBeLessThan(11000);
+  });
+
+  it("respects custom perOutputMaxChars + totalMaxChars", () => {
+    const ctx = makeWorkspaceCtx({
+      outputs: [
+        { agentId: "a", agentName: "A", role: "Writer", content: "a".repeat(3000) },
+      ],
+    });
+    const block = buildWorkspaceContextBlock(ctx, 1000, 2000);
+    expect(block).toContain("[…truncated");
+  });
+});
+
+describe("buildWorkspaceContextSummary", () => {
+  it("returns null when ctx is null or empty", () => {
+    expect(buildWorkspaceContextSummary(null)).toBeNull();
+    expect(buildWorkspaceContextSummary(makeWorkspaceCtx({ outputs: [] }))).toBeNull();
+  });
+
+  it("includes agent names, roles, and short previews — but not full content", () => {
+    const summary = buildWorkspaceContextSummary(makeWorkspaceCtx({
+      outputs: [
+        { agentId: "writer", agentName: "Morgan", role: "Writer", content: "z".repeat(400) },
+      ],
+    }));
+    expect(summary).toBeTruthy();
+    expect(summary!).toContain("Workspace Context");
+    expect(summary!).toContain("Morgan");
+    expect(summary!).toContain("Writer");
+    // The 400-char body should be truncated to 200 chars + ellipsis
+    expect(summary!).toContain("…");
+    // Critically, summary tells Haiku NOT to copy content into the brief
+    expect(summary!).toContain("do NOT copy");
+  });
+
+  it("includes the user's original message in the summary header", () => {
+    const summary = buildWorkspaceContextSummary(makeWorkspaceCtx());
+    expect(summary).toContain("Write a blog post about AI workflows");
+  });
+});
+
+describe("assembleAgentHandoff with workspaceBlock", () => {
+  const casey = contentTeam.agents[2];
+  const blockText =
+    "\n\n## Content in the User's Workspace Panel\nMorgan's blog body here.\n---\nReference it.";
+
+  it("injects the workspace block onto the brief when priorOutputs is empty", () => {
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Revise the blog",
+      focus: "Make it less AI-like",
+      avoidance: "Do not start over",
+    };
+    const envelope = assembleAgentHandoff(
+      casey,
+      "Make it less AI-sounding",
+      history,
+      [],
+      undefined,
+      undefined,
+      brief,
+      undefined,
+      blockText,
+    );
+    const content = envelope.messages[0].content;
+    expect(content).toContain("Revise the blog");
+    expect(content).toContain("Content in the User's Workspace Panel");
+    expect(content).toContain("Morgan's blog body here");
+  });
+
+  it("workspaceBlock takes precedence over priorWork when both are present", () => {
+    const priorWork: PriorAgentWork = {
+      agentName: "Casey",
+      role: "Reviewer",
+      content: "Casey's stale review notes from a different run.",
+      runStartedAt: new Date(Date.now() - 60 * 60 * 1000),
+    };
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Revise the blog",
+      focus: "Less AI-like",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(
+      casey,
+      "Make it less AI-sounding",
+      history,
+      [],
+      undefined,
+      undefined,
+      brief,
+      priorWork,
+      blockText,
+    );
+    const content = envelope.messages[0].content;
+    // Workspace block wins
+    expect(content).toContain("Morgan's blog body here");
+    // Per-agent prior work is suppressed
+    expect(content).not.toContain("Casey's stale review notes");
+    expect(content).not.toContain("Your Most Recent Work in This Conversation");
+  });
+
+  it("workspaceBlock is ignored when priorOutputs is non-empty (pipeline continuation)", () => {
+    const priorOutputs: AgentOutput[] = [
+      { agentId: "researcher", agentName: "Riley", role: "Researcher", content: "Fresh research" },
+    ];
+    const brief: TaskBrief = {
+      agentId: casey.id,
+      agentName: casey.name,
+      task: "Review the draft",
+      focus: "Grammar",
+      avoidance: "",
+    };
+    const envelope = assembleAgentHandoff(
+      casey,
+      "Review",
+      history,
+      priorOutputs,
+      undefined,
+      undefined,
+      brief,
+      undefined,
+      blockText,
+    );
+    const content = envelope.messages[0].content;
+    expect(content).not.toContain("Content in the User's Workspace Panel");
+    expect(content).toContain("Fresh research");
+  });
+});
+
+describe("assembleDirectHandoff with workspaceBlock", () => {
+  it("appends workspaceBlock onto the user message", () => {
+    const block = "\n\n## Content in the User's Workspace Panel\nMorgan's blog body here.";
+    const envelope = assembleDirectHandoff(
+      directAnswerPrompt,
+      "Tell me about the blog post",
+      [],
+      undefined,
+      undefined,
+      block,
+    );
+    expect(envelope.messages).toHaveLength(1);
+    const userMsg = envelope.messages[0];
+    expect(userMsg.role).toBe("user");
+    expect(userMsg.content).toContain("Tell me about the blog post");
+    expect(userMsg.content).toContain("Content in the User's Workspace Panel");
+    expect(userMsg.content).toContain("Morgan's blog body here");
+  });
+
+  it("ignores undefined workspaceBlock (legacy behavior preserved)", () => {
+    const envelope = assembleDirectHandoff(directAnswerPrompt, "Hi", []);
+    expect(envelope.messages[0].content).toBe("Hi");
+  });
+});
+
+describe("assembleDecomposition with workspaceSummary", () => {
+  it("appends workspaceSummary into the system prompt", () => {
+    const summary = "\n\n## Workspace Context (User Is Viewing This Run)\nMorgan wrote a blog. Pick the right specialist.";
+    const envelope = assembleDecomposition(
+      directAnswerPrompt,
+      "Make it shorter",
+      [],
+      contentTeam.agents.filter((a) => !a.isTeamLead),
+      "",
+      false,
+      summary,
+    );
+    expect(envelope.systemPrompt).toContain("Workspace Context");
+    expect(envelope.systemPrompt).toContain("Morgan wrote a blog");
+  });
+
+  it("does not append anything when workspaceSummary is undefined", () => {
+    const envelope = assembleDecomposition(
+      directAnswerPrompt,
+      "Make it shorter",
+      [],
+      contentTeam.agents.filter((a) => !a.isTeamLead),
+      "",
+      false,
+    );
+    expect(envelope.systemPrompt).not.toContain("Workspace Context (User Is Viewing This Run)");
+  });
+});
+
+describe("parseDecompositionToolCall — title field", () => {
+  it("extracts title when Haiku provides it", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        title: "Llama market research",
+        kickoffMessage: "I'll research the llama market.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research llamas", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBe("Llama market research");
+  });
+
+  it("returns undefined title when Haiku omits it", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        kickoffMessage: "Doing the work.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBeUndefined();
+  });
+
+  it("trims and length-caps the title", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        title: "  Padded title  ",
+        kickoffMessage: "Doing it.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBe("Padded title");
+  });
+
+  it("drops oversize titles (>120 chars) instead of crashing", () => {
+    const toolCall = {
+      name: "decompose_task",
+      input: {
+        title: "x".repeat(200),
+        kickoffMessage: "Doing it.",
+        briefs: [
+          { agentId: "researcher", agentName: "Riley", task: "Research", focus: "Sources", avoidance: "No writing" },
+        ],
+      },
+    };
+    const result = parseDecompositionToolCall(toolCall, ["researcher"]);
+    expect(result?.title).toBeUndefined();
   });
 });
 
@@ -869,5 +1340,306 @@ describe("recordToolUse", () => {
     const counts = createToolCounts();
     recordToolUse(counts, "WEB_SEARCH_20260209");
     expect(counts.web_search).toBe(1);
+  });
+});
+
+// ─── Commit 4a: merged team_lead_decision tool ──────────────────────────────
+
+describe("assembleTeamLeadDecision", () => {
+  const specialists = contentTeam.agents.filter((a) => !a.isTeamLead);
+
+  it("includes the directAnswerPrompt as the base", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt.startsWith(directAnswerPrompt)).toBe(true);
+  });
+
+  it("includes the specialist roster with names + roles", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("## Your Specialists");
+    expect(env.systemPrompt).toContain("Riley");
+    expect(env.systemPrompt).toContain("Morgan");
+    expect(env.systemPrompt).toContain("Casey");
+    expect(env.systemPrompt).toContain("Researcher");
+  });
+
+  it("includes trigger phrases when specialists have them", () => {
+    const triggeredSpecialist: AgentTemplate = {
+      ...specialists[0],
+      triggerPhrases: ["academic papers", "literature review"],
+    };
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], [triggeredSpecialist], "");
+    expect(env.systemPrompt).toContain('Triggers: "academic papers", "literature review"');
+  });
+
+  it("includes the archetype reference", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("## Archetype Reference");
+    expect(env.systemPrompt).toContain("researcher → research");
+    expect(env.systemPrompt).toContain("writer → write");
+  });
+
+  it("includes the decision framework with route + missingRole semantics", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("## Decision Framework");
+    expect(env.systemPrompt).toContain('route="direct"');
+    expect(env.systemPrompt).toContain('route="dispatch"');
+    expect(env.systemPrompt).toContain("missingRole");
+  });
+
+  it("appends memoryBlock when provided", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "\n\n## What You Remember\n- Test memory");
+    expect(env.systemPrompt).toContain("Test memory");
+  });
+
+  it("appends PCP block when contextSections are provided", () => {
+    const sections: ContextSection[] = [makeSection("communication_style", "Brief and direct")];
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "", sections);
+    expect(env.systemPrompt).toContain("Brief and direct");
+  });
+
+  it("appends workspaceSummary when provided", () => {
+    const env = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "",
+      undefined,
+      "\n\n## Workspace Context\nThe user is viewing a prior run.",
+    );
+    expect(env.systemPrompt).toContain("The user is viewing a prior run");
+  });
+
+  it("returns a forced tool call configured for team_lead_decision", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.tool.name).toBe("team_lead_decision");
+    expect(env.toolChoice).toEqual({ type: "tool", name: "team_lead_decision" });
+  });
+
+  it("limits message history to the last 10 turns", () => {
+    const longHistory: ChatMessage[] = Array.from({ length: 15 }, (_, i) => ({
+      role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `msg ${i}`,
+    }));
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Latest", longHistory, specialists, "");
+    // 10 history + 1 user message = 11
+    expect(env.messages).toHaveLength(11);
+    expect(env.messages[10]).toEqual({ role: "user", content: "Latest" });
+    // First message in window is msg 5 (15 - 10)
+    expect(env.messages[0]).toEqual({ role: "assistant", content: "msg 5" });
+  });
+});
+
+describe("parseTeamLeadDecision", () => {
+  const validIds = ["researcher", "writer", "reviewer"];
+
+  function makeToolCall(input: Record<string, unknown>): ToolCall {
+    return { name: "team_lead_decision", input };
+  }
+
+  it("parses a valid direct decision (empty briefs)", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Greeting",
+        title: "Greeting",
+        kickoffMessage: "Hi! How can I help?",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.route).toBe("direct");
+    expect(result!.briefs).toEqual([]);
+    expect(result!.missingRole).toBeUndefined(); // "none" maps to undefined
+    expect(result!.title).toBe("Greeting");
+  });
+
+  it("parses a valid dispatch decision with one brief", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "Research request",
+        title: "Lichen species research",
+        kickoffMessage: "Riley will research this for you.",
+        missingRole: "none",
+        briefs: [
+          {
+            agentId: "researcher",
+            agentName: "Riley",
+            task: "Research the top 3 lichen species",
+            focus: "Scientific accuracy",
+            avoidance: "Don't write the blog content",
+          },
+        ],
+      }),
+      validIds,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.route).toBe("dispatch");
+    expect(result!.briefs).toHaveLength(1);
+    expect(result!.briefs[0].agentId).toBe("researcher");
+    expect(result!.briefs[0].task).toBe("Research the top 3 lichen species");
+  });
+
+  it("preserves missingRole when set to a real archetype", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Need analyst",
+        title: "Q3 analysis",
+        kickoffMessage: "I don't have an Analyst on the team yet.",
+        missingRole: "analyst",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result!.missingRole).toBe("analyst");
+  });
+
+  it("drops briefs with invalid agentIds", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "Mixed valid + invalid",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [
+          {
+            agentId: "researcher",
+            agentName: "Riley",
+            task: "Research X",
+            focus: "Y",
+            avoidance: "Z",
+          },
+          {
+            agentId: "nonexistent",
+            agentName: "Ghost",
+            task: "Do nothing",
+            focus: "Y",
+            avoidance: "Z",
+          },
+        ],
+      }),
+      validIds,
+    );
+    // Only the valid brief should survive
+    expect(result!.briefs).toHaveLength(1);
+    expect(result!.briefs[0].agentId).toBe("researcher");
+  });
+
+  it("returns null on dispatch with zero valid briefs", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "All bogus",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [
+          { agentId: "ghost", agentName: "Ghost", task: "X", focus: "Y", avoidance: "Z" },
+        ],
+      }),
+      validIds,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("returns null on missing tool call", () => {
+    expect(parseTeamLeadDecision(undefined, validIds)).toBeNull();
+  });
+
+  it("returns null on wrong tool name", () => {
+    const wrongTool: ToolCall = { name: "decompose_task", input: {} };
+    expect(parseTeamLeadDecision(wrongTool, validIds)).toBeNull();
+  });
+
+  it("returns null on invalid route value", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "team", // not "direct" or "dispatch"
+        reasoning: "Mixed",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("returns null on missing kickoffMessage", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Greeting",
+        title: "Greeting",
+        kickoffMessage: "",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("drops title that exceeds 120 chars", () => {
+    const longTitle = "x".repeat(121);
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Test",
+        title: longTitle,
+        kickoffMessage: "Hi.",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result!.title).toBeUndefined();
+  });
+
+  it("trims title whitespace", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Test",
+        title: "   Spaced Title   ",
+        kickoffMessage: "Hi.",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result!.title).toBe("Spaced Title");
+  });
+
+  it("preserves optional brief fields (relevantContext, downstreamNote)", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "Pipeline",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [
+          {
+            agentId: "researcher",
+            agentName: "Riley",
+            task: "Research X",
+            focus: "Y",
+            avoidance: "Z",
+            relevantContext: "User mentioned X earlier",
+            downstreamNote: "Morgan will use this for the blog",
+          },
+        ],
+      }),
+      validIds,
+    );
+    expect(result!.briefs[0].relevantContext).toBe("User mentioned X earlier");
+    expect(result!.briefs[0].downstreamNote).toBe("Morgan will use this for the blog");
   });
 });

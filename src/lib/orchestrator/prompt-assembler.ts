@@ -1,4 +1,4 @@
-import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts } from "./types";
+import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts, PriorAgentWork, WorkspaceRunContext } from "./types";
 import { hasAnyToolUse } from "./types";
 import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
@@ -196,6 +196,10 @@ You are part of Trellis, an AI team platform where users build personalized team
 /**
  * Build a handoff envelope for a direct answer (no team).
  * R5: memoryBlock injected between base prompt and PCP block.
+ *
+ * `workspaceBlock`, when provided, is appended onto the user message so the
+ * team lead "reads" the run the user is currently viewing as part of the
+ * request. Cache-friendly: the system prompt stays stable.
  */
 export function assembleDirectHandoff(
   directPrompt: string,
@@ -203,6 +207,7 @@ export function assembleDirectHandoff(
   history: ChatMessage[],
   contextSections?: ContextSection[],
   memoryBlock?: string,
+  workspaceBlock?: string | null,
 ): HandoffEnvelope {
   let systemPrompt = directPrompt;
 
@@ -214,10 +219,118 @@ export function assembleDirectHandoff(
     systemPrompt += buildPcpBlock(contextSections);
   }
 
+  const userContent = workspaceBlock ? message + workspaceBlock : message;
+
   return {
     systemPrompt,
-    messages: [...history, { role: "user", content: message }],
+    messages: [...history, { role: "user", content: userContent }],
   };
+}
+
+/**
+ * Format a relative age for a prior-work header ("1h ago", "yesterday", "just now").
+ * Small wrapper over the same bucketing `formatAge` uses but worded for "ago".
+ */
+function formatRelativeAge(date: Date): string {
+  const ms = Date.now() - date.getTime();
+  const minutes = Math.floor(ms / (1000 * 60));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  const days = Math.floor(hours / 24);
+  if (days === 1) return "yesterday";
+  if (days < 7) return `${days} days ago`;
+  if (days < 30) return `${Math.floor(days / 7)} weeks ago`;
+  return `${Math.floor(days / 30)} months ago`;
+}
+
+/**
+ * Truncate a prior specialist output for injection into a follow-up handoff.
+ * Under the cap: returned as-is.
+ * Over the cap: first `maxChars - 200` chars + a visible marker pointing at the
+ * workspace panel. The 200-char headroom keeps the final string comfortably
+ * under `maxChars` even after the marker is appended.
+ */
+export function truncateForPriorWork(content: string, maxChars = 4000): string {
+  if (content.length <= maxChars) return content;
+  const head = content.slice(0, maxChars - 200);
+  return `${head}\n\n[…truncated — full version visible in the workspace panel]`;
+}
+
+/** Friendlier version of formatRelativeAge that always returns "ago" form. */
+function formatAgoLabel(date: Date): string {
+  return formatRelativeAge(date);
+}
+
+/**
+ * Build the full workspace-context block injected into the dispatched
+ * specialist's handoff and the team lead's direct-answer message. Returns
+ * null when the context is empty (no done outputs) so the caller can skip
+ * appending an empty header.
+ *
+ * Per-output truncation: 4000 chars (`truncateForPriorWork`). Total cap:
+ * 8000 chars. Enforcement order is "overall first, then per-output" — if
+ * the sum of output lengths blows the total cap, each output is given a
+ * proportional share of the budget so every specialist still gets some
+ * representation, then `truncateForPriorWork` finalizes each one.
+ */
+export function buildWorkspaceContextBlock(
+  ctx: WorkspaceRunContext | null,
+  perOutputMaxChars = 4000,
+  totalMaxChars = 8000,
+): string | null {
+  if (!ctx || ctx.outputs.length === 0) return null;
+
+  // Pre-budget: if the unconstrained total would exceed totalMaxChars,
+  // distribute fairly across outputs so each gets at least its share.
+  const totalRaw = ctx.outputs.reduce((acc, o) => acc + o.content.length, 0);
+  const fairShare =
+    totalRaw > totalMaxChars
+      ? Math.floor(totalMaxChars / ctx.outputs.length)
+      : perOutputMaxChars;
+  const cap = Math.min(perOutputMaxChars, fairShare);
+
+  const ago = formatAgoLabel(ctx.startedAt);
+  const sections: string[] = [];
+  sections.push(
+    `## Content in the User's Workspace Panel\nThe user is currently looking at a workflow run from ${ago}. Their original request for that run was:\n> ${ctx.userMessage.replace(/\n/g, ' ')}`,
+  );
+
+  for (const output of ctx.outputs) {
+    const body = truncateForPriorWork(output.content, cap);
+    sections.push(`### ${output.agentName}'s ${output.role} Output\n${body}`);
+  }
+
+  sections.push(
+    `---\nThe user is viewing this run right now. When they refer to "this", "the blog post", "the research", or similar, they mean the content above. Reference specific sections by name when revising. Do not rewrite from scratch unless explicitly asked.`,
+  );
+
+  return `\n\n${sections.join('\n\n')}`;
+}
+
+/**
+ * Build a lightweight workspace-context preview for the decomposition step.
+ * Haiku writes the briefs and needs to know who produced what (so it can
+ * route the new work appropriately) but doesn't need full output content —
+ * the dispatched specialist receives that via `buildWorkspaceContextBlock`
+ * at handoff time. Each agent gets at most 200 chars of preview.
+ *
+ * Returns null when the context is empty.
+ */
+export function buildWorkspaceContextSummary(ctx: WorkspaceRunContext | null): string | null {
+  if (!ctx || ctx.outputs.length === 0) return null;
+  const ago = formatAgoLabel(ctx.startedAt);
+  const lines: string[] = [];
+  lines.push(`The user is viewing a prior workflow run from ${ago}. Their original request was: "${ctx.userMessage.slice(0, 200)}"`);
+  lines.push('Specialists who produced output in that run:');
+  for (const output of ctx.outputs) {
+    const preview = output.content.slice(0, 200).replace(/\s+/g, ' ').trim();
+    const ellipsis = output.content.length > 200 ? '…' : '';
+    lines.push(`- **${output.agentName}** (${output.role}): ${preview}${ellipsis}`);
+  }
+  lines.push('When the user refers to "this", "the blog post", "the research", etc., they mean the run above. Pick the specialist whose past output most closely matches what the user is asking to update or build on. The dispatched specialist will receive the full content of that run automatically — do NOT copy the content into the brief\'s relevantContext field.');
+  return `\n\n## Workspace Context (User Is Viewing This Run)\n${lines.join('\n')}`;
 }
 
 /**
@@ -237,6 +350,8 @@ export function assembleAgentHandoff(
   contextSections?: ContextSection[],
   memoryBlock?: string,
   brief?: TaskBrief,
+  priorWork?: PriorAgentWork,
+  workspaceBlock?: string | null,
 ): HandoffEnvelope {
   // R5: build base prompt, inject memory block, then PCP, then guardrail (must be last)
   let basePrompt = compileSystemPrompt(agent);
@@ -244,18 +359,36 @@ export function assembleAgentHandoff(
   if (contextSections && contextSections.length > 0) basePrompt += buildPcpBlock(contextSections);
   const systemPrompt = agent.isTeamLead ? basePrompt : basePrompt + SPECIALIST_GUARDRAIL;
 
+  // Choose ONE context section for fresh dispatches:
+  //   1. workspaceBlock — user explicitly pinned a run via the workspace panel
+  //      (highest signal: deterministic content the user is looking at right now)
+  //   2. priorWork — the dispatched agent's own most-recent done output as a
+  //      fallback (per-agent map from Part A)
+  //   3. nothing
+  // Pipeline continuations (priorOutputs.length > 0) skip both — the upstream
+  // agents' outputs are already in the priorOutputs array.
+  let injectedSection = "";
+  if (priorOutputs.length === 0) {
+    if (workspaceBlock) {
+      injectedSection = workspaceBlock;
+    } else if (priorWork) {
+      injectedSection = `\n\n## Your Most Recent Work in This Conversation\n[From a run started ${formatRelativeAge(priorWork.runStartedAt)}]\n\n${truncateForPriorWork(priorWork.content)}\n\n---\nThis is your most recent output from earlier in this conversation. The user's new request may be a revision, continuation, or new task related to this prior work. Reference it only if relevant to the current task.`;
+    }
+  }
+
   if (priorOutputs.length === 0) {
     // When a brief is present, the specialist gets ONLY the brief — no history.
     // The brief's relevantContext carries forward what matters.
     if (brief) {
+      const briefMessage = briefToUserMessage(brief) + injectedSection;
       return {
         systemPrompt,
-        messages: [{ role: 'user', content: briefToUserMessage(brief) }],
+        messages: [{ role: 'user', content: briefMessage }],
       };
     }
     return {
       systemPrompt,
-      messages: [...history, { role: "user", content: message }],
+      messages: [...history, { role: "user", content: message + injectedSection }],
     };
   }
 
@@ -343,6 +476,10 @@ const DECOMPOSE_TASK_TOOL: Tool = {
   input_schema: {
     type: "object" as const,
     properties: {
+      title: {
+        type: "string",
+        description: "A 4-7 word title summarizing this request. Becomes the label on the workspace run pill so the user can identify it later. Concrete and content-focused (e.g. 'Llama market research', 'Blog: AI team workflows', 'Q3 outlook draft'). NOT generic words like 'Research request' or 'Writing task'.",
+      },
       kickoffMessage: {
         type: "string",
         description: "1-2 sentences for the user explaining what the team will do. Address user directly. Do NOT promise specific outcomes.",
@@ -364,7 +501,7 @@ const DECOMPOSE_TASK_TOOL: Tool = {
         },
       },
     },
-    required: ["kickoffMessage", "briefs"],
+    required: ["title", "kickoffMessage", "briefs"],
   },
 };
 
@@ -425,6 +562,7 @@ export function assembleDecomposition(
   specialists: AgentTemplate[],
   memoryBlock: string,
   isSequential: boolean,
+  workspaceSummary?: string | null,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: 'tool'; name: string } } {
   const specialistList = specialists
     .map((s) => `- ${s.id}: ${s.name} (${s.role})${s.domain ? ` — ${s.domain}` : ''}`)
@@ -436,6 +574,7 @@ export function assembleDecomposition(
 
   let systemPrompt = directPrompt;
   if (memoryBlock) systemPrompt += memoryBlock;
+  if (workspaceSummary) systemPrompt += workspaceSummary;
 
   systemPrompt += `\n\n## Task Decomposition
 You MUST break down the user's request into scoped task briefs — one brief per specialist. The "briefs" array is REQUIRED and must contain exactly ${specialists.length} entries, one for each specialist listed below.
@@ -452,7 +591,8 @@ Rules:
 - The "task" field must start with a verb: "Research...", "Write...", "Analyze..."
 - The "avoidance" field must prevent role bleed: researchers don't write content, writers don't re-research.
 - The "relevantContext" field: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. If the current message is self-contained, OMIT this field entirely.
-- The kickoffMessage: 1-2 sentences explaining the plan to the user. Do NOT promise specific outcomes or timelines.`;
+- The kickoffMessage: 1-2 sentences explaining the plan to the user. Do NOT promise specific outcomes or timelines.
+- The "title" field: a 4-7 word label that captures the SUBSTANCE of the request, used as the run's pill in the user's workspace history. Be concrete: "Llama market research", "Blog: AI team workflows", "Q3 outlook draft". Avoid generic phrases like "Research request" or "Team task" — the title must let the user identify this run weeks later.`;
 
   return {
     systemPrompt,
@@ -543,8 +683,347 @@ export function parseDecompositionToolCall(
     return null;
   }
 
-  console.log('[decompose] Success:', briefs.length, 'briefs for agents:', briefs.map(b => b.agentName).join(', '));
-  return { kickoffMessage, briefs };
+  // Optional title: trim, length-cap at 120 (matches workflow.setTitle), drop if empty.
+  const rawTitle = typeof input.title === 'string' ? input.title.trim() : '';
+  const title = rawTitle.length > 0 && rawTitle.length <= 120 ? rawTitle : undefined;
+
+  console.log('[decompose] Success:', briefs.length, 'briefs for agents:', briefs.map(b => b.agentName).join(', '), title ? `title="${title}"` : 'no title');
+  return { kickoffMessage, briefs, title };
+}
+
+// ─── Merged team_lead_decision tool (commit 4a) ─────────────────────────────
+//
+// Replaces classify_intent (router) + resolve_direct_intent (pre-check) +
+// decompose_task (decomposition) with a single forced tool call. The team
+// lead sees full context (PCP + memory + workspace summary + roster with
+// triggers + archetype reference) and produces ONE decision: route, briefs,
+// kickoffMessage, title, missingRole.
+//
+// Commit 4a adds the primitives in isolation (this file + tests). Commit 4b
+// wires them into handleMessage, deletes router.ts, and ports the router
+// tests into orchestrator.test.ts. Splitting the work this way means the new
+// tool can be unit-tested + (in commit 7) validated against real Haiku BEFORE
+// the orchestrator is reshaped.
+
+/** Result of the merged team_lead_decision tool call */
+export interface TeamLeadDecisionResult {
+  /** "direct" = team lead answers the user. "dispatch" = run specialists with briefs. */
+  route: "direct" | "dispatch";
+  /** One-sentence explanation of the decision. Used for logs / debugging. */
+  reasoning: string;
+  /** Empty on direct. One brief per specialist on dispatch. */
+  briefs: TaskBrief[];
+  /** 1-2 sentences for the user explaining what's about to happen. */
+  kickoffMessage: string;
+  /** Optional 4-7 word title for the workspace run pill. */
+  title?: string;
+  /** Archetype that WOULD handle this task if no specialist matches. Undefined = no gap. */
+  missingRole?: string;
+}
+
+const TEAM_LEAD_DECISION_TOOL: Tool = {
+  name: "team_lead_decision",
+  description:
+    "Decide how to respond to the user: answer them directly, or dispatch one or more specialists with scoped task briefs. This is the single routing + decomposition decision — there is no second chance.",
+  input_schema: {
+    type: "object" as const,
+    properties: {
+      route: {
+        type: "string",
+        enum: ["direct", "dispatch"],
+        description:
+          "direct = you answer the user yourself. dispatch = run one or more specialists with the briefs below. Use 'direct' for conversation, meta-questions, gaps, or workspace-context follow-ups you can answer from memory. Use 'dispatch' for any concrete work that matches your specialists.",
+      },
+      reasoning: {
+        type: "string",
+        description: "One sentence explaining why you chose this route. For logs.",
+      },
+      title: {
+        type: "string",
+        description:
+          "A 4-7 word title summarizing this request. Becomes the label on the workspace run pill. Concrete and content-focused (e.g. 'Lichen species research', 'Q3 outlook draft', 'Blog: AI workflows'). NOT generic ('Research request', 'Writing task'). Provide for both direct and dispatch.",
+      },
+      kickoffMessage: {
+        type: "string",
+        description:
+          "1-2 sentences for the user explaining what will happen next. Address them directly. Do NOT promise specific outcomes. Used as the team lead's opening message in the chat.",
+      },
+      missingRole: {
+        type: "string",
+        enum: ["none", "researcher", "writer", "analyst", "strategist", "engineer", "reviewer"],
+        description:
+          "The specialist archetype that WOULD handle this task — or part of it — if one existed on the team. Use 'none' only when the message is conversation OR when ALL needed roles already exist on the team. Set this even on dispatch if the user's request needs a role you don't have (e.g., they asked for research AND a chart but you only have a Researcher).",
+      },
+      briefs: {
+        type: "array",
+        description:
+          "Empty on direct. On dispatch: one brief per specialist who should run. Each brief must use a real agentId from the team roster.",
+        items: {
+          type: "object",
+          properties: {
+            agentId: { type: "string", description: "Exact agentId from the team roster — not the agent's name." },
+            agentName: { type: "string" },
+            task: { type: "string", description: "Specific actionable instruction. Start with a verb." },
+            focus: { type: "string", description: "What to prioritize or emphasize." },
+            avoidance: { type: "string", description: "What NOT to do. Prevents role bleed." },
+            relevantContext: {
+              type: "string",
+              description:
+                "Key context from prior conversation relevant to THIS agent only. Omit if the message is self-contained.",
+            },
+            downstreamNote: {
+              type: "string",
+              description:
+                "For sequential pipelines: what the next specialist will use this output for.",
+            },
+          },
+          required: ["agentId", "agentName", "task", "focus", "avoidance"],
+        },
+      },
+    },
+    required: ["route", "reasoning", "title", "kickoffMessage", "missingRole", "briefs"],
+  },
+};
+
+/**
+ * Build the system prompt for the merged `team_lead_decision` call.
+ * Composition order:
+ *   1. directAnswerPrompt (team lead persona + base directives + roster)
+ *   2. memoryBlock (already 800-token-budgeted by buildMemoryBlock)
+ *   3. PCP block (full sections)
+ *   4. workspaceSummary (lightweight preview of the pinned run)
+ *   5. team roster with triggers (decision-relevant view of the specialists)
+ *   6. archetype reference (task-type → archetype mapping)
+ *   7. decision framework (route / briefs / missingRole semantics)
+ *
+ * Items 1-4 are reused from existing helpers. Items 5-7 are the new content
+ * that previously lived in router.ts's system prompt.
+ */
+export function assembleTeamLeadDecision(
+  directPrompt: string,
+  message: string,
+  history: ChatMessage[],
+  specialists: AgentTemplate[],
+  memoryBlock: string,
+  contextSections?: ContextSection[],
+  workspaceSummary?: string | null,
+): HandoffEnvelope & { tool: Tool; toolChoice: { type: 'tool'; name: string } } {
+  let systemPrompt = directPrompt;
+
+  if (memoryBlock) systemPrompt += memoryBlock;
+  if (contextSections && contextSections.length > 0) systemPrompt += buildPcpBlock(contextSections);
+  if (workspaceSummary) systemPrompt += workspaceSummary;
+
+  // Specialist roster with triggers — same format the router used at router.ts:40-49
+  const agentDescriptions =
+    specialists.length > 0
+      ? specialists
+          .map((a) => {
+            let desc = `- ${a.id} (${a.name}): ${a.role}`;
+            if (a.domain) desc += ` [${a.domain}]`;
+            if (a.personalitySummary) desc += ` — ${a.personalitySummary}`;
+            if (a.triggerPhrases && a.triggerPhrases.length > 0) {
+              desc += `\n  Triggers: ${a.triggerPhrases.map((p) => `"${p}"`).join(', ')}`;
+            }
+            return desc;
+          })
+          .join('\n')
+      : '(No specialists on this team yet)';
+
+  const availableRoles = [...new Set(specialists.map((a) => a.role))];
+  const roleList = availableRoles.length > 0 ? availableRoles.join(', ') : '(none)';
+
+  systemPrompt += `
+
+## Your Specialists
+${agentDescriptions}
+
+Roles available: ${roleList}
+
+## Archetype Reference
+- researcher → research, investigate, look into, find information, study
+- writer → write, draft, compose, blog, content, brief, document
+- analyst → analyze, data, metrics, numbers, evaluate, assess
+- strategist → strategy, plan, roadmap, launch plan, approach
+- engineer → build, create, code, implement, develop, design (technical)
+- reviewer → review, proofread, check, edit, critique
+
+## Decision Framework
+
+You make ONE decision per user message: should you answer the user directly, or dispatch one or more specialists with scoped task briefs? Use the \`team_lead_decision\` tool.
+
+### route="direct" — you answer the user yourself
+
+- Conversation, greetings, meta-questions about your team
+- The user is reflecting, thinking out loud, or asking for context you can answer
+- The user is asking about content already in their workspace and you can answer from that context
+- No specialist on your team matches the task type (set missingRole to flag the gap)
+
+### route="dispatch" — you run specialists with briefs
+
+- The user wants concrete work done that matches one of your specialists
+- The user is asking to revise, redirect, or build on prior specialist output (use the lastAgentId hint if present)
+- The user is confirming a task you previously proposed ("yes", "go ahead", "ya lets do it")
+- Pushback or feedback on specialist output ("that's not what I asked for", "more focused on X")
+
+### Choosing specialists
+
+Match on TASK TYPE using the archetype reference, not topic.
+- Specialist's ROLE matches the task type → include them in briefs
+- No specialist's role matches → route="direct", set missingRole
+- Multiple roles needed but only some exist → route="dispatch" with the available specialists, set missingRole for the missing one
+
+CRITICAL: trigger phrases are HINTS about what a specialist has DONE before, not a FILTER on what they CAN do. A Researcher can research ANY topic, a Writer can write about ANY topic. NEVER reject a specialist because their trigger phrases are in a different domain than the user's question. Triggers are supplementary signal — if the role matches the task type, route to that specialist regardless of whether the triggers cover the specific topic.
+
+### Writing briefs (route="dispatch" only)
+
+One brief per specialist who should run. Each brief MUST use the EXACT agentId from the roster above (NOT the agent's name).
+- task: starts with a verb ("Research...", "Write...", "Analyze...")
+- focus: what to prioritize or emphasize
+- avoidance: what NOT to do — prevents role bleed (researchers don't write content, writers don't re-research)
+- relevantContext: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. OMIT if the message is self-contained.
+- downstreamNote: for sequential pipelines (Researcher → Writer), what the next specialist will use this output for
+
+### missingRole
+
+Set to the archetype that WOULD handle this task if no specialist on the team matches. Use "none" when the message is pure conversation OR when all needed roles exist on the team. ALWAYS provide a value — this field is required.
+
+### title
+
+A 4-7 word label that captures the SUBSTANCE of the request, used as the workspace run pill so the user can identify it later. Be concrete: "Lichen species research", "Blog: AI team workflows", "Q3 outlook draft". Avoid generic phrases like "Research request" or "Team task". Required for both direct and dispatch.
+
+### kickoffMessage
+
+1-2 sentences explaining the plan to the user. Address them directly ("I'll have Riley research...", "Let me look into that for you..."). Do NOT promise specific outcomes or timelines. Required for both direct and dispatch.
+
+## Examples
+
+- "Hi!" → route="direct", briefs=[], missingRole="none", title="Greeting"
+- "Write me a blog post about renewable energy" → route="dispatch", briefs=[Writer (or Researcher+Writer)], title="Renewable energy blog"
+- "make it shorter" (history shows blog draft) → route="dispatch", briefs=[Writer], title="Blog revision"
+- "Research customer churn drivers" (Researcher's triggers are all medical) → route="dispatch", briefs=[Researcher], missingRole="none". Triggers don't filter.
+- "Analyze my Q3 revenue" (no Analyst on team) → route="direct", missingRole="analyst", title="Q3 revenue question"
+- "What can you do?" → route="direct", briefs=[], missingRole="none", title="Capability question"
+- "Ya let's do it" (you previously proposed research) → route="dispatch", briefs=[Researcher], title from prior context
+`;
+
+  return {
+    systemPrompt,
+    messages: [...history.slice(-10), { role: 'user', content: message }],
+    tool: TEAM_LEAD_DECISION_TOOL,
+    toolChoice: { type: 'tool', name: 'team_lead_decision' },
+  };
+}
+
+/**
+ * Parse a `team_lead_decision` tool call into a structured result.
+ * Returns null on any unrecoverable failure (wrong tool name, missing route,
+ * malformed dispatch with zero valid briefs, etc.). Caller falls back to
+ * direct in that case.
+ *
+ * Brief validation reuses the same shape as parseDecompositionToolCall:
+ * invalid agentIds drop the brief with a console.warn; the kept briefs
+ * are returned even if some were dropped.
+ */
+export function parseTeamLeadDecision(
+  toolCall: ToolCall | undefined,
+  validAgentIds: string[],
+): TeamLeadDecisionResult | null {
+  if (!toolCall || toolCall.name !== 'team_lead_decision') {
+    console.warn('[team_lead_decision] No tool call or wrong tool name:', toolCall?.name ?? 'none');
+    return null;
+  }
+
+  const input = toolCall.input as Record<string, unknown>;
+
+  // Validate route
+  const rawRoute = typeof input.route === 'string' ? input.route : '';
+  if (rawRoute !== 'direct' && rawRoute !== 'dispatch') {
+    console.warn('[team_lead_decision] Invalid route:', rawRoute);
+    return null;
+  }
+  const route = rawRoute as 'direct' | 'dispatch';
+
+  // Validate kickoffMessage (required)
+  const kickoffMessage = typeof input.kickoffMessage === 'string' ? input.kickoffMessage.trim() : '';
+  if (!kickoffMessage) {
+    console.warn('[team_lead_decision] Empty kickoffMessage');
+    return null;
+  }
+
+  // Validate reasoning (required, but accept empty as fallback)
+  const reasoning = typeof input.reasoning === 'string' ? input.reasoning.trim() : '';
+
+  // Title: trim, length-cap at 120, drop if empty
+  const rawTitle = typeof input.title === 'string' ? input.title.trim() : '';
+  const title = rawTitle.length > 0 && rawTitle.length <= 120 ? rawTitle : undefined;
+
+  // missingRole: filter "none" → undefined so downstream sees only real gaps
+  const rawMissingRole = typeof input.missingRole === 'string' ? input.missingRole : '';
+  const missingRole = rawMissingRole && rawMissingRole !== 'none' ? rawMissingRole : undefined;
+
+  // Briefs: required when route="dispatch", may be empty when route="direct"
+  const rawBriefs = Array.isArray(input.briefs) ? input.briefs : [];
+  const validIds = new Set(validAgentIds);
+
+  // Reuse the same validation logic as parseDecompositionToolCall
+  for (const b of rawBriefs) {
+    if (typeof b !== 'object' || b === null) {
+      console.warn('[team_lead_decision] Brief is not an object:', b);
+      continue;
+    }
+    const obj = b as Record<string, unknown>;
+    if (typeof obj.agentId !== 'string' || !validIds.has(obj.agentId)) {
+      console.warn('[team_lead_decision] Invalid agentId:', obj.agentId, '— valid:', [...validIds]);
+    }
+  }
+
+  const briefs: TaskBrief[] = rawBriefs
+    .filter(
+      (b): b is Record<string, unknown> =>
+        typeof b === 'object' &&
+        b !== null &&
+        typeof b.agentId === 'string' &&
+        validIds.has(b.agentId) &&
+        typeof b.agentName === 'string' &&
+        typeof b.task === 'string' &&
+        (b.task as string).trim() !== '' &&
+        typeof b.focus === 'string' &&
+        (b.focus as string).trim() !== '' &&
+        typeof b.avoidance === 'string' &&
+        (b.avoidance as string).trim() !== '',
+    )
+    .map((b) => ({
+      agentId: b.agentId as string,
+      agentName: b.agentName as string,
+      task: (b.task as string).trim(),
+      focus: (b.focus as string).trim(),
+      avoidance: (b.avoidance as string).trim(),
+      relevantContext:
+        typeof b.relevantContext === 'string' && (b.relevantContext as string).trim() !== ''
+          ? (b.relevantContext as string).trim()
+          : undefined,
+      downstreamNote:
+        typeof b.downstreamNote === 'string' && (b.downstreamNote as string).trim() !== ''
+          ? (b.downstreamNote as string).trim()
+          : undefined,
+    }));
+
+  // Dispatch with no valid briefs → null (caller falls back to direct)
+  if (route === 'dispatch' && briefs.length === 0) {
+    console.warn('[team_lead_decision] route=dispatch but no valid briefs');
+    return null;
+  }
+
+  console.log(
+    '[team_lead_decision] Success:',
+    `route=${route}`,
+    `briefs=${briefs.length}`,
+    `missingRole=${missingRole ?? 'none'}`,
+    title ? `title="${title}"` : 'no title',
+  );
+
+  return { route, reasoning, briefs, kickoffMessage, title, missingRole };
 }
 
 /**

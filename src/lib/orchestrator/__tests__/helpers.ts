@@ -197,6 +197,13 @@ export function createMockMemory(): MemoryModule {
   };
 }
 
+/** Mock workflow module augmented with a few inspection hooks tests can read.
+ *  `__setTitleCalls` records each call to `setTitle` so tests can assert that
+ *  the orchestrator wired the decomposition title through to persistence. */
+export type MockWorkflow = WorkflowModule & {
+  __setTitleCalls: ReadonlyArray<{ runId: string; title: string }>;
+};
+
 /** Creates a mock WorkflowModule that tracks run state in memory.
  *  Mutation methods update an internal state object the same way the real
  *  workflow module would update rows in Postgres — so tests can drain an
@@ -207,9 +214,15 @@ export function createMockMemory(): MemoryModule {
  *  race, because JS is single-threaded and in-memory mutations are atomic.
  *  The real race only happens across network round-trips. These tests
  *  verify FINAL STATE — they guarantee the orchestrator issues the
- *  expected writes in the expected order for a consistent outcome. */
-export function createMockWorkflow(options?: { runId?: string }): WorkflowModule {
+ *  expected writes in the expected order for a consistent outcome.
+ *
+ *  `priorRuns` pre-seeds pre-existing completed runs that `getRunsByConversation`
+ *  should return. Use this to simulate "Casey wrote a blog post earlier in
+ *  this conversation" for follow-up-dispatch tests.
+ */
+export function createMockWorkflow(options?: { runId?: string; priorRuns?: WorkflowRun[] }): MockWorkflow {
   const runId = options?.runId ?? "run-test";
+  const priorRuns = options?.priorRuns ?? [];
 
   const state = {
     briefs: [] as TaskBrief[],
@@ -218,9 +231,13 @@ export function createMockWorkflow(options?: { runId?: string }): WorkflowModule
     specialistOutputs: [] as SpecialistOutput[],
     reviewVerdict: null as ReviewVerdict | null,
     reviewFeedback: null as string | null,
+    title: null as string | null,
     status: "running" as WorkflowRunStatus,
     endedAt: null as Date | null,
   };
+
+  /** Captured `setTitle` calls — tests assert against this. */
+  const setTitleCalls: Array<{ runId: string; title: string }> = [];
 
   function snapshot(): WorkflowRun {
     return {
@@ -236,6 +253,7 @@ export function createMockWorkflow(options?: { runId?: string }): WorkflowModule
       userMessage: "",
       kickoffMessage: state.kickoffMessage,
       executionMode: "interactive",
+      title: state.title,
       status: state.status,
       briefs: [...state.briefs],
       taskStatuses: { ...state.taskStatuses },
@@ -295,13 +313,30 @@ export function createMockWorkflow(options?: { runId?: string }): WorkflowModule
       state.reviewVerdict = input.verdict;
       state.reviewFeedback = input.feedback ?? null;
     },
+    setTitle: async (input) => {
+      const trimmed = input.title?.trim() ?? "";
+      if (trimmed.length === 0) throw new Error("[mock-workflow] empty title");
+      state.title = trimmed;
+      setTitleCalls.push({ runId: input.runId, title: trimmed });
+    },
     finalize: async (input) => {
       state.status = input.status;
       state.endedAt = new Date();
     },
-    getRunById: async ({ runId: queryId }) => (queryId === runId ? snapshot() : null),
-    getRunsByConversation: async () => [snapshot()],
-    getLatestForConversation: async () => snapshot(),
+    __setTitleCalls: setTitleCalls,
+    getRunById: async ({ runId: queryId }) => {
+      if (queryId === runId) return snapshot();
+      const match = priorRuns.find((r) => r.id === queryId);
+      return match ?? null;
+    },
+    // Return ONLY the pre-seeded priorRuns. The orchestrator calls this at the
+    // top of handleMessage, BEFORE the new dispatch creates its workflow_runs
+    // row — so from the orchestrator's point of view the snapshot of the
+    // current run doesn't exist yet. Tests that need to simulate prior work
+    // pass `priorRuns: [...]`; everything else gets an empty list (which is
+    // what an empty conversation would return in production).
+    getRunsByConversation: async () => [...priorRuns],
+    getLatestForConversation: async () => priorRuns[0] ?? snapshot(),
     abandonStaleRunning: async () => 0,
   };
 }
@@ -348,10 +383,17 @@ export function createMockContextProfile(): ContextProfileModule {
 
 /**
  * Build a mock executeAgent result for the decomposition step (decompose_task tool call).
- * Pass the same briefs array you want the orchestrator to dispatch with.
+ * Pass the same briefs array you want the orchestrator to dispatch with. Optionally
+ * provide a `title` to simulate Haiku producing a run title (otherwise omitted).
  */
-export function decompositionResult(
-  briefs: Array<{
+/**
+ * Build a mock executeAgent result for the merged team_lead_decision tool call (Phase 11).
+ * The merged call produces route + briefs + kickoff + title in one tool output —
+ * this replaces the legacy combo of separate router + decomposition results.
+ */
+export function mergedDecisionResult(args: {
+  route: "direct" | "dispatch";
+  briefs?: Array<{
     agentId: string;
     agentName: string;
     task: string;
@@ -359,18 +401,24 @@ export function decompositionResult(
     avoidance: string;
     relevantContext?: string;
     downstreamNote?: string;
-  }>,
-): { content: string; inputTokens: number; outputTokens: number; toolCalls: Array<{ name: string; input: Record<string, unknown> }> } {
+  }>;
+  kickoffMessage?: string;
+  title?: string;
+  missingRole?: string;
+  reasoning?: string;
+}): { content: string; inputTokens: number; outputTokens: number; toolCalls: Array<{ name: string; input: Record<string, unknown> }> } {
+  const input: Record<string, unknown> = {
+    route: args.route,
+    reasoning: args.reasoning ?? "test reasoning",
+    title: args.title ?? "Test title",
+    kickoffMessage: args.kickoffMessage ?? "Test kickoff",
+    missingRole: args.missingRole ?? "none",
+    briefs: args.briefs ?? [],
+  };
   return {
     content: "",
     inputTokens: 100,
     outputTokens: 50,
-    toolCalls: [{
-      name: "decompose_task",
-      input: {
-        kickoffMessage: "Test kickoff message",
-        briefs,
-      },
-    }],
+    toolCalls: [{ name: "team_lead_decision", input }],
   };
 }

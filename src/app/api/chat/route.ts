@@ -18,6 +18,13 @@ const BodySchema = z.object({
    * Sprint 1 only wires the field — dispatch behavior is unchanged.
    */
   executionMode: z.enum(["auto", "interactive"]).optional().default("interactive"),
+  /**
+   * The workflow run currently displayed in the workspace panel, if any.
+   * Forwarded to the orchestrator so it can build a WorkspaceRunContext from
+   * that run's specialist outputs and inject it into the team lead /
+   * decomposition / dispatched specialist as deterministic source material.
+   */
+  activeRunId: z.string().uuid().nullable().optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -31,7 +38,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Message is required" }, { status: 400 });
   }
 
-  const { message, conversationId: providedConvId, projectId, executionMode } = parsed.data;
+  const { message, conversationId: providedConvId, projectId, executionMode, activeRunId } = parsed.data;
 
   // Team and session are independent of each other — run in parallel
   const [team, activeSession] = await Promise.all([
@@ -66,7 +73,7 @@ export async function POST(req: NextRequest) {
         const sessionPayload = JSON.stringify({ type: "session_id", id: activeSession.id });
         controller.enqueue(encoder.encode(`data: ${sessionPayload}\n\n`));
 
-        for await (const event of orchestrator.handleMessage(message, conversationId, user.id, activeSession.id, { executionMode })) {
+        for await (const event of orchestrator.handleMessage(message, conversationId, user.id, activeSession.id, { executionMode, activeRunId })) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

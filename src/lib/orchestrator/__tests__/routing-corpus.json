@@ -1,0 +1,134 @@
+[
+  {
+    "id": "01-greeting",
+    "message": "Hi!",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "direct",
+      "missingRole": "none",
+      "briefIds": [],
+      "notes": "Pure conversation. No briefs, no missingRole."
+    }
+  },
+  {
+    "id": "02-clear-writing-task",
+    "message": "Write me a blog post about renewable energy",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["writer"], ["researcher", "writer"]],
+      "notes": "Should dispatch the Writer (or Researcher+Writer pipeline)."
+    }
+  },
+  {
+    "id": "03-revision-followup-no-pin",
+    "message": "make it shorter",
+    "history": [
+      { "role": "user", "content": "Write a blog about lichen species in Canada" },
+      { "role": "assistant", "content": "Here's the blog post: Lichens are Canada's quiet ecological workhorses..." }
+    ],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["writer"]],
+      "notes": "Revision follow-up — should re-dispatch Writer."
+    }
+  },
+  {
+    "id": "04-revision-with-pin-canary",
+    "message": "make the blog post less AI-sounding",
+    "history": [
+      { "role": "user", "content": "Write me a blog post about renewable energy" },
+      { "role": "assistant", "content": "Morgan wrote a draft. Take a look in your workspace." }
+    ],
+    "activeRunId": "run-pinned-blog",
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["writer"], ["reviewer"]],
+      "notes": "RILEY-VS-MORGAN CANARY. Must NOT route to researcher. Producer (Writer) or Reviewer is correct."
+    }
+  },
+  {
+    "id": "05-confirm-pattern",
+    "message": "Ya let's do it",
+    "history": [
+      { "role": "user", "content": "Can you research lichens in Canada?" },
+      { "role": "assistant", "content": "I can have Riley research that for you. Want me to go ahead?" }
+    ],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["researcher"]],
+      "notes": "Confirm pattern. Most model-sensitive — accept any reasonable dispatch interpretation."
+    }
+  },
+  {
+    "id": "06-gap-analyst",
+    "message": "Analyze my Q3 revenue numbers",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "direct",
+      "missingRole": "analyst",
+      "briefIds": [],
+      "notes": "Content team has no Analyst — must flag the gap."
+    }
+  },
+  {
+    "id": "07-partial-gap",
+    "message": "Research Llama 3 then write a brief on what to do with it",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRoleAnyOf": ["none", "writer"],
+      "briefIdsAnyOf": [["researcher"], ["researcher", "writer"]],
+      "notes": "Content team has Researcher AND Writer — full dispatch with no gap. (If using a partial team without a writer, missingRole=writer.)"
+    }
+  },
+  {
+    "id": "08-trigger-domain-mismatch",
+    "message": "Research customer churn drivers in SaaS",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["researcher"]],
+      "notes": "Trigger phrases (whatever they are on Riley) must NOT filter the role match. Researcher researches any domain."
+    }
+  },
+  {
+    "id": "09-meta-question",
+    "message": "What can you do?",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "direct",
+      "missingRole": "none",
+      "briefIds": [],
+      "notes": "Meta-question about capabilities. Always direct."
+    }
+  },
+  {
+    "id": "10-workspace-pin-direct-question",
+    "message": "Summarize what's in front of me",
+    "history": [
+      { "role": "user", "content": "Write me a blog post about lichens" },
+      { "role": "assistant", "content": "The blog is in your workspace." }
+    ],
+    "activeRunId": "run-pinned-blog",
+    "expected": {
+      "route": "direct",
+      "missingRole": "none",
+      "briefIds": [],
+      "notes": "Direct question about pinned content. Team lead should answer from workspace context, not dispatch."
+    }
+  }
+]

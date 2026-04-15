@@ -373,13 +373,6 @@ export function createOrchestrator({
     const workspaceHandoffBlock = buildWorkspaceContextBlock(workspaceContext);
     const workspaceDecompositionPreview = buildWorkspaceContextSummary(workspaceContext);
 
-    // [diag] Capture every variable that gates whether the workspace block gets
-    // built, so future Vercel function logs can pinpoint failures without another
-    // round of speculation. Removable in a future cleanup pass.
-    console.log(
-      `[diag] workspace: priorRuns=${priorRuns.length}, activeRunId=${activeRunId ?? 'null'}, activeRunFound=${activeRunId ? priorRuns.some((r) => r.id === activeRunId) : false}, blockBuilt=${!!workspaceHandoffBlock}, blockChars=${workspaceHandoffBlock?.length ?? 0}`,
-    );
-
     // Touch session to keep it alive
     session.touchSession(sessionId).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
@@ -1221,7 +1214,7 @@ export function createOrchestrator({
         // assembleAgentHandoff discards both via the `priorOutputs.length === 0` guard.
         const agentMemoryBlock = await ctx.getAgentMemoryBlock(agent.archetype, agent.id);
         const agentPriorWork = ctx.priorWorkByAgent.get(agent.id);
-        console.log(`[diag] dispatch ${agent.name} (team-sequential, priorOutputs=${outputs.length}): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
+        console.log(`[orchestrator] dispatch ${agent.name} (team-sequential, priorOutputs=${outputs.length}): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
         const envelope = assembleAgentHandoff(agent, effectiveMessage, ctx.history, outputs, ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock);
         const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
@@ -1349,7 +1342,7 @@ export function createOrchestrator({
           const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
           const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
           const agentPriorWork = ctx.priorWorkByAgent.get(agent.id);
-          console.log(`[diag] dispatch ${agent.name} (team-parallel): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
+          console.log(`[orchestrator] dispatch ${agent.name} (team-parallel): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
           const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock);
           let fullContent = "";
           let wasTruncated = false;

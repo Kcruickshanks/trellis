@@ -39,7 +39,6 @@ export async function POST(req: NextRequest) {
   }
 
   const { message, conversationId: providedConvId, projectId, executionMode, activeRunId } = parsed.data;
-  console.log(`[diag] chat: activeRunId=${activeRunId ?? 'null'}, executionMode=${executionMode}`);
 
   // Team and session are independent of each other — run in parallel
   const [team, activeSession] = await Promise.all([

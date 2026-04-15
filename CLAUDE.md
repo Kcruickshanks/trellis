@@ -378,6 +378,10 @@ Every LLM call sends the full conversation history. Performance degrades as conv
 
 Resolved in Phase 9b. `ConversationSwitcher.tsx` retired and replaced by sidebar `ConversationList` with project-aware filtering, hover-to-delete, and skeleton loading states.
 
+### 7. Routing pipeline has 7 decision points with asymmetric context + SSE events carry no runId — HIGH (OPEN)
+
+Full audit at `docs/orchestration-audit.md`. Core pattern: router commits to a specialist before pre-check / decomposition / dispatch can see workspace context, `handleSingleAgent` silently falls back to `specialists[0]` on invalid agentId, and streaming SSE events mutate the panel store by `agentId` only — corrupting cross-run display when the user navigates mid-stream. Recommended fix (Option A in the audit): unified `RoutingContext` threaded through all decision points + required `runId` envelope on every SSE event, split into 5 commit-sized changes.
+
 ---
 
 ## Key Decisions Made

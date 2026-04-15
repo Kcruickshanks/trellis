@@ -10,6 +10,7 @@ import {
   createMockTools,
   createMockWorkflow,
   decompositionResult,
+  mergedDecisionResult,
 } from "./helpers";
 import type { OrchestratorEvent } from "../types";
 import type { WorkflowRun, SpecialistOutput } from "../../workflow/types";
@@ -17,13 +18,46 @@ import type { WorkflowRun, SpecialistOutput } from "../../workflow/types";
 const TEST_USER_ID = "user-test";
 const TEST_SESSION_ID = "session-test";
 
-/** Build a tool call result for the router (classify_intent tool) */
+/**
+ * Build a mock executeAgent result for the routing decision.
+ *
+ * After commit 4b: the orchestrator no longer makes a separate router call —
+ * everything goes through the merged team_lead_decision call. This helper
+ * SHIMS the legacy 3-arg router signature into the merged format so the
+ * existing test mocks continue to work without rewriting every test.
+ *
+ * For tests that need explicit control over briefs/title/missingRole, use
+ * `mergedDecisionResult` from helpers.ts directly.
+ */
 function routerResult(intent: "direct" | "single_agent" | "team", agentId?: string) {
+  const route = intent === "direct" ? "direct" : "dispatch";
+  // Build briefs based on the legacy intent + agentId
+  let briefs: Array<{ agentId: string; agentName: string; task: string; focus: string; avoidance: string }> = [];
+  if (intent === "single_agent" && agentId) {
+    briefs = [{ agentId, agentName: agentId, task: `Test task for ${agentId}`, focus: "Test focus", avoidance: "Test avoidance" }];
+  } else if (intent === "team") {
+    // Content team default: Researcher + Writer + Reviewer (sequential pipeline)
+    briefs = [
+      { agentId: "researcher", agentName: "Riley", task: "Research the topic", focus: "Test focus", avoidance: "Test avoidance" },
+      { agentId: "writer", agentName: "Morgan", task: "Write the draft", focus: "Test focus", avoidance: "Test avoidance" },
+      { agentId: "reviewer", agentName: "Casey", task: "Review the output", focus: "Test focus", avoidance: "Test avoidance" },
+    ];
+  }
   return {
     content: "",
     inputTokens: 10,
     outputTokens: 10,
-    toolCalls: [{ name: "classify_intent", input: { intent, agentId, reasoning: "test" } }],
+    toolCalls: [{
+      name: "team_lead_decision",
+      input: {
+        route,
+        reasoning: "test",
+        title: "Test title",
+        kickoffMessage: "Test kickoff",
+        missingRole: "none",
+        briefs,
+      },
+    }],
   };
 }
 
@@ -200,16 +234,21 @@ describe("orchestrator — handleSingleAgent silent-fallback removed (commit 3)"
     }
   });
 
-  it("logs via=fallback when invalid agentId triggers the degradation path", async () => {
+  it("merged call with all-invalid briefs degrades cleanly to direct (commit 4b)", async () => {
+    // After commit 4b, invalid agentIds are caught at the parser level
+    // (parseTeamLeadDecision drops invalid briefs and returns null when
+    // route=dispatch with no valid briefs). handleMessage then degrades
+    // to direct without ever calling handleSingleAgent. The fallback log
+    // in handleSingleAgent is unreachable from the merged-call path.
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    let executeCallCount = 0;
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        if (executeCallCount === 1) return routerResult("single_agent", "bogus-id");
-        if (executeCallCount === 2) return { content: "answer" } as ReturnType<typeof routerResult>;
-        return reviewResult("approve");
-      },
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        briefs: [
+          // agentId not in the team roster — parser drops it
+          { agentId: "ghost-agent", agentName: "Ghost", task: "X", focus: "Y", avoidance: "Z" },
+        ],
+      }),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Direct answer." };
       },
@@ -225,15 +264,21 @@ describe("orchestrator — handleSingleAgent silent-fallback removed (commit 3)"
       memory: createMockMemory(),
       tools: createMockTools(),
     });
-    await collectEvents(orchestrator.handleMessage("Some message", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
+    const events = await collectEvents(orchestrator.handleMessage("Some message", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // Assert the fallback log fired with via=fallback
-    const fallbackLogs = warnSpy.mock.calls.filter((args: unknown[]) =>
-      typeof args[0] === "string" && args[0].includes("final dispatch") && args[0].includes("via=fallback"),
+    // No specialist agent_start should appear — only the team lead's
+    const agentStarts = events.filter((e) => e.type === "agent_start");
+    for (const start of agentStarts) {
+      if (start.type === "agent_start") {
+        expect(start.role).toBe("Team Lead");
+      }
+    }
+
+    // The "team_lead_decision returned null" warning should fire
+    const nullDecisionLogs = warnSpy.mock.calls.filter((args: unknown[]) =>
+      typeof args[0] === "string" && args[0].includes("team_lead_decision returned null"),
     );
-    expect(fallbackLogs.length).toBeGreaterThan(0);
-    // And the requested agentId is captured in the log for diagnosis
-    expect(fallbackLogs[0][0]).toContain("bogus-id");
+    expect(nullDecisionLogs.length).toBeGreaterThan(0);
     warnSpy.mockRestore();
   });
 });
@@ -300,19 +345,15 @@ describe("orchestrator — team intent", () => {
     const capturedMessages: Array<{ model?: string; userContent: string }> = [];
     let streamCallCount = 0;
 
-    let executeCallCount2 = 0;
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount2++;
-        // Call 1 = router, call 2 = decomposition, call 3 = review
-        if (executeCallCount2 === 1) return routerResult("team");
-        if (executeCallCount2 === 2) return decompositionResult([
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        briefs: [
           { agentId: "researcher", agentName: "Riley", task: "Research dogs", focus: "Find facts", avoidance: "Do not write content" },
           { agentId: "writer", agentName: "Morgan", task: "Write about dogs", focus: "Use research", avoidance: "Do not re-research" },
           { agentId: "reviewer", agentName: "Casey", task: "Review the draft", focus: "Grammar", avoidance: "Do not rewrite" },
-        ]);
-        return reviewResult("approve");
-      },
+        ],
+      }),
       streamAgent: async function* (config, messages) {
         streamCallCount++;
         capturedMessages.push({
@@ -348,21 +389,24 @@ describe("orchestrator — team intent", () => {
   });
 });
 
-describe("orchestrator — decomposition dark path fallback", () => {
-  it("emits a decomposition event with synthetic briefs when decomposeTask returns null (single_agent)", async () => {
-    let executeCallCount = 0;
+describe("orchestrator — merged-call failure degrades to direct (commit 4b)", () => {
+  // After commit 4b, the legacy synthetic-briefs fallback in handleSingleAgent /
+  // handleTeam is no longer reachable from handleMessage's flow. The merged
+  // teamLeadDecision call is the single routing decision — when it returns
+  // null (parser failure, empty tool call, etc.), the orchestrator degrades
+  // cleanly to direct instead of guessing at synthetic briefs. This is the
+  // new "dark path" — the failure mode of the merged call.
+
+  it("merged call returning empty toolCalls degrades to direct (no decomposition event fires)", async () => {
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        // Call 1 = router → single_agent (Casey/reviewer)
-        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        // Call 2 = decomposition → return NO tool calls (simulates parser failure)
-        if (executeCallCount === 2) return { content: "", inputTokens: 10, outputTokens: 10, toolCalls: [] };
-        // Call 3 = review → approve
-        return reviewResult("approve");
-      },
+      executeAgent: async () => ({
+        content: "",
+        inputTokens: 10,
+        outputTokens: 10,
+        toolCalls: [], // parseTeamLeadDecision returns null
+      }),
       streamAgent: async function* () {
-        yield { type: "text" as const, content: "Reviewed!" };
+        yield { type: "text" as const, content: "Direct answer." };
       },
     });
 
@@ -378,32 +422,30 @@ describe("orchestrator — decomposition dark path fallback", () => {
     });
     const events = await collectEvents(orchestrator.handleMessage("Proofread", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // The decomposition event MUST still fire so the workspace panel gets briefs
+    // No decomposition event fires — we degraded to direct
     const decompositionEvents = events.filter((e) => e.type === "decomposition");
-    expect(decompositionEvents).toHaveLength(1);
-    const decompEvent = decompositionEvents[0] as Extract<OrchestratorEvent, { type: "decomposition" }>;
-    expect(decompEvent.briefs).toHaveLength(1);
-    expect(decompEvent.briefs[0].agentName).toBe("Casey");
-    expect(decompEvent.briefs[0].task).toContain("Reviewer");
-    expect(decompEvent.briefs[0].task).toContain("Proofread");
-    expect(decompEvent.kickoffMessage).toContain("Casey");
-    expect(decompEvent.agentMeta).toBeDefined();
+    expect(decompositionEvents).toHaveLength(0);
+
+    // The team lead's direct response did fire
+    const agentStarts = events.filter((e) => e.type === "agent_start");
+    expect(agentStarts.length).toBeGreaterThan(0);
+    for (const start of agentStarts) {
+      if (start.type === "agent_start") expect(start.role).toBe("Team Lead");
+    }
   });
 
-  it("emits a decomposition event with synthetic briefs when decomposeTask returns null (team)", async () => {
-    let executeCallCount = 0;
+  it("merged call returning route=dispatch with all-invalid briefs degrades to direct", async () => {
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        // Call 1 = router → team
-        if (executeCallCount === 1) return routerResult("team");
-        // Call 2 = decomposition → return NO tool calls
-        if (executeCallCount === 2) return { content: "", inputTokens: 10, outputTokens: 10, toolCalls: [] };
-        // Call 3 = review → approve
-        return reviewResult("approve");
-      },
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        briefs: [
+          // agentIds not in the team roster — parser drops them, returns null
+          { agentId: "ghost-1", agentName: "Ghost1", task: "X", focus: "Y", avoidance: "Z" },
+          { agentId: "ghost-2", agentName: "Ghost2", task: "X", focus: "Y", avoidance: "Z" },
+        ],
+      }),
       streamAgent: async function* () {
-        yield { type: "text" as const, content: "Output." };
+        yield { type: "text" as const, content: "Direct answer." };
       },
     });
 
@@ -419,18 +461,13 @@ describe("orchestrator — decomposition dark path fallback", () => {
     });
     const events = await collectEvents(orchestrator.handleMessage("Write a blog about AI", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
+    // No decomposition event, no specialist dispatch
     const decompositionEvents = events.filter((e) => e.type === "decomposition");
-    expect(decompositionEvents).toHaveLength(1);
-    const decompEvent = decompositionEvents[0] as Extract<OrchestratorEvent, { type: "decomposition" }>;
-    // Content team has 3 specialists (Riley, Morgan, Casey) — fallback should produce 3 briefs
-    expect(decompEvent.briefs).toHaveLength(3);
-    expect(decompEvent.briefs.map((b) => b.agentName)).toEqual(["Riley", "Morgan", "Casey"]);
-    // Each fallback brief includes the role and a truncated user message
-    for (const brief of decompEvent.briefs) {
-      expect(brief.task).toContain("Write a blog about AI");
-      expect(brief.focus).toBe("See full conversation context");
+    expect(decompositionEvents).toHaveLength(0);
+    const agentStarts = events.filter((e) => e.type === "agent_start");
+    for (const start of agentStarts) {
+      if (start.type === "agent_start") expect(start.role).toBe("Team Lead");
     }
-    expect(decompEvent.kickoffMessage).toBeTruthy();
   });
 });
 
@@ -718,18 +755,13 @@ describe("orchestrator — prior specialist work threading", () => {
 
   it("injects Casey's prior blog post into her next single-agent dispatch", async () => {
     const capturedSpecialistMessages: string[] = [];
-    let executeCallCount = 0;
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        // Call 1 = router → single_agent (Casey), call 2 = decomposition, call 3 = review
-        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Revise the earlier blog post", focus: "Less AI-sounding", avoidance: "Do not restart from scratch" },
-          ]);
-        return reviewResult("approve");
-      },
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        briefs: [
+          { agentId: "reviewer", agentName: "Casey", task: "Revise the earlier blog post", focus: "Less AI-sounding", avoidance: "Do not restart from scratch" },
+        ],
+      }),
       streamAgent: async function* (_config, messages) {
         // Capture the last user message on each streamAgent call. For this single-agent
         // path the first call is the specialist dispatch, which is what we care about.
@@ -1197,21 +1229,15 @@ describe("orchestrator — workspace context (activeRunId)", () => {
   });
 
   it("persists the AI-generated title via workflow.setTitle", async () => {
-    // When Haiku produces a title in the decomposition tool call, the
+    // When the merged team_lead_decision call produces a title, the
     // orchestrator should fire workflow.setTitle so the run-history strip
     // shows it instead of relative time.
-    let executeCallCount = 0;
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult(
-            [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
-            { title: "Blog revision: AI tone fixes" },
-          );
-        return reviewResult("approve");
-      },
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        title: "Blog revision: AI tone fixes",
+        briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
+      }),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Reviewed." };
       },
@@ -1243,18 +1269,25 @@ describe("orchestrator — workspace context (activeRunId)", () => {
     });
   });
 
-  it("does NOT call setTitle when Haiku omits the title", async () => {
-    let executeCallCount = 0;
+  it("does NOT call setTitle when the merged call omits the title", async () => {
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
-        return reviewResult("approve");
-      },
+      executeAgent: async () => ({
+        // Build the merged result manually with NO title field
+        content: "",
+        inputTokens: 100,
+        outputTokens: 50,
+        toolCalls: [{
+          name: "team_lead_decision",
+          input: {
+            route: "dispatch",
+            reasoning: "test",
+            // title intentionally omitted
+            kickoffMessage: "Test kickoff",
+            missingRole: "none",
+            briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
+          },
+        }],
+      }),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Reviewed." };
       },
@@ -1351,22 +1384,16 @@ describe("orchestrator — workspace context (activeRunId)", () => {
     expect(handoff).toContain("original blog body Morgan produced");
   });
 
-  it("yields title in the decomposition SSE event when Haiku produces one", async () => {
+  it("yields title in the decomposition SSE event when the merged call produces one", async () => {
     // The mid-stream title visibility fix: the orchestrator must include the
     // title field on the decomposition SSE event so the frontend can update
     // the pill label without waiting for a conversation reload.
-    let executeCallCount = 0;
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult(
-            [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
-            { title: "Q3 outlook draft" },
-          );
-        return reviewResult("approve");
-      },
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        title: "Q3 outlook draft",
+        briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
+      }),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Reviewed." };
       },
@@ -1393,18 +1420,25 @@ describe("orchestrator — workspace context (activeRunId)", () => {
     }
   });
 
-  it("does NOT include title in the decomposition SSE event when Haiku omits it", async () => {
-    let executeCallCount = 0;
+  it("does NOT include title in the decomposition SSE event when the merged call omits it", async () => {
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2)
-          return decompositionResult([
-            { agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" },
-          ]);
-        return reviewResult("approve");
-      },
+      executeAgent: async () => ({
+        // Build merged result manually with NO title field
+        content: "",
+        inputTokens: 100,
+        outputTokens: 50,
+        toolCalls: [{
+          name: "team_lead_decision",
+          input: {
+            route: "dispatch",
+            reasoning: "test",
+            // title intentionally omitted
+            kickoffMessage: "Test kickoff",
+            missingRole: "none",
+            briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Review", focus: "Grammar", avoidance: "No rewrite" }],
+          },
+        }],
+      }),
       streamAgent: async function* () {
         yield { type: "text" as const, content: "Reviewed." };
       },
@@ -1473,9 +1507,11 @@ describe("orchestrator — memory events", () => {
     const mockWithMemory = createMockAgentExecution({
       executeAgent: async () => {
         callCount++;
-        // Call 1 = router, call 2 = decomposition, call 3 = review
-        if (callCount === 1) return routerResult("single_agent", "reviewer");
-        if (callCount === 2) return decompositionResult([{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }]);
+        // Call 1 = merged team_lead_decision, call 2 = review
+        if (callCount === 1) return mergedDecisionResult({
+          route: "dispatch",
+          briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }],
+        });
         return reviewResult("approve", {
           memories: [{ type: "lesson", content: "Always use formal tone", confidence: "high", source: "user_explicit" }],
         });
@@ -1509,9 +1545,11 @@ describe("orchestrator — memory events", () => {
     const mock = createMockAgentExecution({
       executeAgent: async () => {
         callCount++;
-        // Call 1 = router, call 2 = decomposition, call 3 = review
-        if (callCount === 1) return routerResult("single_agent", "reviewer");
-        if (callCount === 2) return decompositionResult([{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }]);
+        // Call 1 = merged team_lead_decision, call 2 = review
+        if (callCount === 1) return mergedDecisionResult({
+          route: "dispatch",
+          briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }],
+        });
         return reviewResult("approve", {
           memories: [{ type: "habit", content: "User prefers shorter responses", confidence: "medium", source: "system_detected" }],
         });
@@ -1541,21 +1579,18 @@ describe("orchestrator — memory events", () => {
   });
 });
 
-describe("orchestrator — task decomposition", () => {
-  it("team dispatch uses decomposition kickoff message instead of hardcoded fallback", async () => {
-    let executeCallCount = 0;
+describe("orchestrator — merged decision (commit 4b)", () => {
+  it("team dispatch streams the merged kickoff message instead of the hardcoded fallback", async () => {
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        // Call 1 = router, call 2 = decomposition, call 3 = review
-        if (executeCallCount === 1) return routerResult("team");
-        if (executeCallCount === 2) return decompositionResult([
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        kickoffMessage: "Riley will research first, then Morgan will write, then Casey reviews.",
+        briefs: [
           { agentId: "researcher", agentName: "Riley", task: "Research AI", focus: "Recent developments", avoidance: "Do not write content", downstreamNote: "Writer will use this" },
           { agentId: "writer", agentName: "Morgan", task: "Write article", focus: "Use research", avoidance: "Do not re-research" },
           { agentId: "reviewer", agentName: "Casey", task: "Review draft", focus: "Grammar", avoidance: "Do not rewrite" },
-        ]);
-        return reviewResult("approve");
-      },
+        ],
+      }),
       streamAgent: async function* (_config, _messages) {
         yield { type: "text" as const, content: "output" };
       },
@@ -1573,38 +1608,32 @@ describe("orchestrator — task decomposition", () => {
     });
     const events = await collectEvents(orchestrator.handleMessage("Write an AI article", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // The kickoff text event should come from decomposition, NOT from the hardcoded fallback
-    // Hardcoded fallback contains "Riley (Researcher) will go first" or "The team is on it"
-    // Decomposition kickoffMessage is "Test kickoff message" (from decompositionResult helper)
-    const textEvents = events.filter((e) => e.type === "text");
+    // The kickoff text event should come from the merged call's kickoffMessage,
+    // NOT from the hardcoded fallback ("Riley (Researcher) will go first").
     const teamLeadStart = events.findIndex((e) => e.type === "agent_start" && "agent" in e && e.agent === "Trellis");
     const kickoffTextIndex = events.findIndex((e, i) => i > teamLeadStart && e.type === "text");
     const kickoffEvent = events[kickoffTextIndex];
     expect(kickoffEvent).toBeDefined();
     expect(kickoffEvent.type).toBe("text");
     if (kickoffEvent.type === "text") {
-      expect(kickoffEvent.content).toBe("Test kickoff message");
+      expect(kickoffEvent.content).toBe("Riley will research first, then Morgan will write, then Casey reviews.");
     }
   });
 
-  it("single-agent dispatch uses decomposition brief for specialist message", async () => {
+  it("single-agent dispatch passes the merged brief to the specialist", async () => {
     const capturedMessages: Array<{ userContent: string }> = [];
-    let executeCallCount = 0;
 
     const mock = createMockAgentExecution({
-      executeAgent: async () => {
-        executeCallCount++;
-        // Call 1 = router, call 2 = decomposition, call 3 = review
-        if (executeCallCount === 1) return routerResult("single_agent", "reviewer");
-        if (executeCallCount === 2) return decompositionResult([{
+      executeAgent: async () => mergedDecisionResult({
+        route: "dispatch",
+        briefs: [{
           agentId: "reviewer",
           agentName: "Casey",
           task: "Review the document for grammar errors",
           focus: "Grammar and punctuation",
           avoidance: "Do not rewrite content",
-        }]);
-        return reviewResult("approve");
-      },
+        }],
+      }),
       streamAgent: async function* (_config, messages) {
         capturedMessages.push({ userContent: messages[messages.length - 1].content });
         yield { type: "text" as const, content: "Reviewed!" };
@@ -1623,7 +1652,7 @@ describe("orchestrator — task decomposition", () => {
     });
     await collectEvents(orchestrator.handleMessage("Proofread this document", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // The specialist should have received a brief, not the raw message
+    // The specialist should have received the merged brief, not the raw message
     expect(capturedMessages).toHaveLength(1);
     expect(capturedMessages[0].userContent).toContain("Review the document for grammar errors");
     expect(capturedMessages[0].userContent).toContain("Grammar and punctuation");

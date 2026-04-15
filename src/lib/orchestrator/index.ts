@@ -20,11 +20,9 @@ import type { ContextProfileModule, ContextSection } from "../context-profile/ty
 import type { SessionModule } from "../session/types";
 import type { MemoryModule } from "../memory/types";
 import type { WorkflowModule, SpecialistOutput } from "../workflow/types";
-import { createRouter } from "./router";
 import {
   assembleAgentHandoff,
   assembleDirectHandoff,
-  assembleDirectIntentCheck,
   assembleDecomposition,
   parseDecompositionToolCall,
   assembleReviewHandoff,
@@ -34,7 +32,10 @@ import {
   buildMemoryBlock,
   buildWorkspaceContextBlock,
   buildWorkspaceContextSummary,
+  assembleTeamLeadDecision,
+  parseTeamLeadDecision,
   type ReviewResult,
+  type TeamLeadDecisionResult,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
 
@@ -43,6 +44,15 @@ const ROLE_VERBS: Record<string, string> = {
   Writer: "writing",
   Reviewer: "reviewing",
 };
+
+/**
+ * The Anthropic model used for the merged team_lead_decision call.
+ * Defaults to Haiku 4.5 for speed + cost. Override with TRELLIS_ROUTING_MODEL
+ * env var to swap to Sonnet (e.g., "claude-sonnet-4-20250514") if Haiku
+ * fails the validation corpus from commit 7. One-line swap, no code change.
+ */
+const TEAM_LEAD_DECISION_MODEL =
+  process.env.TRELLIS_ROUTING_MODEL ?? "claude-haiku-4-5-20251001";
 
 interface OrchestratorDeps {
   agentExecution: AgentExecutionModule;
@@ -73,17 +83,59 @@ export function createOrchestrator({
   tools,
   workflow,
 }: OrchestratorDeps): OrchestratorModule {
-  const router = createRouter(agentExecution, team);
+  /**
+   * The merged team_lead_decision call (commit 4b). Replaces the previous
+   * 3-call chain: router.classifyIntent → assembleDirectIntentCheck (pre-check)
+   * → assembleDecomposition. The team lead now sees full context (PCP + memory
+   * + workspace summary + team roster with triggers + archetype reference) and
+   * produces ONE decision: route + briefs + kickoffMessage + title + missingRole.
+   *
+   * Uses TEAM_LEAD_DECISION_MODEL (Haiku 4.5 by default, swappable to Sonnet
+   * via the TRELLIS_ROUTING_MODEL env var if Haiku flakes on the merged task).
+   * Returns null on any failure — caller falls back to direct.
+   */
+  async function teamLeadDecision(
+    ctx: RoutingContext,
+    teamLeadMemory: string,
+  ): Promise<TeamLeadDecisionResult | null> {
+    const specialists = team.agents.filter((a) => !a.isTeamLead);
+    try {
+      const envelope = assembleTeamLeadDecision(
+        directAnswerPrompt,
+        ctx.message,
+        ctx.history,
+        specialists,
+        teamLeadMemory,
+        ctx.allSections,
+        ctx.workspaceDecompositionPreview,
+      );
+      const result = await agentExecution.executeAgent(
+        {
+          systemPrompt: envelope.systemPrompt,
+          model: TEAM_LEAD_DECISION_MODEL,
+          maxTokens: 2048,
+          tools: [envelope.tool],
+          toolChoice: envelope.toolChoice,
+        },
+        envelope.messages,
+      );
+      session.logTokens(ctx.sessionId, result.inputTokens, result.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+      return parseTeamLeadDecision(result.toolCalls?.[0], specialists.map((s) => s.id));
+    } catch (err) {
+      console.warn('[orchestrator] teamLeadDecision failed:', err instanceof Error ? err.message : err);
+      return null;
+    }
+  }
 
   /**
    * Decompose a user request into scoped task briefs for specialists.
-   * Uses Haiku for fast, cheap structured output. Returns null on any failure.
-   *
-   * `workspaceSummary`, when present, gives Haiku a lightweight summary of the
-   * workflow run the user is currently viewing in the workspace panel — so it
-   * can write briefs that reference "the existing blog post" by the right
-   * specialist. The full content goes to the dispatched specialist via
-   * workspaceHandoffBlock at handoff time, not into the brief.
+   * LEGACY: kept as a fallback path for handlers that don't receive
+   * pre-computed briefs from the merged teamLeadDecision call. After
+   * commit 4b, all production flow goes through the merged call and
+   * passes briefs into handlers explicitly — this fallback is dead code
+   * for normal dispatches and only fires in unit tests that bypass the
+   * merged call. Will be removed in a follow-up cleanup commit once
+   * test reshape is verified stable.
    */
   async function decomposeTask(
     message: string,
@@ -353,14 +405,7 @@ export function createOrchestrator({
       ? lastAgentId
       : undefined;
 
-    const decision = await router.classifyIntent(message, history, lastAgentTemplateId);
-    console.log(`[orchestrator] router: intent=${decision.intent}, missingRole=${decision.missingRole ?? 'none'}`);
-    // Log router token usage
-    if (decision.inputTokens !== undefined) {
-      session.logTokens(sessionId, decision.inputTokens, decision.outputTokens ?? 0).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-    }
-
-    // Await the embedding (started above, likely finished during router call)
+    // Await the embedding (started above, likely finished during the merged routing call)
     const queryVector = await embedPromise;
 
     // Extract project ID from the conversation for project-aware memory scoping
@@ -381,8 +426,8 @@ export function createOrchestrator({
     // One object containing every input every routing decision point + dispatch
     // handler needs. Eliminates the ~12-parameter threading and makes it
     // structurally impossible for one decision point to see different context
-    // than another. Commit 4 will thread this into the merged team_lead_decision
-    // call as well; for now it's consumed only by handleDirect/handleSingleAgent/handleTeam.
+    // than another. Threaded into the merged teamLeadDecision call AND every
+    // dispatch handler.
     const ctx: RoutingContext = {
       message,
       history,
@@ -402,21 +447,53 @@ export function createOrchestrator({
       getAgentMemoryBlock,
     };
 
+    // ── ONE merged routing call (commit 4b) ──────────────────────────────
+    // Replaces the previous router.classifyIntent → pre-check → decomposition
+    // chain with a single call that produces route + briefs + kickoff + title +
+    // missingRole. The team lead sees full context (PCP + memory + workspace
+    // summary + roster with triggers + archetype reference) and decides
+    // everything in one shot — no asymmetric blindness across decision points.
+    const teamLead = team.agents.find((a) => a.isTeamLead);
+    const teamLeadMemory = await getAgentMemoryBlock("team_lead", teamLead?.id);
+    const decision = await teamLeadDecision(ctx, teamLeadMemory);
+
+    if (decision) {
+      console.log(
+        `[orchestrator] team_lead_decision: route=${decision.route}, ` +
+        `briefs=${decision.briefs.length}, missingRole=${decision.missingRole ?? 'none'}`,
+      );
+    } else {
+      console.warn('[orchestrator] team_lead_decision returned null — falling back to direct');
+    }
+
     try {
-      if (decision.intent === "direct") {
-        yield* handleDirect(ctx, decision.missingRole);
-      } else if (decision.intent === "single_agent") {
-        yield* handleSingleAgent(ctx, decision.agentId, {
-          projectId: ctx.projectId,
-          messageId: ctx.messageId,
-          executionMode: ctx.executionMode,
-        });
+      // Null decision → degrade to direct (no kickoff, no briefs)
+      if (!decision || decision.route === "direct") {
+        yield* handleDirect(ctx, decision?.missingRole);
+      } else if (decision.briefs.length === 1) {
+        // Single specialist dispatch — pre-built briefs from the merged call
+        yield* handleSingleAgent(
+          ctx,
+          decision.briefs[0].agentId,
+          {
+            projectId: ctx.projectId,
+            messageId: ctx.messageId,
+            executionMode: ctx.executionMode,
+          },
+          "router",
+          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
+        );
       } else {
-        yield* handleTeam(ctx, {
-          projectId: ctx.projectId,
-          messageId: ctx.messageId,
-          executionMode: ctx.executionMode,
-        });
+        // Multi-specialist team dispatch — pre-built briefs from the merged call
+        yield* handleTeam(
+          ctx,
+          {
+            projectId: ctx.projectId,
+            messageId: ctx.messageId,
+            executionMode: ctx.executionMode,
+          },
+          { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
+        );
       }
     } catch (error) {
       console.error("[orchestrator] handleMessage error:", error);
@@ -424,10 +501,11 @@ export function createOrchestrator({
       yield { type: "error", content: errMsg };
     }
 
-    // Code-level capability gap detection: if the router identified a missing role,
-    // emit a guaranteed gap suggestion regardless of which path executed.
-    // This replaces scattered prompt-level gap detection across 5 different prompts.
-    if (decision.missingRole) {
+    // Code-level capability gap detection: if the merged call identified a
+    // missing role, emit a guaranteed gap suggestion regardless of which path
+    // executed. The frontend renders this as a persistent suggestion card
+    // with a [Create teammate] button.
+    if (decision?.missingRole) {
       yield { type: "gap_suggestion", archetype: decision.missingRole };
     }
 
@@ -436,8 +514,13 @@ export function createOrchestrator({
 
   async function* handleDirect(
     ctx: RoutingContext,
-    routerMissingRole?: string,
+    _missingRole?: string,
   ): AsyncIterable<OrchestratorEvent> {
+    // After commit 4b: handleDirect is the pure "team lead answers" path.
+    // The pre-check / dispatch override is gone — the merged teamLeadDecision
+    // call already decided this is a direct response. handleDirect just
+    // streams the team lead's answer with full context. Gap detection is
+    // handled in handleMessage (decision.missingRole emits gap_suggestion).
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
     const teamLeadId = teamLead?.id;
@@ -445,67 +528,6 @@ export function createOrchestrator({
     // Retrieve memories for the team lead just-in-time
     const memoryBlock = await ctx.getAgentMemoryBlock('team_lead', teamLeadId);
 
-    // ── Team lead pre-check: confirm or override the router's "direct" decision ──
-    // The team lead has full context and can dispatch to a specialist if the router
-    // got it wrong (e.g., contextual follow-ups like "Ya lets do it" or "What?").
-    // Skip when there are no specialists — pre-check can't dispatch to anyone, so it's pure latency.
-    const hasSpecialists = team.agents.some(a => !a.isTeamLead);
-    let precheckMissingRole: string | undefined;
-    if (hasSpecialists) try {
-      const intentEnvelope = assembleDirectIntentCheck(
-        directAnswerPrompt, ctx.message, ctx.history, ctx.allSections, memoryBlock,
-      );
-      const intentResult = await agentExecution.executeAgent(
-        {
-          systemPrompt: intentEnvelope.systemPrompt,
-          model: "claude-haiku-4-5-20251001", // Pre-check is a classification call — Haiku is fast and sufficient
-          tools: [intentEnvelope.tool],
-          toolChoice: intentEnvelope.toolChoice,
-          maxTokens: 256,
-        },
-        intentEnvelope.messages,
-      );
-      session.logTokens(ctx.sessionId, intentResult.inputTokens, intentResult.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-
-      const toolCall = intentResult.toolCalls?.[0];
-      if (toolCall?.name === "resolve_direct_intent") {
-        const input = toolCall.input as { action: string; agentName?: string; task?: string; missingRole?: string };
-        const confirmed = input.action === "answer";
-        precheckMissingRole = input.missingRole;
-        session.logPrecheckDecision(ctx.sessionId, confirmed).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-        console.log(`[orchestrator] pre-check: ${confirmed ? 'confirmed direct' : `overridden → ${input.agentName ?? 'unknown'}`}`);
-        if (input.action === "dispatch" && input.agentName && input.task) {
-          const targetAgent = team.agents.find(
-            (a) => a.name.toLowerCase() === input.agentName!.toLowerCase() && !a.isTeamLead,
-          );
-          if (targetAgent) {
-            // Pre-check dispatch overrides the user's original message with the
-            // pre-check's narrowed `task`. Build a derived ctx that swaps message
-            // but inherits everything else. No wfOpts → preserves the existing
-            // behavior of pre-check dispatches not creating workflow_runs rows.
-            // (That latent gap goes away in commit 4b when the pre-check is removed.)
-            const dispatchCtx: RoutingContext = { ...ctx, message: input.task };
-            yield* handleSingleAgent(dispatchCtx, targetAgent.id, undefined, "precheck");
-            return;
-          }
-          // Dispatch to nonexistent specialist — the failed dispatch IS evidence of a gap.
-          // Infer archetype from the name the pre-check tried to dispatch to.
-          if (!precheckMissingRole && !routerMissingRole) {
-            const knownArchetypes = ["researcher", "writer", "analyst", "strategist", "engineer", "reviewer"];
-            const inferred = knownArchetypes.find(a => input.agentName!.toLowerCase().includes(a));
-            if (inferred) {
-              precheckMissingRole = inferred;
-              console.log(`[orchestrator] pre-check gap inferred from failed dispatch: ${inferred}`);
-            }
-          }
-        }
-      }
-    } catch (preCheckErr) {
-      console.error("[orchestrator] pre-check failed:", preCheckErr);
-      // Pre-check failed — fall through to normal direct response
-    }
-
-    // ── Normal direct response (team lead answers) ──────────────────────────────
     // Inject the workspace context block (the run the user is currently viewing)
     // into the user message so the team lead can answer accurately about
     // "the blog post" / "this revision" instead of hallucinating.
@@ -550,12 +572,6 @@ export function createOrchestrator({
     }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
     yield { type: "agent_done", agent: leadName };
-
-    // Pre-check safety net: if the pre-check detected a gap the router missed, emit it.
-    // The router's own gap_suggestion fires in handleMessage (line ~187); this covers pre-check only.
-    if (precheckMissingRole && !routerMissingRole) {
-      yield { type: "gap_suggestion", archetype: precheckMissingRole };
-    }
   }
 
   /**
@@ -817,11 +833,24 @@ export function createOrchestrator({
     /**
      * How this dispatch was selected. Used in the final-dispatch log so
      * future routing-bug investigations can immediately see whether the
-     * router, the pre-check, or the team→single downgrade picked the
-     * specialist. Defaults to "router" because that's the most common
-     * call site (handleMessage's single_agent branch).
+     * merged call, the team→single downgrade, or the silent fallback
+     * picked the specialist. Defaults to "router" because that's the
+     * most common call site (handleMessage's dispatch branch).
      */
     dispatchSource: "router" | "precheck" | "team-downgrade" = "router",
+    /**
+     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
+     * call (commit 4b). When provided, handleSingleAgent skips its internal
+     * decomposeTask call and uses these directly — eliminating the second
+     * Haiku roundtrip the legacy code path made. When undefined, falls back
+     * to the legacy decomposeTask call (preserves test paths that don't go
+     * through the merged call).
+     */
+    prefetched?: {
+      briefs: TaskBrief[];
+      kickoffMessage: string;
+      title?: string;
+    },
   ): AsyncIterable<OrchestratorEvent> {
     // Find the specialist BY ID — no silent fallback to specialists[0].
     // Audit §4: the silent fallback was the most likely cause of Riley
@@ -865,10 +894,16 @@ export function createOrchestrator({
     }
     const debouncer = createContentDebouncer();
 
-    // Decompose the request into a scoped brief for this specialist
-    const decomposition = await decomposeTask(ctx.message, ctx.history, [agent], memoryBlock, false, ctx.sessionId, ctx.workspaceDecompositionPreview);
+    // Use pre-computed briefs from the merged teamLeadDecision call (commit 4b)
+    // when available. Otherwise fall back to the legacy decomposeTask call —
+    // preserves test paths that bypass the merged call. The fallback path
+    // becomes dead code in production once the merged call is the only
+    // dispatch entry point.
+    const decomposition: DecompositionResult | null = prefetched
+      ? { briefs: prefetched.briefs, kickoffMessage: prefetched.kickoffMessage, title: prefetched.title }
+      : await decomposeTask(ctx.message, ctx.history, [agent], memoryBlock, false, ctx.sessionId, ctx.workspaceDecompositionPreview);
     const brief = decomposition?.briefs.find(b => b.agentId === agent.id) ?? undefined;
-    console.log(`[orchestrator] single_agent decomposition: ${decomposition ? 'success' : 'null'}, brief: ${brief ? 'found' : 'missing'}`);
+    console.log(`[orchestrator] single_agent decomposition: ${decomposition ? (prefetched ? 'prefetched' : 'inline') : 'null'}, brief: ${brief ? 'found' : 'missing'}`);
 
     // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
     // Only fires once per run (decomposition runs once before dispatch).
@@ -1034,13 +1069,24 @@ export function createOrchestrator({
       messageId: string | null;
       executionMode: "auto" | "interactive";
     },
+    /**
+     * Pre-computed briefs + kickoff + title from the merged team_lead_decision
+     * call (commit 4b). When provided, handleTeam skips its internal
+     * decomposeTask call and uses these directly. When undefined, falls back
+     * to the legacy decomposeTask call (preserves test paths).
+     */
+    prefetched?: {
+      briefs: TaskBrief[];
+      kickoffMessage: string;
+      title?: string;
+    },
   ): AsyncIterable<OrchestratorEvent> {
     // Only run specialist agents — the team lead is the orchestrator, not a worker
     const specialists = team.agents.filter((a) => !a.isTeamLead);
 
     // If only 1 specialist, fall through to single agent instead of a "team" run
     if (specialists.length <= 1 && specialists[0]) {
-      yield* handleSingleAgent(ctx, specialists[0].id, wfOpts, "team-downgrade");
+      yield* handleSingleAgent(ctx, specialists[0].id, wfOpts, "team-downgrade", prefetched);
       return;
     }
 
@@ -1072,12 +1118,18 @@ export function createOrchestrator({
     }
     const debouncer = createContentDebouncer();
 
-    // ── Task decomposition — team lead writes scoped briefs before dispatch ──
+    // ── Task decomposition — pre-computed by the merged call, or fall back ──
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
-    const teamLeadMemory = await ctx.getAgentMemoryBlock("team_lead", teamLead?.id);
-    const decomposition = await decomposeTask(ctx.message, ctx.history, specialists, teamLeadMemory, needsSequential, ctx.sessionId, ctx.workspaceDecompositionPreview);
-    console.log(`[orchestrator] team decomposition: ${decomposition ? 'success' : 'null'}, briefs: ${decomposition?.briefs.length ?? 0}`);
+    let decomposition: DecompositionResult | null;
+    if (prefetched) {
+      decomposition = { briefs: prefetched.briefs, kickoffMessage: prefetched.kickoffMessage, title: prefetched.title };
+    } else {
+      // Legacy fallback path (test-only after commit 4b)
+      const teamLeadMemory = await ctx.getAgentMemoryBlock("team_lead", teamLead?.id);
+      decomposition = await decomposeTask(ctx.message, ctx.history, specialists, teamLeadMemory, needsSequential, ctx.sessionId, ctx.workspaceDecompositionPreview);
+    }
+    console.log(`[orchestrator] team decomposition: ${decomposition ? (prefetched ? 'prefetched' : 'inline') : 'null'}, briefs: ${decomposition?.briefs.length ?? 0}`);
 
     // Persist the AI-generated title (if any) — fire-and-forget via wfSafe.
     if (runId && decomposition?.title) {

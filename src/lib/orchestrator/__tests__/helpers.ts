@@ -410,3 +410,40 @@ export function decompositionResult(
     toolCalls: [{ name: "decompose_task", input }],
   };
 }
+
+/**
+ * Build a mock executeAgent result for the merged team_lead_decision tool call (commit 4b).
+ * This replaces the combo of routerResult + decompositionResult — the merged call produces
+ * route + briefs + kickoff + title in one tool output.
+ */
+export function mergedDecisionResult(args: {
+  route: "direct" | "dispatch";
+  briefs?: Array<{
+    agentId: string;
+    agentName: string;
+    task: string;
+    focus: string;
+    avoidance: string;
+    relevantContext?: string;
+    downstreamNote?: string;
+  }>;
+  kickoffMessage?: string;
+  title?: string;
+  missingRole?: string;
+  reasoning?: string;
+}): { content: string; inputTokens: number; outputTokens: number; toolCalls: Array<{ name: string; input: Record<string, unknown> }> } {
+  const input: Record<string, unknown> = {
+    route: args.route,
+    reasoning: args.reasoning ?? "test reasoning",
+    title: args.title ?? "Test title",
+    kickoffMessage: args.kickoffMessage ?? "Test kickoff",
+    missingRole: args.missingRole ?? "none",
+    briefs: args.briefs ?? [],
+  };
+  return {
+    content: "",
+    inputTokens: 100,
+    outputTokens: 50,
+    toolCalls: [{ name: "team_lead_decision", input }],
+  };
+}

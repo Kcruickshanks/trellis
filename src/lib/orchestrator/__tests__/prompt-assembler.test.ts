@@ -14,6 +14,8 @@ import {
   truncateForPriorWork,
   buildWorkspaceContextBlock,
   buildWorkspaceContextSummary,
+  assembleTeamLeadDecision,
+  parseTeamLeadDecision,
 } from "../prompt-assembler";
 import { contentTeam, directAnswerPrompt } from "../../templates/content-team";
 import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts, PriorAgentWork, WorkspaceRunContext } from "../types";
@@ -1338,5 +1340,306 @@ describe("recordToolUse", () => {
     const counts = createToolCounts();
     recordToolUse(counts, "WEB_SEARCH_20260209");
     expect(counts.web_search).toBe(1);
+  });
+});
+
+// ─── Commit 4a: merged team_lead_decision tool ──────────────────────────────
+
+describe("assembleTeamLeadDecision", () => {
+  const specialists = contentTeam.agents.filter((a) => !a.isTeamLead);
+
+  it("includes the directAnswerPrompt as the base", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt.startsWith(directAnswerPrompt)).toBe(true);
+  });
+
+  it("includes the specialist roster with names + roles", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("## Your Specialists");
+    expect(env.systemPrompt).toContain("Riley");
+    expect(env.systemPrompt).toContain("Morgan");
+    expect(env.systemPrompt).toContain("Casey");
+    expect(env.systemPrompt).toContain("Researcher");
+  });
+
+  it("includes trigger phrases when specialists have them", () => {
+    const triggeredSpecialist: AgentTemplate = {
+      ...specialists[0],
+      triggerPhrases: ["academic papers", "literature review"],
+    };
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], [triggeredSpecialist], "");
+    expect(env.systemPrompt).toContain('Triggers: "academic papers", "literature review"');
+  });
+
+  it("includes the archetype reference", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("## Archetype Reference");
+    expect(env.systemPrompt).toContain("researcher → research");
+    expect(env.systemPrompt).toContain("writer → write");
+  });
+
+  it("includes the decision framework with route + missingRole semantics", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("## Decision Framework");
+    expect(env.systemPrompt).toContain('route="direct"');
+    expect(env.systemPrompt).toContain('route="dispatch"');
+    expect(env.systemPrompt).toContain("missingRole");
+  });
+
+  it("appends memoryBlock when provided", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "\n\n## What You Remember\n- Test memory");
+    expect(env.systemPrompt).toContain("Test memory");
+  });
+
+  it("appends PCP block when contextSections are provided", () => {
+    const sections: ContextSection[] = [makeSection("communication_style", "Brief and direct")];
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "", sections);
+    expect(env.systemPrompt).toContain("Brief and direct");
+  });
+
+  it("appends workspaceSummary when provided", () => {
+    const env = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "",
+      undefined,
+      "\n\n## Workspace Context\nThe user is viewing a prior run.",
+    );
+    expect(env.systemPrompt).toContain("The user is viewing a prior run");
+  });
+
+  it("returns a forced tool call configured for team_lead_decision", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.tool.name).toBe("team_lead_decision");
+    expect(env.toolChoice).toEqual({ type: "tool", name: "team_lead_decision" });
+  });
+
+  it("limits message history to the last 10 turns", () => {
+    const longHistory: ChatMessage[] = Array.from({ length: 15 }, (_, i) => ({
+      role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `msg ${i}`,
+    }));
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Latest", longHistory, specialists, "");
+    // 10 history + 1 user message = 11
+    expect(env.messages).toHaveLength(11);
+    expect(env.messages[10]).toEqual({ role: "user", content: "Latest" });
+    // First message in window is msg 5 (15 - 10)
+    expect(env.messages[0]).toEqual({ role: "assistant", content: "msg 5" });
+  });
+});
+
+describe("parseTeamLeadDecision", () => {
+  const validIds = ["researcher", "writer", "reviewer"];
+
+  function makeToolCall(input: Record<string, unknown>): ToolCall {
+    return { name: "team_lead_decision", input };
+  }
+
+  it("parses a valid direct decision (empty briefs)", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Greeting",
+        title: "Greeting",
+        kickoffMessage: "Hi! How can I help?",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.route).toBe("direct");
+    expect(result!.briefs).toEqual([]);
+    expect(result!.missingRole).toBeUndefined(); // "none" maps to undefined
+    expect(result!.title).toBe("Greeting");
+  });
+
+  it("parses a valid dispatch decision with one brief", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "Research request",
+        title: "Lichen species research",
+        kickoffMessage: "Riley will research this for you.",
+        missingRole: "none",
+        briefs: [
+          {
+            agentId: "researcher",
+            agentName: "Riley",
+            task: "Research the top 3 lichen species",
+            focus: "Scientific accuracy",
+            avoidance: "Don't write the blog content",
+          },
+        ],
+      }),
+      validIds,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.route).toBe("dispatch");
+    expect(result!.briefs).toHaveLength(1);
+    expect(result!.briefs[0].agentId).toBe("researcher");
+    expect(result!.briefs[0].task).toBe("Research the top 3 lichen species");
+  });
+
+  it("preserves missingRole when set to a real archetype", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Need analyst",
+        title: "Q3 analysis",
+        kickoffMessage: "I don't have an Analyst on the team yet.",
+        missingRole: "analyst",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result!.missingRole).toBe("analyst");
+  });
+
+  it("drops briefs with invalid agentIds", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "Mixed valid + invalid",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [
+          {
+            agentId: "researcher",
+            agentName: "Riley",
+            task: "Research X",
+            focus: "Y",
+            avoidance: "Z",
+          },
+          {
+            agentId: "nonexistent",
+            agentName: "Ghost",
+            task: "Do nothing",
+            focus: "Y",
+            avoidance: "Z",
+          },
+        ],
+      }),
+      validIds,
+    );
+    // Only the valid brief should survive
+    expect(result!.briefs).toHaveLength(1);
+    expect(result!.briefs[0].agentId).toBe("researcher");
+  });
+
+  it("returns null on dispatch with zero valid briefs", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "All bogus",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [
+          { agentId: "ghost", agentName: "Ghost", task: "X", focus: "Y", avoidance: "Z" },
+        ],
+      }),
+      validIds,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("returns null on missing tool call", () => {
+    expect(parseTeamLeadDecision(undefined, validIds)).toBeNull();
+  });
+
+  it("returns null on wrong tool name", () => {
+    const wrongTool: ToolCall = { name: "decompose_task", input: {} };
+    expect(parseTeamLeadDecision(wrongTool, validIds)).toBeNull();
+  });
+
+  it("returns null on invalid route value", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "team", // not "direct" or "dispatch"
+        reasoning: "Mixed",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("returns null on missing kickoffMessage", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Greeting",
+        title: "Greeting",
+        kickoffMessage: "",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("drops title that exceeds 120 chars", () => {
+    const longTitle = "x".repeat(121);
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Test",
+        title: longTitle,
+        kickoffMessage: "Hi.",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result!.title).toBeUndefined();
+  });
+
+  it("trims title whitespace", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "direct",
+        reasoning: "Test",
+        title: "   Spaced Title   ",
+        kickoffMessage: "Hi.",
+        missingRole: "none",
+        briefs: [],
+      }),
+      validIds,
+    );
+    expect(result!.title).toBe("Spaced Title");
+  });
+
+  it("preserves optional brief fields (relevantContext, downstreamNote)", () => {
+    const result = parseTeamLeadDecision(
+      makeToolCall({
+        route: "dispatch",
+        reasoning: "Pipeline",
+        title: "Test",
+        kickoffMessage: "Running.",
+        missingRole: "none",
+        briefs: [
+          {
+            agentId: "researcher",
+            agentName: "Riley",
+            task: "Research X",
+            focus: "Y",
+            avoidance: "Z",
+            relevantContext: "User mentioned X earlier",
+            downstreamNote: "Morgan will use this for the blog",
+          },
+        ],
+      }),
+      validIds,
+    );
+    expect(result!.briefs[0].relevantContext).toBe("User mentioned X earlier");
+    expect(result!.briefs[0].downstreamNote).toBe("Morgan will use this for the blog");
   });
 });

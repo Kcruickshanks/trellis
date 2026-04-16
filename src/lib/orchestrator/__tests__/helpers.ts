@@ -264,6 +264,7 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
       })),
       reviewVerdict: state.reviewVerdict,
       reviewFeedback: state.reviewFeedback,
+      checkpoint: null,
       startedAt: new Date(),
       updatedAt: new Date(),
       endedAt: state.endedAt,
@@ -338,6 +339,20 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
     getRunsByConversation: async () => [...priorRuns],
     getLatestForConversation: async () => priorRuns[0] ?? snapshot(),
     abandonStaleRunning: async () => 0,
+    // Sprint 1: HITL checkpoint mocks — auto-continue so existing tests don't
+    // block on the poll loop. Tests for checkpoint behavior override these.
+    setCheckpoint: async () => {},
+    getCheckpoint: async () => ({
+      agentId: "",
+      agentName: "",
+      phase: "pre_review" as const,
+      stepIndex: 1,
+      totalSteps: 1,
+      createdAt: new Date().toISOString(),
+      decision: { action: "continue" as const, decidedAt: new Date().toISOString() },
+    }),
+    clearCheckpoint: async () => {},
+    setRunStatus: async () => {},
   };
 }
 

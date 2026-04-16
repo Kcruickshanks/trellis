@@ -4,7 +4,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
 export type PanelTab = "tasks" | "documents" | "specialist";
-export type TaskStatus = "pending" | "running" | "done" | "skipped" | "cancelled";
+export type TaskStatus = "pending" | "running" | "done" | "skipped" | "cancelled" | "reviewing" | "approved";
 export type ExecutionMode = "auto" | "interactive";
 
 /** Lightweight type matching the SSE decomposition payload (no backend imports) */
@@ -147,6 +147,32 @@ interface PanelState {
    */
   runHistory: RunSummary[];
 
+  /**
+   * Sprint 1 HITL: non-null when the orchestrator is paused at a checkpoint
+   * waiting for the user's decision. The CheckpointBar reads this and renders
+   * Continue / Revise buttons. NOT persisted — transient state that shouldn't
+   * survive refresh into stale limbo (same rationale as skeletonMode).
+   */
+  checkpoint: {
+    runId: string;
+    agentId: string;
+    agentName: string;
+    phase: "post_specialist" | "pre_review";
+    stepIndex: number;
+    totalSteps: number;
+  } | null;
+
+  /**
+   * Sprint 1 HITL: per-agent revision info (keyed by agentId).
+   * Shows what was requested, who requested it, and which revision round.
+   * Transient — cleared on new run, not persisted.
+   */
+  revisionInfo: Record<string, {
+    feedback: string;
+    source: "team_lead" | "user";
+    revisionNumber: number;
+  }>;
+
   openPanel: () => void;
   closePanel: () => void;
   togglePanel: () => void;
@@ -227,6 +253,14 @@ interface PanelState {
    * stagger in.
    */
   exitSkeletonIntoRealRun: (runId: string) => void;
+  /** Sprint 1 HITL: track revision feedback on a task card */
+  setRevisionInfo: (agentId: string, info: { feedback: string; source: "team_lead" | "user"; revisionNumber: number }) => void;
+  /** Sprint 1 HITL: set the active checkpoint (renders CheckpointBar) */
+  setCheckpoint: (info: PanelState["checkpoint"]) => void;
+  /** Sprint 1 HITL: clear checkpoint (user decided or timeout) */
+  clearCheckpoint: () => void;
+  /** Sprint 1 HITL: reset a specialist tab's content for revision re-stream */
+  resetSpecialistTabForRevision: (runId: string, agentId: string) => void;
 }
 
 export { PANEL_MIN_WIDTH, PANEL_MAX_WIDTH };
@@ -246,6 +280,8 @@ export const usePanelStore = create<PanelState>()(
       runHistory: [],
       skeletonMode: false,
       skeletonUserMessage: "",
+      checkpoint: null,
+      revisionInfo: {},
 
       openPanel: () => set({ panelOpen: true }),
       closePanel: () => set({ panelOpen: false }),
@@ -382,6 +418,7 @@ export const usePanelStore = create<PanelState>()(
           specialistTabs: [],
           activeSpecialistTab: null,
           activeRunId: runId,
+          revisionInfo: {},
         }),
 
       // ─── Skeleton-first workspace UX (commit 5) ──────────────────────────
@@ -407,6 +444,21 @@ export const usePanelStore = create<PanelState>()(
           skeletonMode: false,
           skeletonUserMessage: "",
         }),
+      // Sprint 1 HITL
+      setRevisionInfo: (agentId, info) =>
+        set((state) => ({
+          revisionInfo: { ...state.revisionInfo, [agentId]: info },
+        })),
+      setCheckpoint: (info) => set({ checkpoint: info }),
+      clearCheckpoint: () => set({ checkpoint: null }),
+      resetSpecialistTabForRevision: (runId, agentId) =>
+        set((state) => ({
+          specialistTabs: state.specialistTabs.map((t) =>
+            t.runId === runId && t.agentId === agentId
+              ? { ...t, content: "", status: "running" as const, toolActivities: [], sourceUrls: [] }
+              : t,
+          ),
+        })),
     }),
     {
       name: "trellis-panel",

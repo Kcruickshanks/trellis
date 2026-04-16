@@ -198,6 +198,24 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             if (runs[0].specialistOutputs?.length > 0) {
               store.openPanel();
             }
+            // Sprint 1 HITL: if the latest run is held at a checkpoint,
+            // restore the CheckpointBar so the user can still decide
+            const latestRun = runs[0];
+            if (
+              latestRun.status === "held" &&
+              latestRun.checkpoint &&
+              latestRun.checkpoint.decision === null
+            ) {
+              store.setCheckpoint({
+                runId: latestRun.id,
+                agentId: latestRun.checkpoint.agentId,
+                agentName: latestRun.checkpoint.agentName,
+                phase: latestRun.checkpoint.phase,
+                stepIndex: latestRun.checkpoint.stepIndex,
+                totalSteps: latestRun.checkpoint.totalSteps,
+              });
+              store.openPanel();
+            }
           } else {
             // No runs for this conversation — clear any leftover panel state
             store.clearTasks();
@@ -730,10 +748,19 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               store.setPanelTab("tasks");
             } else if (json.type === "task_status") {
               // Individual task status update — pending/running/done
-              usePanelStore.getState().setTaskStatus(
-                json.agentId as string,
-                json.status as "pending" | "running" | "done" | "skipped" | "cancelled",
-              );
+              const statusAgentId = json.agentId as string;
+              const statusVal = json.status as "pending" | "running" | "done" | "skipped" | "cancelled" | "reviewing" | "approved";
+              usePanelStore.getState().setTaskStatus(statusAgentId, statusVal);
+              // Sprint 1 HITL: if a specialist goes back to "running" (revision),
+              // clear its tab content so the re-stream replaces visually
+              if (statusVal === "running" && currentRunId) {
+                const tabs = usePanelStore.getState().specialistTabs;
+                if (tabs.some((t) => t.runId === currentRunId && t.agentId === statusAgentId)) {
+                  usePanelStore.getState().resetSpecialistTabForRevision(currentRunId, statusAgentId);
+                }
+                // Also clear the checkpoint since we're resuming
+                usePanelStore.getState().clearCheckpoint();
+              }
             } else if (json.type === "source_url") {
               // Source URL — prefer event-level agentId (parallel), fall back to current specialist (sequential).
               // RunId comes from the event (commit 1) or the closure as fallback.
@@ -746,6 +773,23 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                   toolName: json.toolName as string | undefined,
                 });
               }
+            } else if (json.type === "revision_feedback") {
+              // Sprint 1 HITL: track revision info on the task card
+              usePanelStore.getState().setRevisionInfo(json.agentId as string, {
+                feedback: json.feedback as string,
+                source: json.source as "team_lead" | "user",
+                revisionNumber: json.revisionNumber as number,
+              });
+            } else if (json.type === "checkpoint") {
+              // Sprint 1 HITL: orchestrator paused for user decision
+              usePanelStore.getState().setCheckpoint({
+                runId: json.runId as string,
+                agentId: json.agentId as string,
+                agentName: json.agentName as string,
+                phase: json.phase as "post_specialist" | "pre_review",
+                stepIndex: json.stepIndex as number,
+                totalSteps: json.totalSteps as number,
+              });
             } else {
               console.warn('[chat] unrecognized SSE event type:', json.type);
             }

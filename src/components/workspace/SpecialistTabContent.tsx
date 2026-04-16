@@ -213,15 +213,25 @@ function Toolbar({
   role,
   archetype,
   content,
+  agentId,
 }: {
   agentName: string;
   role: string;
   archetype?: string;
   content: string;
+  agentId: string;
 }) {
+  const [briefExpanded, setBriefExpanded] = useState(false);
+  const briefs = usePanelStore((s) => s.briefs);
+  const taskStatuses = usePanelStore((s) => s.taskStatuses);
+  const revisionInfo = usePanelStore((s) => s.revisionInfo);
+
   const archetypeData = archetype ? ARCHETYPES[archetype] : null;
   const color = archetypeData?.color ?? "var(--color-accent-soft)";
   const emoji = archetypeData?.emoji ?? "✦";
+  const brief = briefs.find((b) => b.agentId === agentId);
+  const status = taskStatuses[agentId];
+  const revision = revisionInfo[agentId];
 
   const handleCopy = () => {
     navigator.clipboard.writeText(content).then(() => {
@@ -241,49 +251,149 @@ function Toolbar({
   };
 
   return (
-    <div className="flex items-center gap-2 px-4 py-2.5 border-b border-border-subtle bg-bg-elevated sticky top-0 z-10">
-      <span className="text-base">{emoji}</span>
-      <span
-        className="text-sm font-semibold text-text-primary truncate"
-        style={{ fontFamily: "var(--font-display)" }}
-      >
-        {agentName}
-      </span>
-      <span
-        className="text-[10px] uppercase tracking-wider font-medium"
-        style={{ color }}
-      >
-        {archetypeData?.name ?? role}
-      </span>
+    <div className="border-b border-border-subtle bg-bg-elevated sticky top-0 z-10">
+      {/* Main toolbar row */}
+      <div className="flex items-center gap-2 px-4 py-2.5">
+        <span className="text-base">{emoji}</span>
+        <button
+          onClick={() => setBriefExpanded((v) => !v)}
+          className="flex items-center gap-1.5 cursor-pointer hover:opacity-80 transition-opacity"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+          title={briefExpanded ? "Collapse task brief" : "Expand task brief"}
+        >
+          <span
+            className="text-sm font-semibold text-text-primary truncate"
+            style={{ fontFamily: "var(--font-display)" }}
+          >
+            {agentName}
+          </span>
+          <svg
+            width="10"
+            height="10"
+            viewBox="0 0 10 10"
+            fill="none"
+            className="text-text-secondary transition-transform"
+            style={{
+              transitionDuration: "var(--duration-micro)",
+              transform: briefExpanded ? "rotate(180deg)" : "rotate(0deg)",
+            }}
+          >
+            <path d="M2.5 3.75L5 6.25L7.5 3.75" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        <span
+          className="text-[10px] uppercase tracking-wider font-medium"
+          style={{ color }}
+        >
+          {archetypeData?.name ?? role}
+        </span>
 
-      <div className="ml-auto flex items-center gap-1">
-        <button
-          onClick={handleCopy}
-          disabled={!content}
-          className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors disabled:opacity-30"
-          style={{ transitionDuration: "var(--duration-micro)" }}
-          title="Copy markdown"
-          aria-label="Copy output as markdown"
-        >
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-            <rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" strokeWidth="1.2" />
-            <path d="M9.5 4.5V3.5C9.5 2.95 9.05 2.5 8.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V8.5C2.5 9.05 2.95 9.5 3.5 9.5H4.5" stroke="currentColor" strokeWidth="1.2" />
-          </svg>
-        </button>
-        <button
-          onClick={handleExport}
-          disabled={!content}
-          className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors disabled:opacity-30"
-          style={{ transitionDuration: "var(--duration-micro)" }}
-          title="Export as .md file"
-          aria-label="Export output as markdown file"
-        >
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-            <path d="M7 2.5V9.5M7 9.5L4.5 7M7 9.5L9.5 7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M2.5 11.5H11.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-          </svg>
-        </button>
+        {/* Review status chip — visible without switching to Tasks tab */}
+        {status === "reviewing" && (
+          <span
+            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+            style={{ backgroundColor: "rgba(212, 148, 58, 0.15)", color: "#D4943A" }}
+          >
+            <span className="relative flex h-1.5 w-1.5">
+              <span className="absolute inline-flex h-full w-full rounded-full opacity-60 animate-[task-pulse_2s_ease-in-out_infinite]" style={{ backgroundColor: "#D4943A" }} />
+              <span className="relative inline-flex rounded-full h-1.5 w-1.5" style={{ backgroundColor: "#D4943A" }} />
+            </span>
+            Reviewing
+          </span>
+        )}
+        {status === "approved" && (
+          <span
+            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-opacity"
+            style={{
+              backgroundColor: "rgba(27, 67, 50, 0.12)",
+              color: "var(--color-accent-primary)",
+              transitionDuration: "var(--duration-element)",
+            }}
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+              <path d="M2 5L4 7L8 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            Approved
+          </span>
+        )}
+
+        <div className="ml-auto flex items-center gap-1">
+          <button
+            onClick={handleCopy}
+            disabled={!content}
+            className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors disabled:opacity-30"
+            style={{ transitionDuration: "var(--duration-micro)" }}
+            title="Copy markdown"
+            aria-label="Copy output as markdown"
+          >
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" strokeWidth="1.2" />
+              <path d="M9.5 4.5V3.5C9.5 2.95 9.05 2.5 8.5 2.5H3.5C2.95 2.5 2.5 2.95 2.5 3.5V8.5C2.5 9.05 2.95 9.5 3.5 9.5H4.5" stroke="currentColor" strokeWidth="1.2" />
+            </svg>
+          </button>
+          <button
+            onClick={handleExport}
+            disabled={!content}
+            className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors disabled:opacity-30"
+            style={{ transitionDuration: "var(--duration-micro)" }}
+            title="Export as .md file"
+            aria-label="Export output as markdown file"
+          >
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <path d="M7 2.5V9.5M7 9.5L4.5 7M7 9.5L9.5 7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M2.5 11.5H11.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+          </button>
+        </div>
       </div>
+
+      {/* Expandable task brief — synced with task card data */}
+      {briefExpanded && brief && (
+        <div
+          className="px-4 pb-3 text-xs space-y-1.5"
+          style={{
+            borderTop: "1px solid var(--color-border-subtle)",
+            paddingTop: "10px",
+            background: "var(--color-bg-surface)",
+          }}
+        >
+          <p className="text-text-primary leading-relaxed">
+            <span className="font-medium text-text-secondary">Task:</span> {brief.task}
+          </p>
+          {brief.focus && (
+            <p className="text-text-secondary leading-relaxed">
+              <span className="font-medium">Focus:</span> {brief.focus}
+            </p>
+          )}
+          {status && (
+            <p className="text-text-secondary">
+              <span className="font-medium">Status:</span>{" "}
+              <span style={{ color: status === "done" ? "var(--color-accent-primary)" : status === "running" ? "var(--color-accent-soft)" : undefined }}>
+                {status}
+              </span>
+            </p>
+          )}
+          {revision && (
+            <div
+              className="rounded-lg px-2.5 py-2 mt-1"
+              style={{
+                background: "rgba(196, 93, 62, 0.08)",
+                border: "1px solid rgba(196, 93, 62, 0.15)",
+              }}
+            >
+              <div className="flex items-center gap-1.5 mb-0.5">
+                <span style={{ color: "#C45D3E", fontSize: "10px" }}>✎</span>
+                <span className="font-medium" style={{ color: "#C45D3E", fontSize: "11px" }}>
+                  {revision.source === "team_lead" ? "Team lead revision" : "Your revision"}
+                </span>
+              </div>
+              <p className="text-text-secondary leading-relaxed">
+                {revision.feedback}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -332,6 +442,7 @@ export function SpecialistTabContent() {
         role={activeTab.role}
         archetype={activeTab.archetype}
         content={activeTab.content}
+        agentId={activeTab.agentId}
       />
 
       <div className="flex-1 overflow-y-auto px-4 py-4">

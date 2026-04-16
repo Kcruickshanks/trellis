@@ -2,11 +2,13 @@
 
 import { useCallback, useRef } from "react";
 import { usePanelStore, PANEL_MIN_WIDTH, PANEL_MAX_WIDTH } from "@/stores/panel-store";
+import type { ExecutionMode } from "@/stores/panel-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { TaskPanel } from "./TaskPanel";
 import { TabBar } from "./TabBar";
 import { SpecialistTabContent } from "./SpecialistTabContent";
 import { RunHistoryStrip } from "./RunHistoryStrip";
+import { CheckpointBar } from "./CheckpointBar";
 
 export function WorkspacePanel() {
   const panelOpen = usePanelStore((s) => s.panelOpen);
@@ -20,6 +22,8 @@ export function WorkspacePanel() {
   // triggering a 300ms CSS fade-in. Nothing downstream reads this directly.
   const activeRunId = usePanelStore((s) => s.activeRunId);
   const projectName = useWorkspaceStore((s) => s.activeProjectName);
+  const executionMode = usePanelStore((s) => s.executionMode);
+  const setExecutionMode = usePanelStore((s) => s.setExecutionMode);
 
   const panelRef = useRef<HTMLElement>(null);
   const dragging = useRef(false);
@@ -85,14 +89,18 @@ export function WorkspacePanel() {
           >
             {projectName}
           </h2>
-          <button
-            onClick={closePanel}
-            className="shrink-0 text-text-secondary hover:text-text-primary text-xs transition-colors"
-            style={{ transitionDuration: "var(--duration-micro)" }}
-            aria-label="Close workspace panel"
-          >
-            ✕
-          </button>
+          <div className="flex items-center gap-3">
+            {/* Execution mode toggle */}
+            <ExecutionModeToggle mode={executionMode} onToggle={setExecutionMode} />
+            <button
+              onClick={closePanel}
+              className="shrink-0 text-text-secondary hover:text-text-primary text-xs transition-colors"
+              style={{ transitionDuration: "var(--duration-micro)" }}
+              aria-label="Close workspace panel"
+            >
+              ✕
+            </button>
+          </div>
         </div>
 
         {/* Run history strip — prior runs in this conversation, newest on the right */}
@@ -114,7 +122,59 @@ export function WorkspacePanel() {
             <TaskPanel briefs={briefs} taskStatuses={taskStatuses} />
           )}
         </div>
+
+        {/* Sprint 1 HITL: checkpoint action bar */}
+        <CheckpointBar />
       </div>
     </aside>
+  );
+}
+
+/**
+ * Compact Auto/Review toggle for the workspace panel header.
+ * Greenhouse Minimal: subtle, warm-toned, doesn't compete with content.
+ */
+function ExecutionModeToggle({
+  mode,
+  onToggle,
+}: {
+  mode: ExecutionMode;
+  onToggle: (mode: ExecutionMode) => void;
+}) {
+  const isReview = mode === "interactive";
+  return (
+    <button
+      onClick={() => onToggle(isReview ? "auto" : "interactive")}
+      className="flex items-center gap-1.5 text-xs transition-colors"
+      style={{
+        fontFamily: "var(--font-dm-sans), sans-serif",
+        color: "#7D7168",
+        padding: "3px 8px",
+        borderRadius: "6px",
+        border: "1px solid #E8E4DF",
+        background: isReview ? "#A3B18A18" : "transparent",
+        transitionDuration: "var(--duration-micro)",
+        cursor: "pointer",
+      }}
+      title={
+        isReview
+          ? "Review mode: pause after each specialist to review output"
+          : "Auto mode: specialists run without pausing"
+      }
+      aria-label={`Execution mode: ${isReview ? "review" : "auto"}`}
+    >
+      <span
+        style={{
+          width: "6px",
+          height: "6px",
+          borderRadius: "50%",
+          background: isReview ? "#A3B18A" : "#E8E4DF",
+          transition: "background 0.15s",
+        }}
+      />
+      <span style={{ fontWeight: 500 }}>
+        {isReview ? "Review" : "Auto"}
+      </span>
+    </button>
   );
 }

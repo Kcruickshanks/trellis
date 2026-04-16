@@ -123,6 +123,8 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
     return {
       eq: (col: keyof WorkflowRunRow, val: unknown) =>
         buildUpdateChain(patch, [...predicates, (r) => r[col] === val]),
+      in: (col: keyof WorkflowRunRow, vals: unknown[]) =>
+        buildUpdateChain(patch, [...predicates, (r) => vals.includes(r[col])]),
       lt: (col: keyof WorkflowRunRow, val: string) =>
         buildUpdateChain(patch, [...predicates, (r) => String(r[col]) < val]),
       select: (_cols?: string) => ({

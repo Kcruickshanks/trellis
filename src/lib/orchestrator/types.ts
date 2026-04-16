@@ -181,8 +181,38 @@ export type OrchestratorEvent =
    * workspace panel. Transitions: pending → running (at agent_start), running → done
    * (at agent_done). Future phases add skipped/cancelled via TaskController.
    */
-  | { type: "task_status"; agentId: string; agentName: string; status: "pending" | "running" | "done" | "skipped" | "cancelled"; runId?: string }
-  | { type: "source_url"; url: string; title?: string; toolName?: string; agentId?: string; runId?: string };
+  | { type: "task_status"; agentId: string; agentName: string; status: "pending" | "running" | "done" | "skipped" | "cancelled" | "reviewing" | "approved"; runId?: string }
+  | { type: "source_url"; url: string; title?: string; toolName?: string; agentId?: string; runId?: string }
+  /**
+   * Sprint 1 HITL: emitted when a revision is about to start — either from
+   * the team lead's review verdict or the user's checkpoint Revise button.
+   * The frontend renders the feedback on the task card so the user knows
+   * what's being revised and why.
+   */
+  | {
+      type: "revision_feedback";
+      runId?: string;
+      agentId: string;
+      agentName: string;
+      feedback: string;
+      source: "team_lead" | "user";
+      revisionNumber: number;
+    }
+  /**
+   * Sprint 1 HITL: emitted when `executionMode === "interactive"` and a
+   * specialist finishes. The frontend renders a CheckpointBar with Continue /
+   * Revise buttons. The orchestrator enters a poll loop on `workflow_runs.checkpoint`
+   * until the user resolves it via POST /api/checkpoint/[runId].
+   */
+  | {
+      type: "checkpoint";
+      runId: string;
+      agentId: string;
+      agentName: string;
+      phase: "post_specialist" | "pre_review";
+      stepIndex: number;
+      totalSteps: number;
+    };
 
 /**
  * Bundled routing context built once at the top of `handleMessage` and threaded

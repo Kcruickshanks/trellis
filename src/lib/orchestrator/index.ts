@@ -19,7 +19,7 @@ import type { ConversationModule } from "../conversation/types";
 import type { ContextProfileModule, ContextSection } from "../context-profile/types";
 import type { SessionModule } from "../session/types";
 import type { MemoryModule } from "../memory/types";
-import type { WorkflowModule, SpecialistOutput } from "../workflow/types";
+import type { WorkflowModule, SpecialistOutput, CheckpointRecord, CheckpointAction } from "../workflow/types";
 import {
   assembleAgentHandoff,
   assembleDirectHandoff,
@@ -225,6 +225,212 @@ export function createOrchestrator({
       status: "running",
       startedAt: new Date().toISOString(),
     };
+  }
+
+  // ─── Sprint 1: HITL checkpoint infrastructure ──────────────────────────────
+
+  /** Poll interval when waiting for the user's checkpoint decision. */
+  const CHECKPOINT_POLL_MS = 2000;
+  /** Maximum time to wait before auto-continuing. 3 minutes gives headroom
+   *  for two sequential checkpoints within Vercel's 300s maxDuration. */
+  const CHECKPOINT_TIMEOUT_MS = 3 * 60 * 1000;
+  /** Maximum revision rounds per specialist per checkpoint. Prevents loops. */
+  const MAX_REVISIONS_PER_CHECKPOINT = 2;
+
+  /**
+   * Pause the orchestrator for user input. Writes a checkpoint to the DB,
+   * yields the checkpoint SSE event, then polls until the user's decision
+   * arrives via POST /api/checkpoint/[runId] or the timeout expires.
+   *
+   * Returns the user's decision (action + optional feedback). On timeout,
+   * returns `{ action: "continue" }`.
+   *
+   * This is an async generator so it can `yield` the checkpoint event into the
+   * SSE stream before entering the poll loop. Callers use:
+   *   `const decision = yield* awaitCheckpoint(...)`
+   */
+  async function* awaitCheckpoint(
+    runId: string,
+    agentId: string,
+    agentName: string,
+    phase: "post_specialist" | "pre_review",
+    stepIndex: number,
+    totalSteps: number,
+  ): AsyncGenerator<OrchestratorEvent, { action: CheckpointAction; feedback?: string }> {
+    // Write checkpoint record to DB + set run status to "held"
+    const checkpoint: CheckpointRecord = {
+      agentId,
+      agentName,
+      phase,
+      stepIndex,
+      totalSteps,
+      createdAt: new Date().toISOString(),
+      decision: null,
+    };
+    if (workflow) {
+      await workflow.setCheckpoint({ runId, checkpoint });
+      await workflow.setRunStatus({ runId, status: "held" });
+    }
+
+    // Yield the checkpoint event — client renders CheckpointBar immediately
+    yield {
+      type: "checkpoint",
+      runId,
+      agentId,
+      agentName,
+      phase,
+      stepIndex,
+      totalSteps,
+    };
+
+    console.log(`[orchestrator] checkpoint: runId=${runId}, agent=${agentName}, phase=${phase}, step=${stepIndex}/${totalSteps}`);
+
+    // Poll DB for user's decision. Check immediately first (in case the
+    // decision arrived between the write and the first poll), then sleep
+    // before subsequent checks. This also makes tests fast since the mock
+    // resolves immediately without a 2s lead-in delay.
+    const deadline = Date.now() + CHECKPOINT_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (workflow) {
+        const record = await workflow.getCheckpoint({ runId });
+        if (record?.decision) {
+          console.log(`[orchestrator] checkpoint resolved: action=${record.decision.action}${record.decision.feedback ? ', has feedback' : ''}`);
+          await workflow.clearCheckpoint({ runId });
+          await workflow.setRunStatus({ runId, status: "running" });
+          return { action: record.decision.action, feedback: record.decision.feedback };
+        }
+      }
+      // Sleep before next check
+      await new Promise((resolve) => setTimeout(resolve, CHECKPOINT_POLL_MS));
+    }
+
+    // Timeout → auto-continue
+    console.log('[orchestrator] checkpoint timeout — auto-continuing');
+    if (workflow) {
+      await workflow.clearCheckpoint({ runId });
+      await workflow.setRunStatus({ runId, status: "running" });
+    }
+    return { action: "continue" };
+  }
+
+  /**
+   * Re-run a specialist with user feedback from a Revise checkpoint decision.
+   * Streams the revised output, updates the workspace panel, and returns the
+   * new output content for pipeline insertion.
+   *
+   * Uses the existing `assembleRevisionHandoff` from prompt-assembler.ts which
+   * builds: original output → team lead feedback → "revise your output" task.
+   */
+  async function* rerunSpecialist(
+    ctx: RoutingContext,
+    agent: AgentTemplate,
+    originalContent: string,
+    feedback: string,
+    runId: string,
+    brief: TaskBrief | undefined,
+  ): AsyncGenerator<OrchestratorEvent, string> {
+    const verb = ROLE_VERBS[agent.role] ?? "working";
+
+    // Emit revision feedback so the task card shows what was requested
+    yield {
+      type: "revision_feedback",
+      runId,
+      agentId: agent.id,
+      agentName: agent.name,
+      feedback,
+      source: "user" as const,
+      revisionNumber: 1, // caller can track this externally if needed
+    };
+
+    // Reset the task card + specialist tab to running state
+    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "running", runId };
+    yield { type: "status", content: `${agent.name} is revising...`, agent: agent.name };
+    yield { type: "agent_start", agent: agent.name, role: agent.role, agentId: agent.id, runId };
+
+    // Reset specialist output in workflow DB
+    if (workflow) {
+      wfSafe(runId, () => workflow?.appendSpecialistOutput({
+        runId,
+        output: buildSpecialistOutput(agent),
+      }));
+    }
+
+    // Build revision envelope using the existing assembleRevisionHandoff
+    const revisionEnvelope = assembleRevisionHandoff(
+      agent,
+      ctx.message,
+      originalContent,
+      `User feedback: ${feedback}`,
+      ctx.baseSections,
+    );
+
+    // Resolve tools for the agent
+    const resolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
+    const debouncer = createContentDebouncer();
+
+    let fullContent = "";
+    let wasTruncated = false;
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: revisionEnvelope.systemPrompt,
+        model: agent.model,
+        tools: resolved.tools.length > 0 ? resolved.tools : undefined,
+        toolExecutor: resolved.executor,
+      },
+      revisionEnvelope.messages,
+    )) {
+      if (chunk.type === "text") {
+        yield { type: "text", content: chunk.content, runId };
+        fullContent += chunk.content;
+        debouncer.update(runId, agent.id, fullContent);
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        session.logTokens(ctx.sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+      } else if (chunk.type === "server_tool_start") {
+        yield { type: "tool_activity", toolName: chunk.toolName, detail: "searching...", runId };
+        wfSafe(runId, () => workflow?.addToolActivity({
+          runId, agentId: agent.id,
+          activity: { toolName: chunk.toolName, detail: "searching..." },
+        }));
+      } else if (chunk.type === "tool_call") {
+        yield { type: "tool_activity", toolName: chunk.name, detail: "executing...", runId };
+        wfSafe(runId, () => workflow?.addToolActivity({
+          runId, agentId: agent.id,
+          activity: { toolName: chunk.name, detail: "executing..." },
+        }));
+      } else if (chunk.type === "source_url") {
+        yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName, agentId: agent.id, runId };
+        wfSafe(runId, () => workflow?.addSourceUrl({
+          runId, agentId: agent.id,
+          source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+        }));
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
+    }
+
+    // Finalize the revised content in workflow DB
+    debouncer.flush(runId, agent.id);
+    wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
+    wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: agent.id }));
+
+    // Save to conversation
+    conversation.addMessage(ctx.conversationId, {
+      role: "assistant",
+      agentId: agent.id,
+      content: fullContent,
+      workflowRunId: runId,
+    }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+
+    yield { type: "agent_done", agent: agent.name, runId };
+    yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done", runId };
+    wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
+
+    return fullContent;
   }
 
   async function* handleMessage(
@@ -587,6 +793,11 @@ export function createOrchestrator({
       console.log(`[orchestrator] review — toolUsage: ${summary.join(" | ")}`);
     }
 
+    // Mark specialists as "reviewing" so the task cards pulse during the review call
+    for (const output of specialistOutputs) {
+      yield { type: "task_status", agentId: output.agentId, agentName: output.agentName, status: "reviewing", runId: runId ?? undefined };
+    }
+
     let reviewResult: ReviewResult = { verdict: "approve" };
     try {
       const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage);
@@ -653,7 +864,12 @@ export function createOrchestrator({
 
     // ── Skip or shorten synthesis for approved work ───────────────────────
     if (reviewResult.verdict === "approve") {
-      // Single agent: specialist bubble is the complete answer — skip entirely
+      // Mark all specialists as approved — visible on task cards
+      for (const output of specialistOutputs) {
+        yield { type: "task_status", agentId: output.agentId, agentName: output.agentName, status: "approved", runId: runId ?? undefined };
+      }
+
+      // Single agent: specialist output in workspace IS the answer — no chat message needed
       if (specialistOutputs.length === 1) {
         yield { type: "agent_done", agent: leadName };
         return;
@@ -704,14 +920,28 @@ export function createOrchestrator({
       // Parallel multi-agent: fall through to full synthesis (connecting separate outputs adds value)
     }
 
-    // ── Revision phase (one round max, non-streaming) ──────────────────────
+    // ── Revision phase (one round max, streamed to workspace panel) ──────
     if (reviewResult.verdict === "revise" && reviewResult.feedback) {
       const lastOutput = specialistOutputs[specialistOutputs.length - 1];
       const lastAgent = team.agents.find((a) => a.id === lastOutput.agentId);
 
       if (lastAgent) {
         yield { type: "status", content: `${leadName} sent feedback to ${lastOutput.agentName}...` };
+        // Emit revision feedback so the task card shows what the team lead requested
+        yield {
+          type: "revision_feedback",
+          runId: runId ?? undefined,
+          agentId: lastAgent.id,
+          agentName: lastOutput.agentName,
+          feedback: reviewResult.feedback,
+          source: "team_lead" as const,
+          revisionNumber: 1,
+        };
         try {
+          // Reset the specialist tab so the user sees the revision streaming in
+          yield { type: "task_status", agentId: lastAgent.id, agentName: lastOutput.agentName, status: "running", runId: runId ?? undefined };
+          yield { type: "agent_start", agent: lastAgent.name, role: lastAgent.role, agentId: lastAgent.id, runId: runId ?? undefined };
+
           const revisionEnvelope = assembleRevisionHandoff(
             lastAgent,
             userMessage,
@@ -719,20 +949,42 @@ export function createOrchestrator({
             reviewResult.feedback,
             baseSections,
           );
-          const revised = await agentExecution.executeAgent(
+
+          const revisionDebouncer = createContentDebouncer();
+          let revisedContent = "";
+          for await (const chunk of agentExecution.streamAgent(
             { systemPrompt: revisionEnvelope.systemPrompt, model: lastAgent.model },
             revisionEnvelope.messages,
-          );
-          session.logTokens(sessionId, revised.inputTokens, revised.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+          )) {
+            if (chunk.type === "text") {
+              yield { type: "text", content: chunk.content, runId: runId ?? undefined };
+              revisedContent += chunk.content;
+              if (runId) revisionDebouncer.update(runId, lastAgent.id, revisedContent);
+            } else if (chunk.type === "usage") {
+              session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+            }
+          }
+
+          // Finalize the revised content
+          if (runId) {
+            revisionDebouncer.flush(runId, lastAgent.id);
+            wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId: lastAgent.id, content: revisedContent }));
+            wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: lastAgent.id }));
+          }
+
+          yield { type: "agent_done", agent: lastAgent.name, runId: runId ?? undefined };
+          yield { type: "task_status", agentId: lastAgent.id, agentName: lastOutput.agentName, status: "done", runId: runId ?? undefined };
+
           // Update the output in the array and save to DB
           specialistOutputs[specialistOutputs.length - 1] = {
             ...lastOutput,
-            content: revised.content,
+            content: revisedContent,
           };
           conversation.addMessage(conversationId, {
             role: "assistant",
             agentId: lastAgent.id,
-            content: revised.content,
+            content: revisedContent,
+            workflowRunId: runId ?? undefined,
           }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
         } catch (err) {
           console.warn('[orchestrator] revision failed, using original output:', err instanceof Error ? err.message : err);
@@ -999,8 +1251,26 @@ export function createOrchestrator({
     yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done", runId: runId ?? undefined };
     if (runId) wfSafe(runId, () => workflow?.setTaskStatus({ runId, agentId: agent.id, status: "done" }));
 
+    // ── Sprint 1 HITL: checkpoint before review (interactive mode) ──────────
+    let effectiveContent = fullContent;
+    if (ctx.executionMode === "interactive" && runId) {
+      let revisionsLeft = MAX_REVISIONS_PER_CHECKPOINT;
+      let decision = yield* awaitCheckpoint(runId, agent.id, agent.name, "pre_review", 1, 1);
+      while (decision.action === "revise" && decision.feedback && revisionsLeft > 0) {
+        revisionsLeft--;
+        const brief = decomposition.briefs.find(b => b.agentId === agent.id);
+        effectiveContent = yield* rerunSpecialist(ctx, agent, effectiveContent, decision.feedback, runId, brief);
+        // After revision, checkpoint again (unless max revisions reached)
+        if (revisionsLeft > 0) {
+          decision = yield* awaitCheckpoint(runId, agent.id, agent.name, "pre_review", 1, 1);
+        } else {
+          decision = { action: "continue" };
+        }
+      }
+    }
+
     // Team lead reviews and synthesizes — pass tool counts for evidence-based verdict
-    const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: fullContent, archetype: agent.archetype ?? undefined }];
+    const outputs: AgentOutput[] = [{ agentId: agent.id, agentName: agent.name, role: agent.role, content: effectiveContent, archetype: agent.archetype ?? undefined }];
     const toolUsage = new Map<string, ToolCounts>([[agent.id, agentToolCounts]]);
     yield* reviewAndSynthesize(
       ctx.message, ctx.history, outputs, ctx.conversationId,
@@ -1225,11 +1495,31 @@ export function createOrchestrator({
           workflowRunId: runId ?? undefined,
         }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
+        let effectiveContent = fullContent;
+
+        // ── Sprint 1 HITL: checkpoint between specialists (interactive mode) ──
+        if (ctx.executionMode === "interactive" && runId) {
+          const isLast = i === specialists.length - 1;
+          const checkpointPhase = isLast ? "pre_review" : "post_specialist";
+          let revisionsLeft = MAX_REVISIONS_PER_CHECKPOINT;
+          let decision = yield* awaitCheckpoint(runId, agent.id, agent.name, checkpointPhase, i + 1, specialists.length);
+          while (decision.action === "revise" && decision.feedback && revisionsLeft > 0) {
+            revisionsLeft--;
+            const brief = decomposition.briefs.find(b => b.agentId === agent.id);
+            effectiveContent = yield* rerunSpecialist(ctx, agent, effectiveContent, decision.feedback, runId, brief);
+            if (revisionsLeft > 0) {
+              decision = yield* awaitCheckpoint(runId, agent.id, agent.name, checkpointPhase, i + 1, specialists.length);
+            } else {
+              decision = { action: "continue" };
+            }
+          }
+        }
+
         outputs.push({
           agentId: agent.id,
           agentName: agent.name,
           role: agent.role,
-          content: fullContent,
+          content: effectiveContent,
           archetype: agent.archetype ?? undefined,
         });
 
@@ -1374,6 +1664,14 @@ export function createOrchestrator({
         content: r.fullContent,
         archetype: r.agent.archetype ?? undefined,
       }));
+
+      // ── Sprint 1 HITL: checkpoint before review (interactive mode, parallel) ──
+      if (ctx.executionMode === "interactive" && runId && lastAgent) {
+        const decision = yield* awaitCheckpoint(runId, lastAgent.id, lastAgent.name, "pre_review", results.length, results.length);
+        // Parallel path: revise is a future enhancement (Sprint 2)
+        // For now, only "continue" is meaningful; revise auto-falls through to review
+        void decision;
+      }
 
       yield* reviewAndSynthesize(
         ctx.message, ctx.history, outputs, ctx.conversationId,

@@ -23,6 +23,36 @@ export type WorkflowRunStatus =
   | "cancelled"
   | "abandoned";
 
+// ─── Sprint 1: HITL checkpoint types ────────────────────────────────────────
+
+export type CheckpointAction = "continue" | "revise";
+
+/**
+ * A checkpoint record stored in `workflow_runs.checkpoint` jsonb.
+ * Written by the orchestrator when executionMode is "interactive" and a
+ * specialist finishes. The orchestrator polls this column until the user
+ * resolves it via POST /api/checkpoint/[runId].
+ */
+export interface CheckpointRecord {
+  /** Which specialist just finished */
+  agentId: string;
+  agentName: string;
+  /** "post_specialist" = between specialists, "pre_review" = before review */
+  phase: "post_specialist" | "pre_review";
+  /** 1-based: which specialist just finished */
+  stepIndex: number;
+  /** Total specialists in this pipeline */
+  totalSteps: number;
+  /** When the checkpoint was written */
+  createdAt: string;
+  /** null while waiting, populated when user responds via POST /api/checkpoint */
+  decision: null | {
+    action: CheckpointAction;
+    feedback?: string;
+    decidedAt: string;
+  };
+}
+
 export type ExecutionMode = "auto" | "interactive";
 
 export type TriggerSource = "chat" | "schedule" | "webhook" | "email" | "slack";
@@ -75,7 +105,7 @@ export interface SpecialistOutput {
  */
 export type TaskStatusMap = Record<
   string,
-  "pending" | "running" | "done" | "skipped" | "cancelled"
+  "pending" | "running" | "done" | "skipped" | "cancelled" | "reviewing" | "approved"
 >;
 
 /** A full workflow run as returned by the module (camelCase, parsed from DB row). */
@@ -112,6 +142,9 @@ export interface WorkflowRun {
   reviewVerdict: ReviewVerdict | null;
   reviewFeedback: string | null;
 
+  /** HITL checkpoint — non-null when the run is paused for user decision */
+  checkpoint: CheckpointRecord | null;
+
   startedAt: Date;
   updatedAt: Date;
   endedAt: Date | null;
@@ -141,7 +174,7 @@ export interface SetBriefsInput {
 export interface SetTaskStatusInput {
   runId: string;
   agentId: string;
-  status: "pending" | "running" | "done" | "skipped" | "cancelled";
+  status: "pending" | "running" | "done" | "skipped" | "cancelled" | "reviewing" | "approved";
 }
 
 export interface AppendSpecialistOutputInput {
@@ -188,6 +221,18 @@ export interface FinalizeInput {
   status: "done" | "cancelled" | "abandoned";
 }
 
+// ─── Sprint 1: HITL checkpoint inputs ───────────────────────────────────────
+
+export interface SetCheckpointInput {
+  runId: string;
+  checkpoint: CheckpointRecord;
+}
+
+export interface SetRunStatusInput {
+  runId: string;
+  status: WorkflowRunStatus;
+}
+
 /**
  * The Layer 2 workflow module interface. The orchestrator calls these methods
  * fire-and-forget — non-blocking to keep SSE streaming fast.
@@ -207,6 +252,12 @@ export interface WorkflowModule {
   setReview(input: SetReviewInput): Promise<void>;
   setTitle(input: SetTitleInput): Promise<void>;
   finalize(input: FinalizeInput): Promise<void>;
+
+  // Sprint 1: HITL checkpoint methods
+  setCheckpoint(input: SetCheckpointInput): Promise<void>;
+  getCheckpoint(input: { runId: string }): Promise<CheckpointRecord | null>;
+  clearCheckpoint(input: { runId: string }): Promise<void>;
+  setRunStatus(input: SetRunStatusInput): Promise<void>;
 
   // Read
   getRunById(input: { userId: string; runId: string }): Promise<WorkflowRun | null>;

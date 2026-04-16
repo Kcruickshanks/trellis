@@ -1,5 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+
+// Sprint 1 HITL: checkpoint pauses can hold the SSE stream for up to 3 minutes
+// per specialist. Sequential pipelines with 2 specialists need headroom for
+// 2 checkpoints + specialist execution. Also needed pre-Sprint-1 for long
+// Researcher + Writer sequential pipelines that already approach 60s.
+export const maxDuration = 300; // seconds
+
 import {
   teamModule,
   conversationModule,

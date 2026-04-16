@@ -492,8 +492,8 @@ const DECOMPOSE_TASK_TOOL: Tool = {
             agentId: { type: "string" },
             agentName: { type: "string" },
             task: { type: "string", description: "Specific actionable instruction. Start with a verb." },
-            focus: { type: "string", description: "What to prioritize or emphasize." },
-            avoidance: { type: "string", description: "What NOT to do. Prevents role bleed." },
+            focus: { type: "string", description: "What to prioritize or emphasize. MUST include user format/length/style constraints." },
+            avoidance: { type: "string", description: "What NOT to do. Prevents role bleed AND enforces user constraints (length limits, format rules)." },
             relevantContext: { type: "string", description: "Key context from conversation relevant to THIS agent only. Omit if the message is self-contained." },
             downstreamNote: { type: "string", description: "For sequential pipelines: what the next specialist will use this output for." },
           },
@@ -764,8 +764,8 @@ const TEAM_LEAD_DECISION_TOOL: Tool = {
             agentId: { type: "string", description: "Exact agentId from the team roster — not the agent's name." },
             agentName: { type: "string" },
             task: { type: "string", description: "Specific actionable instruction. Start with a verb." },
-            focus: { type: "string", description: "What to prioritize or emphasize." },
-            avoidance: { type: "string", description: "What NOT to do. Prevents role bleed." },
+            focus: { type: "string", description: "What to prioritize or emphasize. MUST include user format/length/style constraints." },
+            avoidance: { type: "string", description: "What NOT to do. Prevents role bleed AND enforces user constraints (length limits, format rules)." },
             relevantContext: {
               type: "string",
               description:
@@ -879,8 +879,8 @@ CRITICAL: trigger phrases are HINTS about what a specialist has DONE before, not
 
 One brief per specialist who should run. Each brief MUST use the EXACT agentId from the roster above (NOT the agent's name).
 - task: starts with a verb ("Research...", "Write...", "Analyze...")
-- focus: what to prioritize or emphasize
-- avoidance: what NOT to do — prevents role bleed (researchers don't write content, writers don't re-research)
+- focus: what to prioritize or emphasize — MUST include any user format/length/style constraints (e.g. "keep to 25 lines", "use bullet points", "formal tone")
+- avoidance: what NOT to do — prevents role bleed (researchers don't write content, writers don't re-research) AND enforces user constraints (e.g. "do not exceed 25 lines")
 - relevantContext: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. OMIT if the message is self-contained.
 - downstreamNote: for sequential pipelines (Researcher → Writer), what the next specialist will use this output for
 

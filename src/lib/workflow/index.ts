@@ -11,6 +11,7 @@ import type {
   TaskStatusMap,
   ToolActivity,
   SourceUrl,
+  CheckpointRecord,
   CreateRunInput,
   SetBriefsInput,
   SetTaskStatusInput,
@@ -21,6 +22,8 @@ import type {
   MarkSpecialistDoneInput,
   SetReviewInput,
   FinalizeInput,
+  SetCheckpointInput,
+  SetRunStatusInput,
 } from "./types";
 
 interface WorkflowRunRow {
@@ -46,6 +49,7 @@ interface WorkflowRunRow {
   specialist_outputs: SpecialistOutput[] | null;
   review_verdict: string | null;
   review_feedback: string | null;
+  checkpoint?: CheckpointRecord | null;
   started_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -72,6 +76,7 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
     specialistOutputs: row.specialist_outputs ?? [],
     reviewVerdict: (row.review_verdict as ReviewVerdict | null) ?? null,
     reviewFeedback: row.review_feedback,
+    checkpoint: (row.checkpoint as CheckpointRecord | null) ?? null,
     startedAt: new Date(row.started_at),
     updatedAt: new Date(row.updated_at),
     endedAt: row.ended_at ? new Date(row.ended_at) : null,
@@ -281,17 +286,55 @@ export function createWorkflowModule(db: Database): WorkflowModule {
 
     async abandonStaleRunning({ olderThanMinutes }) {
       const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000).toISOString();
+      // Also finalize stale "held" runs (checkpoint never resolved)
       const { data, error } = await db
         .from("workflow_runs")
         .update({
           status: "abandoned",
           ended_at: new Date().toISOString(),
+          checkpoint: null,
         })
-        .eq("status", "running")
+        .in("status", ["running", "held"])
         .lt("updated_at", cutoff)
         .select("id");
       if (error) throw new Error(`[workflow] abandonStaleRunning failed: ${error.message}`);
       return (data ?? []).length;
+    },
+
+    // ── Sprint 1: HITL checkpoint methods ─────────────────────────────────
+
+    async setCheckpoint(input: SetCheckpointInput): Promise<void> {
+      const { error } = await db
+        .from("workflow_runs")
+        .update({ checkpoint: input.checkpoint as unknown as Record<string, unknown> })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setCheckpoint failed: ${error.message}`);
+    },
+
+    async getCheckpoint({ runId }): Promise<CheckpointRecord | null> {
+      const { data, error } = await db
+        .from("workflow_runs")
+        .select("checkpoint")
+        .eq("id", runId)
+        .single();
+      if (error) throw new Error(`[workflow] getCheckpoint failed: ${error.message}`);
+      return (data?.checkpoint as CheckpointRecord | null) ?? null;
+    },
+
+    async clearCheckpoint({ runId }): Promise<void> {
+      const { error } = await db
+        .from("workflow_runs")
+        .update({ checkpoint: null })
+        .eq("id", runId);
+      if (error) throw new Error(`[workflow] clearCheckpoint failed: ${error.message}`);
+    },
+
+    async setRunStatus(input: SetRunStatusInput): Promise<void> {
+      const { error } = await db
+        .from("workflow_runs")
+        .update({ status: input.status })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setRunStatus failed: ${error.message}`);
     },
   };
 }

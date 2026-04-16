@@ -37,11 +37,23 @@ const STATUS_CONFIG: Record<
     bg: "rgba(196, 93, 62, 0.1)",        // accent-energy/10
     text: "var(--color-accent-energy)",
   },
+  reviewing: {
+    label: "Reviewing",
+    bg: "rgba(212, 148, 58, 0.15)",      // accent-warm/15
+    text: "#D4943A",
+  },
+  approved: {
+    label: "Approved",
+    bg: "rgba(27, 67, 50, 0.12)",        // accent-primary/12
+    text: "var(--color-accent-primary)",
+    icon: "check",
+  },
 };
 
 function StatusBadge({ status }: { status: TaskStatus }) {
   const config = STATUS_CONFIG[status];
   const isRunning = status === "running";
+  const isReviewing = status === "reviewing";
 
   return (
     <span
@@ -59,7 +71,7 @@ function StatusBadge({ status }: { status: TaskStatus }) {
           />
         </svg>
       )}
-      {isRunning && (
+      {(isRunning || isReviewing) && (
         <span className="relative flex h-1.5 w-1.5">
           <span className="absolute inline-flex h-full w-full rounded-full opacity-60 animate-[task-pulse_2s_ease-in-out_infinite]" style={{ backgroundColor: config.text }} />
           <span className="relative inline-flex rounded-full h-1.5 w-1.5" style={{ backgroundColor: config.text }} />
@@ -77,11 +89,13 @@ function TaskBriefCard({
   status,
   index,
   hasSpecialistTab,
+  revisionInfo,
 }: {
   brief: TaskBriefInfo;
   status: TaskStatus;
   index: number;
   hasSpecialistTab: boolean;
+  revisionInfo?: { feedback: string; source: "team_lead" | "user"; revisionNumber: number };
 }) {
   const archetype = brief.archetype ? ARCHETYPES[brief.archetype] : null;
   const color = archetype?.color ?? "var(--color-accent-soft)";
@@ -165,6 +179,28 @@ function TaskBriefCard({
             <span className="font-medium">Focus:</span> {brief.focus}
           </p>
         )}
+
+        {/* Revision feedback badge */}
+        {revisionInfo && (
+          <div
+            className="mt-2 ml-[26px] rounded-lg px-2.5 py-2 text-xs"
+            style={{
+              background: "rgba(196, 93, 62, 0.08)",
+              border: "1px solid rgba(196, 93, 62, 0.15)",
+            }}
+          >
+            <div className="flex items-center gap-1.5 mb-1">
+              <span style={{ color: "#C45D3E", fontSize: "11px" }}>✎</span>
+              <span className="font-medium" style={{ color: "#C45D3E" }}>
+                {revisionInfo.source === "team_lead" ? "Team lead revision" : "Your revision"}
+                {revisionInfo.revisionNumber > 1 && ` (round ${revisionInfo.revisionNumber})`}
+              </span>
+            </div>
+            <p className="text-text-secondary leading-relaxed line-clamp-3">
+              {revisionInfo.feedback}
+            </p>
+          </div>
+        )}
       </div>
     </motion.div>
   );
@@ -207,6 +243,7 @@ export function TaskPanel({ briefs, taskStatuses }: TaskPanelProps) {
   const allSpecialistTabs = usePanelStore((s) => s.specialistTabs);
   const activeRunId = usePanelStore((s) => s.activeRunId);
   const skeletonMode = usePanelStore((s) => s.skeletonMode);
+  const revisionInfo = usePanelStore((s) => s.revisionInfo);
 
   // Skeleton-first workspace UX (commit 5): if we're in the skeleton phase
   // (between workspace_open and decomposition/workspace_close), show the
@@ -257,6 +294,7 @@ export function TaskPanel({ briefs, taskStatuses }: TaskPanelProps) {
               status={taskStatuses[brief.agentId] ?? "pending"}
               index={i}
               hasSpecialistTab={specialistIds.has(brief.agentId)}
+              revisionInfo={revisionInfo[brief.agentId]}
             />
           ))}
         </AnimatePresence>

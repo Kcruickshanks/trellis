@@ -1,0 +1,131 @@
+# Trellis — Build History
+
+Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints in its "Recent Changes" section; older entries live here.
+
+**Current: Phase 11, Sprint 1, Sprint 2 live in CLAUDE.md. Everything below is archive.**
+
+## Index
+
+- [Phase 1 — Skeleton + Design Tokens](#phase-1--skeleton--design-tokens)
+- [Phase 2 — Chat Shell](#phase-2--chat-shell)
+- [Phase 3 — First LLM Integration](#phase-3--first-llm-integration)
+- [Phase 4 — Hardcoded Team + Orchestrator](#phase-4--hardcoded-team--orchestrator)
+- [Phase 5 — Database + Persistence](#phase-5--database--persistence)
+- [Phase 6 — The Interview + Trading Cards](#phase-6--the-interview--trading-cards)
+- [Phase 6b — Onboarding + Team Lead + Review System](#phase-6b--onboarding--team-lead--review-system)
+- [Phase 7 — Memory + Sessions + Cross-Conversation Intelligence](#phase-7--memory--sessions--cross-conversation-intelligence)
+- [Phase 7b — Agent Tools + Archetype Interviews + Streaming Performance](#phase-7b--agent-tools--archetype-interviews--streaming-performance)
+- [Phase 7c — Research Quality + Routing Simplification](#phase-7c--research-quality--routing-simplification)
+- [Phase 8a — Memory Intelligence + Token Budgeting + Pre-check Telemetry](#phase-8a--memory-intelligence--token-budgeting--pre-check-telemetry)
+- [Phase 8b — UX Polish + Cost Reduction + Platform Identity](#phase-8b--ux-polish--cost-reduction--platform-identity)
+- [Phase 8c — Task Decomposition](#phase-8c--task-decomposition)
+- [Phase 9a — Authentication](#phase-9a--authentication)
+- [Phase 9b — Projects + Sidebar](#phase-9b--projects--sidebar)
+- [Phase 9c — UI Polish](#phase-9c--ui-polish)
+- [Phase 10a.1 — Workspace Panel Shell](#phase-10a1--workspace-panel-shell)
+- [Phase 10a.2 + 10c — Task Visibility + Specialist Tabs](#phase-10a2--10c--task-visibility--specialist-tabs)
+- [Phase 10 Sprint 1 — Foundation Fixes](#phase-10-sprint-1--foundation-fixes)
+- [Phase 10 Sprint 2 — Workflow Persistence + Project UX](#phase-10-sprint-2--workflow-persistence--project-ux)
+- [Chat Fixes + Retry Robustness (57f6b50)](#chat-fixes--retry-robustness-57f6b50)
+
+---
+
+## Phase 1 — Skeleton + Design Tokens
+
+Next.js + Greenhouse Minimal colors/fonts. ✅
+
+## Phase 2 — Chat Shell
+
+Chat UI with message list + input. ✅
+
+## Phase 3 — First LLM Integration
+
+Claude Sonnet streaming via SSE, markdown rendering. ✅
+
+## Phase 4 — Hardcoded Team + Orchestrator
+
+3 agents (Riley/Researcher, Morgan/Writer, Casey/Editor), Haiku intent routing (direct/single_agent/team), rich handoff envelopes, multi-bubble streaming. ✅
+
+## Phase 5 — Database + Persistence
+
+Supabase via JS client, teams/agents/conversations persist, anonymous identity, collapsible agent bubbles, conversation switcher. ✅
+
+## Phase 6 — The Interview + Trading Cards
+
+`agent-management` module with interview sessions, structured extraction via `[EXTRACT: {...}]` markers, 6 archetypes (Strategist, Engineer, Researcher, Communicator, Analyst, Creative), live card preview during interview, team roster page (`/team`) with trading card grid + agent detail panel. ✅
+
+## Phase 6b — Onboarding + Team Lead + Review System
+
+First-login detection → team lead interview (3 questions), Personal Context Profile (PCP) with 7 sections, team lead review + synthesis after every specialist workflow (approve/revise/ask_user), proactive gap detection with [CREATE_AGENT] button, structured agent fields (triggers, steps, gotchas), task-type-vs-domain routing, truncation detection, chat↔interview context passing. ✅
+
+## Phase 7 — Memory + Sessions + Cross-Conversation Intelligence
+
+Session system (server-side, 2hr timeout, token tracking), memory module (4 types: lessons, knowledge, habits, decisions), Voyage AI embeddings for semantic search, hybrid retrieval (semantic + keyword via RRF), memory injection into team lead prompts, inline memory detection during review, agent introduction system (`introduced` DB flag), team lead dispatch override (pre-check overrides router for contextual follow-ups), interview context passing from chat, specialist [CREATE_AGENT] guardrails, review step gets full conversation history + PCP, global tool use refactor (router/review/interview all use structured tool calls). ✅
+
+## Phase 7b — Agent Tools + Archetype Interviews + Streaming Performance
+
+Anthropic web search + web fetch (server tools, `allowed_callers: ["direct"]` required for Sonnet 4) for all agents, Exa neural search for Researchers only, task family branching in specialist interviews (researcher/writer/analyst/strategist), `task_family` stored on agents table, always-render-Markdown streaming with fade-in animation + blinking cursor, team lead self-introduction on first chat load, synthesis skip for single-agent approve, [SYSTEM: messages filtered from LLM history, parallel DB setup + fire-and-forget saves, memoized MessageBubble component, remark-gfm + @tailwindcss/typography for full Markdown quality. ✅
+
+## Phase 7c — Research Quality + Routing Simplification
+
+Archetype behavioral protocols (runtime-injected methodology rules per archetype, ~400 words for Researcher, ~200 words for others), research review backstop (review checks for source citations and tool use), centralized gap detection via router `missingRole` field (code-level guarantee, replaced 5 scattered prompt-based gap checks), pre-check switched to Haiku for faster direct responses, tool resolution bug fix (empty `tool_config` no longer overrides archetype defaults), sequential pipeline role scoping (downstream agents don't re-research; first agent gets task-scoping note), tool_activity UI transient (only latest shows, removed on stream end), agent intro messages include agent name/role/domain, synthesis step has no search tools (presents specialist work, doesn't re-research), loosened limits (MAX_TOOL_CONTINUATIONS 5→10, DEFAULT_MAX_TOKENS 4096→8192, web_search max_uses 5→10, web_fetch max_uses 3→8, Exa text 1500→3000 chars), terminal tool-use logging for debugging. ✅
+
+## Phase 8a — Memory Intelligence + Token Budgeting + Pre-check Telemetry
+
+Per-agent archetype-aware memory type filtering (`memory-selector.ts`: each archetype gets only the memory types relevant to its job), hard 800-token budget on memory injection (`buildMemoryBlock` in `prompt-assembler.ts`: lessons first, low-confidence capped at 5, budget is a parameter for test overrides), parallel embed + just-in-time per-agent memory retrieval (embedding starts in parallel with Haiku routing; each agent fetches its own filtered memories immediately before execution), pre-check telemetry via two session counters (`precheck_confirmed`/`precheck_overridden` on `sessions` table, atomically incremented via SQL function), 12 new tests covering archetype mappings, fallback behavior, agentId passthrough, and token budget enforcement. ✅
+
+## Phase 8b — UX Polish + Cost Reduction + Platform Identity
+
+Trellis platform awareness injected into all agent system prompts (specialists now answer "what is this tool?" correctly), interview "training data" language replaced with Exa-focused capability descriptions, team lead review status ("is reviewing...") removed (no ghost status when review leads to approve), pipeline synthesis replaced with brief 1-2 sentence closing (~95% cost reduction for approved Researcher→Writer tasks), rotating fun building phrases during agent finalization (12 contextual messages cycle every 2.5s), interview chat gets `streaming-content` fade-in animation matching chat behavior. ✅
+
+## Phase 8c — Task Decomposition
+
+Team lead decomposes requests into scoped task briefs via Haiku before dispatching specialists. Each specialist receives ONLY their brief (no raw message, no full history). Review compares output against the brief. Replaces Phase 7c pipeline scoping notes. "No promises" guardrail prevents team lead from hallucinating re-dispatch. Exa 30s timeout prevents agent execution hangs. Pipeline closing no longer re-decomposes the task. Silent `.catch(() => {})` replaced with console.warn logging (~30 instances). ChatPanel event handler fallback for unrecognized events. 19 new tests. ✅
+
+## Phase 9a — Authentication
+
+Supabase Auth (email/password with email confirmation) via `@supabase/ssr`. Cookie-based sessions replace anonymous ID headers. Next.js middleware protects routes (redirects to `/login`). Login page with Greenhouse Minimal design. Auth callback route for email confirmation. `getAuthenticatedUser()` helper replaces `X-Anonymous-Id` header extraction in all 12 API routes. `ensureUserByAuthId()` on user module bridges auth identity → app identity. `useAnonymousId` hook deleted. Sign-out button in chat header. Automatic Haiku fallback when Sonnet is overloaded (retry with primary model, then fall back). User-friendly error messages for API overload. ✅
+
+## Phase 9b — Projects + Sidebar
+
+Projects system (topic-based grouping for conversations/memories). `project` module with CRUD + `getOrCreateDefaultProject`. Collapsible sidebar (220px expanded, 56px icon rail) with project switcher, conversation list, team agent list, user area. Zustand workspace store persisted to localStorage. Soft memory scoping (+0.3 RRF boost for current project memories, cross-project still accessible). `ConversationSwitcher` retired. Chat and team pages wrapped in `SidebarLayout`. Interview stays full-screen. ✅
+
+## Phase 9c — UI Polish
+
+`sonner` toast notifications on key actions (delete, create, errors). Error boundaries (`error.tsx`) for chat, team, interview with Greenhouse Minimal design. Loading skeleton components for sidebar and team page. Design consistency: standardized focus rings (`/20` opacity), replaced hardcoded hex colors with design tokens (`bg-bg-elevated`, `bg-text-primary`, `bg-accent-soft/20`). ARIA labels on sidebar (`role="navigation"`, `aria-current`, `aria-expanded`). Page fade-in transitions (300ms). ✅
+
+## Phase 10a.1 — Workspace Panel Shell
+
+Three-column layout: Sidebar | Chat | WorkspacePanel. Collapsible right panel (280-900px, resizable via drag handle, default 360px). Panel state (open/closed, width, active tab) persisted via Zustand `panel-store`. Header shows active project name from workspace store. CSS transitions matching sidebar pattern. Panel only renders on `/chat` route. Toggle button in chat area top-right. Foundation for task visibility (10a.2+), document upload (10b), and specialist tabs (10c). ✅
+
+## Phase 10a.2 + 10c — Task Visibility + Specialist Tabs
+
+`decomposition` + `task_status` SSE events from the orchestrator populate a `TaskPanel` with archetype-colored brief cards. Specialist output streams exclusively to the workspace panel as `SpecialistTabContent` (no chat bubbles) with live Markdown, copy/export toolbar, and expandable source-transparency pills grouped by tool (web_search, web_fetch, Exa). `TabBar` with archetype indicators. Team lead review became a coach that guides users to review in the workspace rather than re-streaming specialist content. `agentMeta` on decomposition event carries archetype/role attribution. Shared `markdown-config.tsx` extracted from MessageBubble. ✅
+
+## Phase 10 Sprint 1 — Foundation Fixes
+
+Softened review research-quality check (judges content over citation format, `ToolCounts` tracked per-agent and threaded through all 3 dispatch paths). Fixed decomposition dark path — when Haiku returns null, both `handleTeam` and `handleSingleAgent` now synthesize minimal briefs and emit the `decomposition` SSE event so the workspace panel doesn't silently render empty while specialists run. `executionMode` (auto | interactive) wired client → server through `BodySchema` + ChatPanel POST + panel-store — Sprint 4 will add the countdown gate. Parallel path gained the missing `tool_call` chunk handler alongside tool-count tracking. ✅
+
+## Phase 10 Sprint 2 — Workflow Persistence + Project UX
+
+New `workflow_runs` table + `workflow` Layer 2 module with `createRun`, `setBriefs`, `setTaskStatus`, `appendSpecialistOutput`, `updateSpecialistContent`, `addToolActivity`, `addSourceUrl`, `markSpecialistDone`, `setReview`, `finalize`, `getRunById`, `getRunsByConversation`, `getLatestForConversation`, `abandonStaleRunning`. Orchestrator instrumented with per-dispatch run tracking; content updates debounced to ~2/sec/agent. New API routes `GET /api/workflows/[id]` and `GET /api/workflows/conversation/[id]`. Panel hydration on conversation load — `loadMessagesAndHydrateWorkflow` fetches runs and calls `hydrateFromRun(runs[0])`. `HydratableRun` shape + `activeRunId` in panel store. "View in workspace" pills replace specialist chat bubbles when a conversation has persisted runs. Project-switch clears the panel. ✅
+
+## Chat Fixes + Retry Robustness (57f6b50)
+
+Six compound fixes squashed.
+
+**(a) Project routing stale closure** — `handleSend` now reads `useWorkspaceStore.getState().activeProjectId` at send time (same pattern as `executionMode`); the `projectId` prop was dropped from `ChatPanel`/`chat/page.tsx`.
+
+**(b) Workflow pill linkage** — new `messages.workflow_run_id` column + optional backfill migration, specialist save sites stamp it, `MessageBubble.handlePillClick` fetches the specific run via `/api/workflows/[id]` and calls `hydrateFromRun`.
+
+**(c) Per-run serialized workflow write queue** — `wfSafe(runId, fn)` with a `Map<string, Promise<void>>` chain per run prevents JSONB read-modify-write races on `workflow_runs.specialist_outputs` that were silently dropping specialists in multi-agent dispatches.
+
+**(d) Mid-stream retry guard narrowed** from `yieldedContent` to `yieldedText` — non-text yields (`server_tool_start`, `tool_call`, `source_url`) can now retry through the fallback chain even after they've been emitted.
+
+**(e) Broadened `isTransientError`** helper covers overloaded, rate limit (429), 5xx, and network errors (ECONNRESET/ETIMEDOUT/socket hang up/fetch failed/aborted) — used by both `executeAgent` and `streamAgent`.
+
+**(f) Degraded-graceful exit** — when a transient error hits mid-stream AFTER text has been committed, `streamAgent` yields `truncated` and returns cleanly instead of hard-throwing, so the caller's existing truncated-handling path preserves partial content.
+
+**(g) Team Lead brief closing rewired** through `assembleSynthesisHandoff(briefMode=true)` — previously the closing had a stale "visible in chat bubbles above" prompt and zero context, causing "I don't see any specialist work" hallucinations; now it receives real outputs + history + 1-2 sentence cap.
+
+Tests: 226 → 254. ✅

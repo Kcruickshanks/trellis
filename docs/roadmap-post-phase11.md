@@ -1,0 +1,137 @@
+# Post-Phase 11 Roadmap
+
+Sequenced by **tester-value-per-ship**, not calendar math. Build time is not the constraint (Claude Code implements; Kyle's active tester cohort is ~3 people). The ordering question is "which ship generates the most real-work capability so testers produce usable feedback next."
+
+Each sprint ships as one worktree + one squash commit.
+
+## The Sequence
+
+| Order | Sprint | What ships | What it unlocks | Unlock |
+|---|---|---|---|---|
+| 1 | **Sprint M — Memory Upgrade** | 5-piece package: A-MEM enrichment, Mem0 reconciliation, per-agent attribution, reflection/consolidation, PCP self-evolution + Memory tab. | Memory feels like real learning. Agents consolidate feedback into generalized rules. PCP evolves. Each agent has a visible notebook. The core product promise becomes real, not aspirational. | 🔥🔥🔥 |
+| 2 | **Sprint M.5 — Cost Governance** | Per-user-per-day cost rollup, workflow/dispatch limits per pricing tier, pre-dispatch budget checks with friendly warnings. Consumes Sprint M's cost telemetry hooks. | Safe to run Sonnet-heavy memory operations without runaway costs. Invisible to testers; protects Kyle. Resolves Known Gap #4. | 🔥 |
+| 3 | **Sprint 3 — Project-as-Homepage** | New `/project/[id]` homepage. Sidebar reshape (projects top-level, chats nested). Project interview captures `context_brief` at creation. Silent per-project context injection into agent prompts. Workspace panel lives at project level. | Projects become real workspaces. Testers organize ongoing work. Integrations (Drive, runtime) have a project surface to land on. Agents adapt contextually without user-visible roster sprawl. | 🔥🔥 |
+| 4 | **Sprint 4 — Tool Registry Refactor** | `tools` module becomes pluggable registry with adapter interface. Built-in tools (web_search, Exa) wrapped as adapters. Permission grant table + scope checking primitives. | Foundation for Sprints 5–7. Invisible to testers; required for everything that follows. Adding a new tool = one adapter file. | 🔥 |
+| 5 | **Sprint 5 — Runtime + Data Upload** | Vercel Sandbox adapter. File upload UI per project (Vercel Blob). `run_code` + file ops as tools. Artifact storage + chart/HTML rendering in specialist tabs. | Biggest capability leap on the roadmap. "Can I analyze my data here?" → yes. First "Trellis made me something" moment. | 🔥🔥🔥 |
+| 6 | **Sprint 6 — Google Drive (Read-Only)** | Drive adapter with OAuth. Per-project folder scoping. Read-only scope. | "Does it know my stuff?" → yes. First real integration. Proves the adapter model on a well-understood service. | 🔥🔥🔥 |
+| 7 | **Sprint 7 — Write Scopes + More Integrations** | Drive write with diff preview. Notion, Slack, Gmail adapters. Project permission settings page. Scope elevation flows. | Full collaboration loop. Trellis does actual work across the user's real apps. | 🔥🔥🔥 |
+| 8 | **Sprint BM-Core — Brainstorm Mode MVP** | Pre-brief clarifying questions as always-on gate, Team-Lead-reviews-then-user-edits ownership, inline editing in the existing workspace panel, edit-as-signal feeding Sprint M memory, mode toggle + contextual suggestion. No node graph — builds on the workspace panel Sprint 3–7 left behind. | Polishes real work (which now exists). Pre-brief catches misaligned requests against substantive tasks. Inline edits operate on real outputs (code, data, Drive docs, prose). Edit-as-signal harvests lessons from real work, not toy drafts. Resolves "Related UX vision" gap. | 🔥🔥 |
+| 9 | **Sprint BM-Graph — Live Task Web UI** (conditional) | Interactive node graph replacing horizontal lineup. Content-type-polymorphic drawer. Evolution of Execution Theater. **Ships only on a gating trigger — see below.** | Differentiated demo asset; conditional on evidence it drives retention, not just screenshots. | ❓ |
+
+**Mid-Stream Interrupt** (this roadmap's original Sprint 2) is **removed**. Sprint 1 HITL checkpoints + BM-Core's review-then-edit flow cover the underlying need (user control over specialist work) more cleanly than pausing a stream. Mid-stream state preservation added complexity without proportional user value once the checkpoint-then-edit model existed.
+
+**Dogfooding exception**: BM-Core can slot earlier than position 8 if Kyle wants Brainstorm Mode as his own dogfooding surface during integration sprints (Sprint 5/6/7). The default ordering is late specifically to maximize tester-signal quality — pre-brief questions and inline editing are more valuable once real work exists to brief and edit. But if Kyle's own use of the product benefits from BM-Core earlier, the dependencies allow it to land any time after Sprint M (Piece 5 is the only hard prerequisite). Decide per-build; don't treat position 8 as immovable.
+
+## Key Architectural Decisions
+
+### No project-scoped specialists (silent context injection instead)
+
+Kyle's sister flagged that managing per-project agents would be too cumbersome. Instead of `agents.project_id` and visible duplicate specialists, projects capture context via a lightweight interview. At dispatch time, each agent's system prompt silently gets the active project's `context_brief` injected. Casey becomes a social-media writer in the Social Media project and a blog writer in the Content Marketing project — but to the user, it's always just Casey. One team, adapting contextually.
+
+### Unified tool registry (MCP-aligned)
+
+Three adapter types behind one interface: built-in (web_search, Exa), integrations (Drive, Notion, Slack), and runtime (Vercel Sandbox). All share `listTools()`, `executeTool()`, `listScopes()`. Adding a new integration = one file in `src/lib/tools/integrations/`. No Layer 2 cross-imports.
+
+### Scoped trust permission model
+
+Tools declare scopes (e.g., `drive.read`, `sandbox.execute`). Users grant scopes at three granularities: per-resource ("this Drive folder"), per-scope ("auto-approve reads"), or per-call ("ask every time"). Kyle's "just give it access to cleaned folders and let it go" flow: connect Drive → pick folders → auto-approve reads within those folders → writes still ask.
+
+### Sonnet for high-stakes memory operations
+
+Enrichment (keywords/tags) uses Haiku — low stakes. Reconciliation (ADD/UPDATE/DELETE/NOOP) and consolidation (turn raw memories into generalized rules) use Sonnet — judgment quality matters more than the cost delta. All models are env-var swappable.
+
+### Cost governance is a distinct sprint
+
+Sprint M.5 consumes Sprint M's telemetry hooks to build workflow limits, per-tier dispatch caps, and budget warnings. Scheduled before runtime (Sprint 5) where per-user costs start mattering more. Memory sprint adds telemetry infrastructure; cost governance adds enforcement.
+
+### Brainstorm Mode replaces Interactive mode (BM-Core)
+
+Sprint 1's pause-between-specialists pattern becomes the default behavior **inside** Brainstorm, not a separate mode of its own. `executionMode` collapses from `auto | interactive` to `auto | brainstorm`. Trade-off: two user-facing modes is easier to communicate to non-technical users than three. Simpler surface, same power.
+
+### Pre-brief clarifying questions as always-on gate (BM-Core)
+
+Before dispatching specialists, the Team Lead drafts briefs and asks the user 1–2 focused questions whose answers would most sharpen them. Only then dispatches. Replaces today's optional "when to ask for clarification" prompt section in Brainstorm mode. Trade-off: adds friction upfront but eliminates the friction of "wait, that's not what I meant" after 45 seconds of specialist work. Upfront alignment > post-hoc revision.
+
+### Review-then-edit ownership handoff (BM-Core)
+
+Team Lead reviews the output FIRST, then the user edits. No concurrent editing during specialist streaming. Trade-off: locks the collaboration model cleanly — AI-owned during streaming and review, user-owned after. Kills an entire class of conflict problems (what does review see, what's canonical, what's memory-extracted). Maps to how humans collaborate with draft-producing colleagues. Review's memory-extraction logic stays grounded in the AI-owned version; user edits become a separate signal.
+
+### Inline editing in the workspace panel post-review (BM-Core)
+
+Notion-style editing directly in the existing workspace panel. `updateSpecialistContent` at `src/lib/workflow/index.ts:181-187` + jsonb `specialist_outputs` column already exist; BM-Core adds a PATCH API route and the editor UI. **Content-type support is whatever the workspace panel already renders by Sprint 7** — text baseline, plus any code/artifact/Drive-excerpt rendering Sprints 5/6 shipped. BM-Core makes what's rendered editable, rather than building a new rendering system. The workspace panel becomes polymorphic naturally via the integration sprints; BM-Core inherits that polymorphism.
+
+### Edit-as-signal for memory (BM-Core)
+
+After the user finishes editing post-review, diff the post-review version against the user-final version. Haiku batched pass (session end or cron): "user accepted X but changed Y→Z, what's the lesson?" Two extraction paths:
+- **User-preference** → PCP proposal via Sprint M Piece 5's `pending_review` flow, or lesson memory ("this user tightens paragraphs").
+- **Agent-level** → habit memory ("Morgan's drafts run long, trim before handoff").
+
+Piggybacks entirely on Sprint M plumbing (Piece 2 reconciler, Piece 5 proposal flow, Piece 1 enricher) — no new infrastructure, just a new extraction prompt + input source. **Content-type aware from day one**: extraction prompt takes content type in its input envelope (prose edits ≠ code edits ≠ chart regenerations). Originally sketched as "Sprint M Piece 7"; moved to BM-Core because BM-Core is the only consumer and the inline editor is the diff source.
+
+### Mode discovery: toggle + contextual suggestion (BM-Core)
+
+Toggle in workspace panel header (evolution of Sprint 1's Auto/Review toggle). Contextual suggestion: on vague or multi-directional first messages, Team Lead proactively offers *"This feels like something we should work on together — want to switch to Brainstorm mode?"* Mode selection becomes a relationship moment, not a settings panel.
+
+### Sprint BM-Graph — Conditional Sprint
+
+Brainstorm Mode's Live Task Web UI reworks the horizontal lineup into an interactive node graph. Agents = nodes, dependencies = edges. Node states: `queued / briefing / working / needs-you / done / user-edited`. Questions pulse on nodes (non-blocking). Clicking opens a side drawer (not a popup — popups fight text editing) via a content-type adapter interface. Auto-fit by default. Explicitly the evolution of Execution Theater planned in Phase 7b — vine-like connection animations, glow pulses, completion blooms — leveled up into genuine graph interaction.
+
+**Greenlight requires ONE of:**
+- **Engagement evidence** from BM-Core: >50% of Brainstorm-mode-eligible requests route through Brainstorm for ≥2 consecutive weeks across ≥5 active users, with measurable quality lift (edit density decreasing, or user-reported satisfaction higher). Thresholds are first-pass and should be revisited when approaching the decision.
+- **Marketing moment**: launch, funding announcement, or conference where a shareable 20-second demo beats marketing copy.
+
+**Trade-offs (why conditional, not committed):**
+- **Demo-shareable ≠ daily-useful.** Linear/Figma won on UX quality (clarity, speed, craft), not visual novelty. A live node graph risks three failure modes: cluttered on complex tasks, laggy under streaming, gimmicky on simple ones (animating a graph for a request that routes to direct will feel silly). Some of the most-screenshotted AI products have mediocre week-4 retention.
+- **Differentiation vs. table stakes.** Building BM-Graph speculatively without engagement evidence or a marketing trigger is the classic startup failure pattern — the cool feature that doesn't drive retention. Routing time to BM-Graph instead of integrations (Drive, runtime) would delay Trellis's "can a consultant do a full Tuesday here" threshold.
+
+**Node drawer uses content-type adapter pattern** (when greenlit). Mirrors Sprint 4 Tool Registry so the product has one interface pattern, not many. Adapters include: `markdown` (from BM-Core), `code` (from Sprint 5 runtime), `chart/artifact` (Sprint 5), `html` (Sprint 5), `drive_excerpt` (Sprint 6 if needed). Each adapter renders + edits its content type; the graph itself stays uniform across task types.
+
+### React Flow deferral revisited (conditional)
+
+Original decision at `docs/design-decisions.md` under `[ui/workspace]`: *"No React Flow yet — Flexbox lineup sufficient until genuine graph editing is needed."*
+
+Addendum: **revisit when BM-Graph is greenlit.** BM-Graph IS genuine graph editing — the deferral condition fires IF AND WHEN BM-Graph meets its gating criteria. BM-Core does NOT use React Flow; it inline-edits within the existing workspace panel. Original decision preserved in `design-decisions.md`.
+
+## Dependencies
+
+```
+Sprint M (Memory) ──→ Sprint M.5 (Cost Gov) ──→ Sprint 3 (Projects)
+                                                         │
+                                                    Sprint 4 (Tool Registry)
+                                                         │
+                                                    Sprint 5 (Runtime)
+                                                         │
+                                                    Sprint 6 (Drive read-only)
+                                                         │
+                                                    Sprint 7 (Write + integrations)
+                                                         │
+                                                    Sprint BM-Core (Brainstorm MVP)
+                                                         │
+                                                [ engagement evidence OR marketing moment ]
+                                                         │
+                                                    Sprint BM-Graph (conditional)
+```
+
+BM-Core's only hard prerequisite is Sprint M Piece 5 (`pending_review` PCP proposal flow). Everything between Sprint M and BM-Core is soft ordering — optimizing for tester-value-per-ship, not blocking dependency.
+
+## Detailed Plans
+
+- **Sprint M (Memory Upgrade)**: Fully planned at `docs/sprint-m-memory-upgrade.md`. 5 database migrations, 3 new memory module files (enricher, reconciler, consolidator), PCP self-evolution, Memory tab in workspace panel. 30+ new tests.
+- **All other sprints**: Design-level descriptions only (this doc). Each gets its own detailed plan when it's next in the queue. BM-Core and BM-Graph both get detailed plans when their slot arrives; BM-Graph's plan is deferred until greenlight criteria are met.
+
+## Known Gaps Still Open
+
+- **Known Gap #2 (Researcher architecture)** — resolved by silent project context injection in Sprint 3.
+- **Known Gap #3 (PCP evolution)** — resolved by Sprint M, Piece 5.
+- **Known Gap #4 (Token budget enforcement)** — resolved by Sprint M.5.
+- **Known Gap #5 (Conversation summarization)** — not yet scheduled. Could slot between any sprints as a smaller effort.
+- **Side-by-side editor vision** (CLAUDE.md "Related UX vision") — resolved by Sprint BM-Core.
+
+## Open Questions (capture, don't resolve)
+
+- **Mobile story for Brainstorm Mode.** Desktop-only baseline; mobile gets casual chat/review flow. Revisit when BM-Core is scoped in detail.
+- **Upper bound on pre-brief questions.** First pass is 1–2. Should this scale with request complexity, or stay capped?
+- **BM-Core ↔ Sprint 1 HITL interaction.** Does BM-Core's review-then-edit flow supersede, extend, or coexist with Sprint 1's per-specialist checkpoints? Likely supersedes (HITL becomes Auto-mode-only), but confirm when BM-Core is scoped.
+- **BM-Graph gating thresholds.** The ">50% routing / 2 weeks / 5 users" figures are first-pass. Revisit when approaching the greenlight decision — we'll know more about what "good engagement" looks like after BM-Core ships.
+- **Content-type adapters at BM-Core time.** Does BM-Core take a first pass at a `code` or `drive_excerpt` adapter if Sprints 5/6 already shipped by then, or does it stay text-only and adapters are a follow-up? Baseline assumption: inherit whatever the workspace panel renders — no new adapter framework in BM-Core. Revisit at implementation.
+- **Dogfooding path.** Does Kyle want BM-Core earlier for personal validation during integration work? If yes, at what slot (right after Sprint M? After Sprint 5?). Default recommendation is position 8 for tester signal; earlier placement is legitimate for personal-use validation.

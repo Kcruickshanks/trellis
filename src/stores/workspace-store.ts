@@ -10,11 +10,13 @@ interface WorkspaceState {
   sidebarExpanded: boolean;
   sidebarSections: { chats: boolean; team: boolean };
   teamVersion: number;
+  onboardingDismissed: boolean;
   setActiveProject: (id: string, name?: string) => void;
   setDefaultProjectId: (id: string) => void;
   toggleSidebar: () => void;
   toggleSection: (section: "chats" | "team") => void;
   bumpTeamVersion: () => void;
+  dismissOnboarding: () => void;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>()(
@@ -26,6 +28,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       sidebarExpanded: true,
       sidebarSections: { chats: true, team: true },
       teamVersion: 0,
+      onboardingDismissed: false,
 
       setActiveProject: (id, name) =>
         set(name ? { activeProjectId: id, activeProjectName: name } : { activeProjectId: id }),
@@ -42,6 +45,8 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             [section]: !state.sidebarSections[section],
           },
         })),
+
+      dismissOnboarding: () => set({ onboardingDismissed: true }),
     }),
     {
       name: "trellis-workspace",

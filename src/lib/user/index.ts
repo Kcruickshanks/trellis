@@ -92,5 +92,29 @@ export function createUserModule(db: Database): UserModule {
     return { id: existing.id };
   }
 
-  return { ensureUser, ensureUserByAuthId, linkAuthToAnonymous };
+  async function setDisplayName(userId: string, name: string): Promise<void> {
+    const { error } = await db
+      .from("users")
+      .update({ display_name: name })
+      .eq("id", userId);
+
+    if (error) {
+      throw new Error(`Failed to set display name: ${error.message}`);
+    }
+  }
+
+  async function getDisplayName(userId: string): Promise<string | null> {
+    const { data, error } = await db
+      .from("users")
+      .select("display_name")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to get display name: ${error.message}`);
+    }
+    return (data?.display_name as string) ?? null;
+  }
+
+  return { ensureUser, ensureUserByAuthId, linkAuthToAnonymous, setDisplayName, getDisplayName };
 }

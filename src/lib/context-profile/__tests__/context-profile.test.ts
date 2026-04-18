@@ -61,7 +61,7 @@ describe('context-profile module', () => {
       expect(upsert).toHaveBeenCalledOnce();
 
       const [rows, options] = upsert.mock.calls[0] as [Array<{ section_key: string; user_id: string }>, unknown];
-      expect(rows).toHaveLength(10);
+      expect(rows).toHaveLength(ALL_SECTION_KEYS.length);
       expect(rows.map((r) => r.section_key).sort()).toEqual([...ALL_SECTION_KEYS].sort());
       expect(rows.every((r) => r.user_id === 'user-1')).toBe(true);
       expect(options).toMatchObject({ onConflict: 'user_id,section_key', ignoreDuplicates: true });

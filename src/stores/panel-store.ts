@@ -63,6 +63,9 @@ export interface HydratableRun {
   taskStatuses: Record<string, TaskStatus>;
   /** Optional AI-generated or user-edited title for this run. */
   title?: string | null;
+  /** Terminal run state — used by hydrate to clear a stale CheckpointBar
+   *  that belongs to an older run the user is navigating back to. */
+  status?: RunSummaryStatus | "held" | "awaiting_gap";
   specialistOutputs: Array<{
     agentId: string;
     agentName: string;
@@ -136,9 +139,20 @@ interface PanelState {
    *   2. The user opens a conversation and we hydrate from the latest run.
    *   3. The user clicks a "View in workspace" pill on an older message.
    * Used by the chat bubble pill renderer to know which message corresponds
-   * to the run currently in the panel.
+   * to the run currently in the panel. NOT used for prompt context injection
+   * (see `pinnedForNextSend`).
    */
   activeRunId: string | null;
+  /**
+   * The run that should be sent to the server as workspace context on the
+   * NEXT user send — and only that one. Cleared by `handleSend` immediately
+   * after snapshotting it into the POST body. Set by pill clicks and the
+   * initial conversation hydrate so one follow-up ("make it shorter") gets
+   * context, but subsequent casual messages on the same conversation do
+   * NOT — fixes the team-lead hallucination bug where old specialist
+   * output leaked into every prompt.
+   */
+  pinnedForNextSend: string | null;
   /**
    * Ordered list of runs in the current conversation (newest-LAST in the
    * array — the RunHistoryStrip reverses this for right-aligned display).
@@ -163,15 +177,15 @@ interface PanelState {
   } | null;
 
   /**
-   * Sprint 1 HITL: per-agent revision info (keyed by agentId).
-   * Shows what was requested, who requested it, and which revision round.
-   * Transient — cleared on new run, not persisted.
+   * Sprint 1 HITL: per-run-per-agent revision info. Keyed by `runId` → `agentId`
+   * so an old run's feedback doesn't bleed onto a new run that happens to
+   * dispatch the same specialist. Transient — reset on new run, not persisted.
    */
-  revisionInfo: Record<string, {
+  revisionInfo: Record<string, Record<string, {
     feedback: string;
     source: "team_lead" | "user";
     revisionNumber: number;
-  }>;
+  }>>;
 
   openPanel: () => void;
   closePanel: () => void;
@@ -183,6 +197,8 @@ interface PanelState {
   setTaskStatus: (agentId: string, status: TaskStatus) => void;
   clearTasks: () => void;
   setActiveRunId: (runId: string | null) => void;
+  /** Set (or clear) the pinned-for-next-send run. Clears after one send. */
+  setPinnedForNextSend: (runId: string | null) => void;
   /**
    * Sprint 2: rebuild the panel from a saved workflow run.
    *
@@ -253,8 +269,8 @@ interface PanelState {
    * stagger in.
    */
   exitSkeletonIntoRealRun: (runId: string) => void;
-  /** Sprint 1 HITL: track revision feedback on a task card */
-  setRevisionInfo: (agentId: string, info: { feedback: string; source: "team_lead" | "user"; revisionNumber: number }) => void;
+  /** Sprint 1 HITL: track revision feedback on a task card (scoped to its run) */
+  setRevisionInfo: (runId: string, agentId: string, info: { feedback: string; source: "team_lead" | "user"; revisionNumber: number }) => void;
   /** Sprint 1 HITL: set the active checkpoint (renders CheckpointBar) */
   setCheckpoint: (info: PanelState["checkpoint"]) => void;
   /** Sprint 1 HITL: clear checkpoint (user decided or timeout) */
@@ -277,6 +293,7 @@ export const usePanelStore = create<PanelState>()(
       specialistTabs: [],
       activeSpecialistTab: null,
       activeRunId: null,
+      pinnedForNextSend: null,
       runHistory: [],
       skeletonMode: false,
       skeletonUserMessage: "",
@@ -309,6 +326,7 @@ export const usePanelStore = create<PanelState>()(
           runHistory: [],
         }),
       setActiveRunId: (runId) => set({ activeRunId: runId }),
+      setPinnedForNextSend: (runId) => set({ pinnedForNextSend: runId }),
       hydrateFromRun: (run) =>
         set((state) => {
           // MERGE semantics: replace any existing tabs for THIS runId, but keep
@@ -327,6 +345,39 @@ export const usePanelStore = create<PanelState>()(
             toolActivities: o.toolActivities,
             sourceUrls: o.sourceUrls,
           }));
+
+          // Sync the matching RunSummary's status so pills stop pulsing after
+          // a completed run's data arrives via pill click.
+          let runHistory = state.runHistory;
+          if (run.status) {
+            const idx = runHistory.findIndex((r) => r.id === run.id);
+            if (idx !== -1) {
+              const normalized: RunSummaryStatus =
+                run.status === "done" || run.status === "cancelled" || run.status === "abandoned"
+                  ? run.status
+                  : "running";
+              if (runHistory[idx].status !== normalized) {
+                const copy = [...runHistory];
+                copy[idx] = { ...copy[idx], status: normalized };
+                runHistory = copy;
+              }
+            }
+          }
+
+          // Defensive: if we're hydrating a run that is NOT held, any
+          // CheckpointBar whose runId matches this hydrated run is stale —
+          // clear it. Leaves unrelated live checkpoints (for a different run)
+          // untouched so users can still resolve them.
+          let checkpoint = state.checkpoint;
+          if (
+            checkpoint &&
+            checkpoint.runId === run.id &&
+            run.status !== "held" &&
+            run.status !== undefined
+          ) {
+            checkpoint = null;
+          }
+
           return {
             activeRunId: run.id,
             briefs: run.briefs,
@@ -338,6 +389,8 @@ export const usePanelStore = create<PanelState>()(
             // Defensive: hydrating a real run always exits skeleton mode.
             skeletonMode: false,
             skeletonUserMessage: "",
+            runHistory,
+            checkpoint,
           };
         }),
 
@@ -443,11 +496,18 @@ export const usePanelStore = create<PanelState>()(
           activeRunId: runId,
           skeletonMode: false,
           skeletonUserMessage: "",
+          // Do NOT reset `revisionInfo` — it's composite-keyed by (runId,
+          // agentId), so old runs' feedback stays under their own keys. If
+          // we cleared it here, hydrating run A after run B started would
+          // wipe A's feedback display.
         }),
       // Sprint 1 HITL
-      setRevisionInfo: (agentId, info) =>
+      setRevisionInfo: (runId, agentId, info) =>
         set((state) => ({
-          revisionInfo: { ...state.revisionInfo, [agentId]: info },
+          revisionInfo: {
+            ...state.revisionInfo,
+            [runId]: { ...(state.revisionInfo[runId] ?? {}), [agentId]: info },
+          },
         })),
       setCheckpoint: (info) => set({ checkpoint: info }),
       clearCheckpoint: () => set({ checkpoint: null }),

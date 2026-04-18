@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { agentManagementModule, contextProfileModule } from "@/lib/modules";
+import { agentManagementModule, contextProfileModule, workflowModule } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import type { SectionKey } from "@/lib/context-profile/types";
 
@@ -12,6 +12,13 @@ const VALID_SECTION_KEYS = new Set<string>([
   "current_projects",
   "domain_knowledge",
   "decision_log",
+  "operating_rhythms",
+  "dependencies",
+  "friction_points",
+  "quality_standards",
+  "delegation_boundaries",
+  "mental_models",
+  "tools_and_systems",
 ]);
 
 const BodySchema = z.object({
@@ -38,11 +45,25 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Session not found" }, { status: 403 });
   }
 
+  // Fetch PCP sections for the specialist interview (adaptive questions based on user's domain)
+  // This stays in the API route (adapter layer) to preserve Layer 2 module isolation.
+  let pcpSections: Array<{ sectionKey: string; content: string }> | undefined;
+  if (interviewSession.sessionType !== "team_lead") {
+    try {
+      const sections = await contextProfileModule.getAllSections(user.id);
+      pcpSections = sections
+        .filter((s) => s.content.trim().length > 0)
+        .map((s) => ({ sectionKey: s.sectionKey, content: s.content }));
+    } catch (err) {
+      console.warn("PCP sections fetch failed (non-fatal):", err instanceof Error ? err.message : err);
+    }
+  }
+
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        for await (const event of agentManagementModule.sendInterviewMessage(sessionId, message)) {
+        for await (const event of agentManagementModule.sendInterviewMessage(sessionId, message, { pcpSections })) {
           if (event.type === "context_section_update") {
             // The agentManagement module cannot call contextProfile directly (Layer 2 isolation).
             // The API route handles the cross-module call here.
@@ -67,6 +88,42 @@ export async function POST(req: NextRequest) {
           } else {
             const payload = JSON.stringify(event);
             controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+
+            // Bug 7 auto-resume: when a new agent is finalized, check whether
+            // any workflow run was blocked waiting for this archetype. If so,
+            // emit an additional event the chat page will use to trigger the
+            // ResumeBanner on return. Non-fatal: lookup failure just means no
+            // auto-resume (user can still retrigger the task manually).
+            if (event.type === "finalized" && event.agent?.archetype) {
+              const rawArchetype = event.agent.archetype;
+              // Normalize before lookup. findPendingGapRuns now normalizes
+              // internally too, but we track the raw→normalized transform
+              // in telemetry so a future mismatch is visible at this layer.
+              const normalizedArchetype = rawArchetype.trim().toLowerCase();
+              try {
+                const pendingRuns = await workflowModule.findPendingGapRuns({
+                  userId: user.id,
+                  archetype: normalizedArchetype,
+                });
+                const resumeCandidate = pendingRuns.find((r) => r.conversationId !== null) ?? pendingRuns[0];
+                if (resumeCandidate) {
+                  const resumePayload = JSON.stringify({
+                    type: "resume_available",
+                    runId: resumeCandidate.id,
+                    conversationId: resumeCandidate.conversationId,
+                  });
+                  controller.enqueue(encoder.encode(`data: ${resumePayload}\n\n`));
+                }
+                // Auto-resume chain telemetry. Grep Vercel logs for
+                // "[interview] finalized:" to see if the chain works end-to-end.
+                // If pendingRuns=0 when you expect one, the gap-block create
+                // never persisted (check migration 20260416_008) or the
+                // archetype mismatched.
+                console.log(`[interview] finalized: archetype=${rawArchetype}→${normalizedArchetype} pendingRuns=${pendingRuns.length} resumeEmitted=${!!resumeCandidate} runId=${resumeCandidate?.id ?? "none"}`);
+              } catch (err) {
+                console.warn('[interview] pending-gap lookup failed (non-critical):', err instanceof Error ? err.message : err);
+              }
+            }
           }
         }
       } catch (error) {

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { createAuthBrowserClient } from "@/lib/supabase/client";
 
 interface UserAreaProps {
@@ -11,12 +12,24 @@ interface UserAreaProps {
 export function UserArea({ collapsed }: UserAreaProps) {
   const router = useRouter();
   const [email, setEmail] = useState<string | null>(null);
+  const [realName, setRealName] = useState<string | null>(null);
 
   useEffect(() => {
     async function loadUser() {
       const supabase = createAuthBrowserClient();
       const { data } = await supabase.auth.getUser();
       setEmail(data.user?.email ?? null);
+
+      // Fetch display_name from the users table
+      if (data.user) {
+        try {
+          const res = await fetch("/api/user/profile");
+          if (res.ok) {
+            const profile = await res.json() as { displayName?: string };
+            if (profile.displayName) setRealName(profile.displayName);
+          }
+        } catch { /* fall back to email */ }
+      }
     }
     loadUser();
   }, []);
@@ -27,13 +40,15 @@ export function UserArea({ collapsed }: UserAreaProps) {
     router.push("/login");
   }
 
-  const initials = email
-    ? email.split("@")[0].slice(0, 2).toUpperCase()
-    : "??";
+  const initials = realName
+    ? realName.slice(0, 2).toUpperCase()
+    : email
+      ? email.split("@")[0].slice(0, 2).toUpperCase()
+      : "??";
 
-  const displayName = email
+  const displayName = realName ?? (email
     ? email.split("@")[0]
-    : "User";
+    : "User");
 
   if (collapsed) {
     return (
@@ -56,13 +71,23 @@ export function UserArea({ collapsed }: UserAreaProps) {
         <div className="text-xs font-medium text-text-primary truncate">
           {displayName}
         </div>
-        <button
-          onClick={handleSignOut}
-          className="text-[10px] text-text-secondary hover:text-text-primary transition-colors"
-          style={{ transitionDuration: "var(--duration-micro)" }}
-        >
-          Sign out
-        </button>
+        <div className="flex items-center gap-2">
+          <Link
+            href="/settings"
+            className="text-[10px] text-text-secondary hover:text-text-primary transition-colors"
+            style={{ transitionDuration: "var(--duration-micro)" }}
+          >
+            Settings
+          </Link>
+          <span className="text-[10px] text-text-secondary/40">&#183;</span>
+          <button
+            onClick={handleSignOut}
+            className="text-[10px] text-text-secondary hover:text-text-primary transition-colors"
+            style={{ transitionDuration: "var(--duration-micro)" }}
+          >
+            Sign out
+          </button>
+        </div>
       </div>
     </div>
   );

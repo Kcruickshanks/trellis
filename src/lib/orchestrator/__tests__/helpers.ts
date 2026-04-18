@@ -265,6 +265,7 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
       reviewVerdict: state.reviewVerdict,
       reviewFeedback: state.reviewFeedback,
       checkpoint: null,
+      gapArchetype: null,
       startedAt: new Date(),
       updatedAt: new Date(),
       endedAt: state.endedAt,
@@ -338,6 +339,7 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
     // what an empty conversation would return in production).
     getRunsByConversation: async () => [...priorRuns],
     getLatestForConversation: async () => priorRuns[0] ?? snapshot(),
+    findPendingGapRuns: async () => [],
     abandonStaleRunning: async () => 0,
     // Sprint 1: HITL checkpoint mocks — auto-continue so existing tests don't
     // block on the poll loop. Tests for checkpoint behavior override these.

@@ -125,6 +125,10 @@ export interface MessageBubbleMsg {
   toolPriority?: number;
   isGapSuggestion?: boolean;
   gapArchetype?: string;
+  /** Bug 7: the awaiting_gap workflow run this suggestion belongs to, so the
+   *  interview link can pass it through and finalize can jump straight to
+   *  auto-resume without a lookup. */
+  pendingRunId?: string;
   memoryType?: string;
   memoryId?: string;
   /** When present, the "View in workspace" pill fetches this specific
@@ -213,17 +217,22 @@ function MessageBubbleInner({
     const archetypeName = msg.gapArchetype
       ? msg.gapArchetype.charAt(0).toUpperCase() + msg.gapArchetype.slice(1)
       : "Specialist";
-    const contextParam = msg.content ? `&context=${encodeURIComponent(msg.content.slice(0, 200))}` : "";
+    const contextParam = msg.content ? `&context=${encodeURIComponent(msg.content.slice(0, 500))}` : "";
     const sourceParam = conversationId ? `&sourceConversation=${conversationId}` : "";
+    const pendingParam = msg.pendingRunId ? `&pendingRun=${msg.pendingRunId}` : "";
+    const isBlocking = Boolean(msg.pendingRunId);
 
     return (
       <div className="flex items-start gap-2 py-1 pl-1">
         <div className="flex-1 bg-bg-surface border border-border-subtle rounded-xl px-3 py-2.5 text-sm">
           <p className="text-text-primary mb-2">
-            A <span className="font-medium">{archetypeName}</span> agent would handle this better — they specialize in this kind of work and would improve over time.
+            {isBlocking
+              ? <>I need a <span className="font-medium">{archetypeName}</span> to finish this. Add one and I&apos;ll pick the task up automatically.</>
+              : <>A <span className="font-medium">{archetypeName}</span> agent would handle this better — they specialize in this kind of work and would improve over time.</>
+            }
           </p>
           <Link
-            href={`/interview?from=chat${conversationId ? `&returnTo=${conversationId}` : ""}${sourceParam}${contextParam}`}
+            href={`/interview?from=chat${conversationId ? `&returnTo=${conversationId}` : ""}${sourceParam}${contextParam}${pendingParam}`}
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90"
             style={{ transitionDuration: "var(--duration-micro)" }}
           >
@@ -305,6 +314,14 @@ function MessageBubbleInner({
     if (hasWorkflowRuns) {
       const handlePillClick = async () => {
         const targetRunId = msg.workflowRunId;
+
+        // Pin this run's workspace context for the user's NEXT send only.
+        // Explicit pill click = explicit "I want to follow up on this run."
+        // The pin is consumed + cleared on the next handleSend. Casual
+        // messages afterward do not see this context.
+        if (targetRunId) {
+          usePanelStore.getState().setPinnedForNextSend(targetRunId);
+        }
 
         // If the message is linked to a specific run and it isn't already
         // loaded in the panel, fetch and hydrate that run. Legacy messages

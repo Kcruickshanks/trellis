@@ -30,23 +30,27 @@ const BUILDING_PHRASES = [
 interface InterviewChatProps {
   sessionId: string;
   teamLeadName: string;
+  isTeamLeadInterview?: boolean;
   chatContext?: string;
   chatHistory?: string;
   onCardUpdate: (data: Partial<CardUpdateData>) => void;
   onPhaseChange: (phase: string) => void;
-  onFinalized: () => void;
+  onFinalized: (resumeInfo?: { runId: string; conversationId: string }) => void;
   onShowArchetypePicker: () => void;
+  onSectionLearned?: (sectionKey: string) => void;
 }
 
 export function InterviewChat({
   sessionId,
   teamLeadName,
+  isTeamLeadInterview,
   chatContext,
   chatHistory,
   onCardUpdate,
   onPhaseChange,
   onFinalized,
   onShowArchetypePicker,
+  onSectionLearned,
 }: InterviewChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
@@ -58,6 +62,12 @@ export function InterviewChat({
   const greetingSentRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Bug 7 auto-resume: buffered across the finalize stream. The `finalized`
+  // event arrives first; `resume_available` may or may not follow before the
+  // stream closes. We call onFinalized only after the stream ends so the
+  // resume info (if any) is included in a single callback.
+  const finalizedRef = useRef(false);
+  const resumeInfoRef = useRef<{ runId: string; conversationId: string } | null>(null);
 
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -79,28 +89,45 @@ export function InterviewChat({
   }, [generatingPhase, isFinalized]);
 
   // Send initial greeting once when session starts — ref guard prevents React Strict Mode double-fire.
-  // If chatContext is provided (from the "Create a new teammate" button in chat), include it
-  // so the interview LLM knows what the user needs without asking again.
+  // Team lead interviews send a different greeting to trigger the "what should I call you?" opener.
+  // Specialist interviews include chat context if available.
   useEffect(() => {
     if (!sessionId || greetingSentRef.current) return;
     greetingSentRef.current = true;
-    const greeting = chatHistory
-      ? `Hello, I'd like to create a new teammate. Here is the context from my recent conversation:\n\n${chatHistory}`
-      : chatContext
-        ? `Hello, I'd like to create a new teammate. Context from my chat: ${chatContext}`
-        : "Hello, I'd like to create a new teammate.";
+    let greeting: string;
+    if (isTeamLeadInterview) {
+      greeting = "Hello, I'm starting the team setup.";
+    } else if (chatHistory) {
+      greeting = `Hello, I'd like to create a new teammate. Here is the context from my recent conversation:\n\n${chatHistory}`;
+    } else if (chatContext) {
+      greeting = `Hello, I'd like to create a new teammate. Context from my chat: ${chatContext}`;
+    } else {
+      greeting = "Hello, I'd like to create a new teammate.";
+    }
     sendMessage(greeting);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   async function sendMessage(text: string) {
-    // Don't show the automatic greeting in the UI (with or without chat context)
-    if (!text.startsWith("Hello, I'd like to create a new teammate.")) {
+    // Don't show automatic greetings in the UI
+    const isAutoGreeting =
+      text.startsWith("Hello, I'd like to create a new teammate.") ||
+      text === "Hello, I'm starting the team setup.";
+    if (!isAutoGreeting) {
       setMessages((prev) => [
         ...prev,
         { id: `user-${Date.now()}`, role: "user", content: text },
       ]);
     }
+
+    // Reset the resume-info buffer at the START of each sendMessage call,
+    // not when we see a `finalized` event. Today the server emits `finalized`
+    // BEFORE `resume_available`, so a reset in the finalized case happens
+    // before resume_available arrives and is effectively a no-op. But if
+    // the server ever changes ordering (batching, refactor, etc.), buffered
+    // resume info would be wiped out. Scoping the reset to "new sendMessage"
+    // instead makes the lifetime match the stream lifetime cleanly.
+    resumeInfoRef.current = null;
 
     setIsLoading(true);
     setInput("");
@@ -150,6 +177,18 @@ export function InterviewChat({
             continue;
           }
 
+          // Bug 7 auto-resume: route-level event that isn't part of the
+          // agent-management module's event stream. Intercept before the
+          // typed switch.
+          if ((event as { type: string }).type === "resume_available") {
+            const resumeEvent = event as unknown as { runId: string; conversationId: string };
+            resumeInfoRef.current = {
+              runId: resumeEvent.runId,
+              conversationId: resumeEvent.conversationId,
+            };
+            continue;
+          }
+
           switch (event.type) {
             case "text":
               setMessages((prev) =>
@@ -190,9 +229,21 @@ export function InterviewChat({
               }
               break;
 
+            case "context_section_update":
+              // Notify the PCP learning indicator that a section was populated
+              if (onSectionLearned && (event as { section?: string }).section) {
+                onSectionLearned((event as { section: string }).section);
+              }
+              break;
+
             case "finalized":
               setIsFinalized(true);
-              onFinalized();
+              // NOTE: resumeInfoRef is reset at the top of sendMessage now
+              // (C2 fix), not here. Keeping the reset scoped to "new stream"
+              // instead of "finalized event" means any resume_available that
+              // arrives after finalized in this same stream is preserved for
+              // the onFinalized callback in the finally block.
+              finalizedRef.current = true;
               break;
 
             case "error":
@@ -203,6 +254,13 @@ export function InterviewChat({
                     : m,
                 ),
               );
+              break;
+
+            case "done":
+              // Stream terminator from the interview message route. Not part of
+              // the agent-management module's InterviewEvent union — the route
+              // appends it on error paths and the stream end. Handled silently
+              // so it doesn't spam the console during debug.
               break;
 
             default:
@@ -219,6 +277,15 @@ export function InterviewChat({
       ]);
     } finally {
       setIsLoading(false);
+      // Fire onFinalized only after the stream fully closes, so we include
+      // any `resume_available` event that arrived after `finalized`. This
+      // keeps the callback single-shot and guarantees auto-resume info is
+      // attached when present (bug 7).
+      if (finalizedRef.current) {
+        finalizedRef.current = false;
+        onFinalized(resumeInfoRef.current ?? undefined);
+        resumeInfoRef.current = null;
+      }
     }
   }
 
@@ -276,8 +343,17 @@ export function InterviewChat({
             <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-primary)] text-sm text-white">
               🌿
             </div>
-            <div className="rounded-xl bg-[var(--color-bg-surface)] px-4 py-3 text-sm text-[var(--color-text-secondary)]">
-              <span className="animate-pulse">Thinking...</span>
+            <div className="flex items-center gap-1 rounded-xl bg-[var(--color-bg-surface)] px-4 py-3.5">
+              {[0, 1, 2].map((i) => (
+                <span
+                  key={i}
+                  className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--color-text-secondary)]"
+                  style={{
+                    animation: "typing-dot 1.4s infinite",
+                    animationDelay: `${i * 0.2}s`,
+                  }}
+                />
+              ))}
             </div>
           </div>
         )}

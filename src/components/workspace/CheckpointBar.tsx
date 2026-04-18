@@ -75,8 +75,15 @@ export function CheckpointBar() {
         if (!resp.ok) {
           const body = await resp.json().catch(() => ({}));
           console.error("[CheckpointBar] POST failed:", resp.status, body);
+          // 409 means the run already moved on (server timed out or another
+          // decision landed first). The bar is stale — clear it so the user
+          // isn't stuck with a dead button. Other statuses leave it up for retry.
+          if (resp.status === 409) {
+            clearCheckpoint();
+            return;
+          }
           setIsSending(false);
-          return; // Don't clear — let the user retry
+          return;
         }
         clearCheckpoint();
       } catch (err) {

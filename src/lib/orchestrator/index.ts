@@ -36,6 +36,10 @@ import {
   type TeamLeadDecisionResult,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+// archetypes.ts is pure data — same Layer 2 approved exception as
+// task-families.ts. Used to validate missingArchetype inputs before they
+// reach the DB or downstream archetype-keyed logic.
+import { ARCHETYPES } from "../agent-management/archetypes";
 
 const ROLE_VERBS: Record<string, string> = {
   Researcher: "researching",
@@ -182,6 +186,19 @@ export function createOrchestrator({
     });
   }
 
+  /** Drain the workflow write queue for this run — await every pending write.
+   *  Critical to call BEFORE the generator returns when the last write is
+   *  a terminal state like finalize(). On Vercel, the function terminates as
+   *  soon as the SSE stream closes; any pending wfSafe calls that haven't
+   *  yet reached the DB get dropped, leaving runs stuck at `status='running'`
+   *  forever. Awaiting the queue here forces Vercel to keep the function alive
+   *  until the DB update commits. */
+  async function wfDrain(runId: string | null | undefined): Promise<void> {
+    if (!runId) return;
+    const tail = wfQueue.get(runId);
+    if (tail) await tail;
+  }
+
   /**
    * Create a per-dispatch content debouncer. Each dispatch builds one of these
    * to coalesce specialist content updates to ~2/sec/agent instead of on every
@@ -297,6 +314,7 @@ export function createOrchestrator({
           console.log(`[orchestrator] checkpoint resolved: action=${record.decision.action}${record.decision.feedback ? ', has feedback' : ''}`);
           await workflow.clearCheckpoint({ runId });
           await workflow.setRunStatus({ runId, status: "running" });
+          yield { type: "checkpoint_resolved", runId, resolution: record.decision.action };
           return { action: record.decision.action, feedback: record.decision.feedback };
         }
       }
@@ -304,12 +322,15 @@ export function createOrchestrator({
       await new Promise((resolve) => setTimeout(resolve, CHECKPOINT_POLL_MS));
     }
 
-    // Timeout → auto-continue
+    // Timeout → auto-continue. Yield the resolution event so the client's
+    // CheckpointBar clears — otherwise the client never learns the server
+    // moved on and the bar stays visible forever (bug 5).
     console.log('[orchestrator] checkpoint timeout — auto-continuing');
     if (workflow) {
       await workflow.clearCheckpoint({ runId });
       await workflow.setRunStatus({ runId, status: "running" });
     }
+    yield { type: "checkpoint_resolved", runId, resolution: "timeout" };
     return { action: "continue" };
   }
 
@@ -418,13 +439,19 @@ export function createOrchestrator({
     wfSafe(runId, () => workflow?.updateSpecialistContent({ runId, agentId: agent.id, content: fullContent }));
     wfSafe(runId, () => workflow?.markSpecialistDone({ runId, agentId: agent.id }));
 
-    // Save to conversation
-    conversation.addMessage(ctx.conversationId, {
-      role: "assistant",
-      agentId: agent.id,
-      content: fullContent,
-      workflowRunId: runId,
-    }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+    // R3-E: await the revised specialist output save. This is the terminal
+    // write for a user-initiated revision — Vercel may terminate the function
+    // before fire-and-forget lands.
+    try {
+      await conversation.addMessage(ctx.conversationId, {
+        role: "assistant",
+        agentId: agent.id,
+        content: fullContent,
+        workflowRunId: runId,
+      });
+    } catch (err) {
+      console.warn('[orchestrator] addMessage failed (revision rerun):', err instanceof Error ? err.message : err);
+    }
 
     yield { type: "agent_done", agent: agent.name, runId };
     yield { type: "task_status", agentId: agent.id, agentName: agent.name, status: "done", runId };
@@ -440,15 +467,40 @@ export function createOrchestrator({
     sessionId: string,
     options?: HandleMessageOptions,
   ): AsyncIterable<OrchestratorEvent> {
-    // Skeleton-first workspace UX (commit 5): emit workspace_open as the
-    // VERY FIRST event, before any routing work. The frontend opens the
-    // panel immediately with a skeleton, so the routing latency happens on
-    // a visible surface instead of a blank chat.
-    yield { type: "workspace_open" };
+    // Note: `workspace_open` is deferred until AFTER the merged decision so
+    // direct conversational answers don't flash a "planning your task"
+    // skeleton in the workspace panel. For dispatch routes we emit it right
+    // before the first dispatch call, so the skeleton still covers the
+    // (very short) gap between decision and the first decomposition event.
 
     const executionMode = options?.executionMode ?? "interactive";
     const activeRunId = options?.activeRunId ?? null;
-    console.log(`[orchestrator] mode=${executionMode}${activeRunId ? `, activeRunId=${activeRunId}` : ''}`);
+
+    // Bug 7 auto-resume: if we were handed a resumeRunId, the user just
+    // finalized a gap-fill agent and the chat sent us back here to finish
+    // the original task. Load the saved user_message — but DEFER finalizing
+    // the stub gap run until AFTER the new dispatch succeeds. If we finalize
+    // here and Haiku throws in the next 500ms, the awaiting_gap row is gone
+    // and the original task message is lost. Finalizing after the dispatch
+    // yields preserves the row for retry on failure.
+    let effectiveMessage = message;
+    let resumedGapRunId: string | null = null;
+    if (options?.resumeRunId && workflow) {
+      try {
+        const gapRun = await workflow.getRunById({ userId, runId: options.resumeRunId });
+        if (gapRun && gapRun.status === "awaiting_gap" && gapRun.userMessage) {
+          effectiveMessage = gapRun.userMessage;
+          resumedGapRunId = gapRun.id;
+          console.log(`[orchestrator] resuming gap run ${gapRun.id.slice(0, 8)} — using saved message (${effectiveMessage.length} chars), finalize deferred until dispatch success`);
+        } else {
+          console.warn(`[orchestrator] resumeRunId=${options.resumeRunId.slice(0, 8)} not found or not awaiting_gap — ignoring`);
+        }
+      } catch (err) {
+        console.warn(`[orchestrator] resume load failed:`, err instanceof Error ? err.message : err);
+      }
+    }
+
+    console.log(`[orchestrator] mode=${executionMode}${activeRunId ? `, activeRunId=${activeRunId}` : ''}${options?.resumeRunId ? `, resume=true` : ''}`);
     // Sprint 1.3: executionMode is wired but not yet acted on. Sprint 4 (10a.4)
     // adds the countdown gate that branches on this value.
     // Load PCP sections up front:
@@ -545,7 +597,7 @@ export function createOrchestrator({
     session.touchSession(sessionId).catch(err => console.warn('[orchestrator]', err?.message ?? err));
 
     // Start embedding in parallel with routing — memories aren't needed until agent execution
-    const embedPromise = memory.embedQuery(message).catch(() => null);
+    const embedPromise = memory.embedQuery(effectiveMessage).catch(() => null);
 
     const lastAgentId = conv?.lastAgentId ?? undefined;
 
@@ -555,13 +607,18 @@ export function createOrchestrator({
       .filter((m) => !(m.role === "user" && m.content.startsWith("[SYSTEM:")))
       .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
 
-    // Save user message to DB and capture its ID for workflow_runs.message_id
-    const savedUserMessage = await conversation.addMessage(conversationId, { role: "user", content: message });
-    const userMessageId = savedUserMessage?.id ?? null;
+    // Save user message to DB and capture its ID for workflow_runs.message_id.
+    // On resume: do NOT re-save — the original message already lives in chat
+    // history from the first attempt. We just echo it back through the dispatch.
+    let userMessageId: string | null = null;
+    if (!options?.resumeRunId) {
+      const savedUserMessage = await conversation.addMessage(conversationId, { role: "user", content: effectiveMessage });
+      userMessageId = savedUserMessage?.id ?? null;
+    }
 
     // Set title on first message (truncated to 50 chars) — fire-and-forget
     if (storedMessages.length === 0) {
-      const title = message.length > 50 ? message.slice(0, 47) + "..." : message;
+      const title = effectiveMessage.length > 50 ? effectiveMessage.slice(0, 47) + "..." : effectiveMessage;
       conversation.updateTitle(conversationId, title).catch(err => console.warn('[orchestrator]', err?.message ?? err));
     }
 
@@ -582,7 +639,7 @@ export function createOrchestrator({
     async function getAgentMemoryBlock(archetype: string | undefined, agentId?: string): Promise<string> {
       if (!queryVector) return '';
       try {
-        const memories = await selectMemoriesForAgent(memory, userId, queryVector, message, archetype, agentId, conversationProjectId);
+        const memories = await selectMemoriesForAgent(memory, userId, queryVector, effectiveMessage, archetype, agentId, conversationProjectId);
         return buildMemoryBlock(memories, MEMORY_TOKEN_BUDGET);
       } catch {
         return '';
@@ -596,7 +653,7 @@ export function createOrchestrator({
     // than another. Threaded into the merged teamLeadDecision call AND every
     // dispatch handler.
     const ctx: RoutingContext = {
-      message,
+      message: effectiveMessage,
       history,
       userId,
       sessionId,
@@ -623,7 +680,17 @@ export function createOrchestrator({
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const teamLeadMemory = await getAgentMemoryBlock("team_lead", teamLead?.id);
     const routingStartedAt = Date.now();
-    const decision = await teamLeadDecision(ctx, teamLeadMemory);
+    // Bug 7: on resume, hide the gap-block exchange from the decision call.
+    // If Haiku sees [user: research X] + [assistant: I need a Writer] in
+    // history and then gets the same message again as input, it treats this
+    // as a retry and routes to direct — the team lead then confabulates a
+    // dispatch in chat text. Empty history forces Haiku to plan freshly with
+    // the now-complete team roster. Full history is still used by the team
+    // lead's kickoff + specialist dispatch so user continuity is preserved.
+    const decisionCtx: RoutingContext = options?.resumeRunId
+      ? { ...ctx, history: [] }
+      : ctx;
+    const decision = await teamLeadDecision(decisionCtx, teamLeadMemory);
     const routingLatencyMs = Date.now() - routingStartedAt;
 
     if (decision) {
@@ -640,16 +707,50 @@ export function createOrchestrator({
       );
     }
 
+    // Bug 7 gap-block guard (R3-C widened): whenever the merged decision
+    // flagged a missing role, the user's task needs a specialist we don't
+    // have. Block the dispatch upfront, persist the task as `awaiting_gap`,
+    // and stream a create-agent button. Covers:
+    //   - route=direct + missingRole: no specialist exists; previously the
+    //     team lead would inline-answer (with web_search) and emit the gap
+    //     card after the fact — now we block first.
+    //   - route=team / route=single_agent + missingRole: partial dispatch
+    //     would have run part of the work; now we block so the dispatch
+    //     waits for the full roster (auto-resumes after agent creation).
+    const isGapBlocked =
+      !!decision &&
+      !!decision.missingRole &&
+      decision.missingRole !== "none";
+
+    if (isGapBlocked && decision) {
+      try {
+        // Gap-block opens the panel so the awaiting_gap pill is visible.
+        yield { type: "workspace_open" };
+        yield* handleGapBlock(ctx, decision.missingRole!, {
+          projectId: ctx.projectId,
+          messageId: ctx.messageId,
+          executionMode: ctx.executionMode,
+        });
+        yield { type: "done" };
+      } catch (error) {
+        console.error("[orchestrator] handleGapBlock error:", error);
+        const errMsg = error instanceof Error ? error.message : "Unknown error";
+        yield { type: "error", content: errMsg };
+      }
+      return;
+    }
+
     try {
       // Null decision → degrade to direct (no kickoff, no briefs)
       if (!decision || decision.route === "direct") {
-        // Skeleton-first UX: close the skeleton before the team lead's
-        // direct response starts streaming. The frontend fades the skeleton
-        // over 150ms while the first agent_start fires.
-        yield { type: "workspace_close" };
+        // Direct answers do NOT open the workspace panel — a casual reply
+        // shouldn't flash a "planning your task" skeleton.
         yield* handleDirect(ctx, decision?.missingRole);
       } else if (decision.briefs.length === 1) {
-        // Single specialist dispatch — pre-built briefs from the merged call
+        // Open the workspace panel (with skeleton) right before the first
+        // dispatch — covers the short gap until `decomposition` arrives and
+        // the real task cards fade in.
+        yield { type: "workspace_open" };
         yield* handleSingleAgent(
           ctx,
           decision.briefs[0].agentId,
@@ -662,7 +763,7 @@ export function createOrchestrator({
           "router",
         );
       } else {
-        // Multi-specialist team dispatch — pre-built briefs from the merged call
+        yield { type: "workspace_open" };
         yield* handleTeam(
           ctx,
           { briefs: decision.briefs, kickoffMessage: decision.kickoffMessage, title: decision.title },
@@ -673,19 +774,36 @@ export function createOrchestrator({
           },
         );
       }
+
+      // Dispatch completed without throwing — NOW finalize the resumed gap
+      // run (if any). Only runs on success; if an error escaped the dispatch
+      // handlers, the catch block below handles it and the gap run stays as
+      // awaiting_gap so the user can retry. workflow is non-null here because
+      // we only set resumedGapRunId when workflow was present above.
+      if (resumedGapRunId && workflow) {
+        try {
+          await workflow.finalize({ runId: resumedGapRunId, status: "abandoned" });
+          console.log(`[orchestrator] resumed gap run ${resumedGapRunId.slice(0, 8)} finalized (abandoned) after successful dispatch`);
+        } catch (err) {
+          console.warn(`[orchestrator] failed to finalize resumed gap run:`, err instanceof Error ? err.message : err);
+        }
+      }
     } catch (error) {
       console.error("[orchestrator] handleMessage error:", error);
       const errMsg = error instanceof Error ? error.message : "Unknown error";
+      // Close any pending workspace skeleton BEFORE emitting the error.
+      // If the exception fires after workspace_open but before decomposition,
+      // the panel is stuck on "your team is planning this…" forever without
+      // this. Client handler is idempotent, so emitting when there's no
+      // skeleton is harmless.
+      yield { type: "workspace_close" };
       yield { type: "error", content: errMsg };
     }
 
-    // Code-level capability gap detection: if the merged call identified a
-    // missing role, emit a guaranteed gap suggestion regardless of which path
-    // executed. The frontend renders this as a persistent suggestion card
-    // with a [Create teammate] button.
-    if (decision?.missingRole) {
-      yield { type: "gap_suggestion", archetype: decision.missingRole };
-    }
+    // R3-C: no post-dispatch gap_suggestion emit. The widened guard above
+    // routes ALL missingRole cases through `handleGapBlock`, which emits its
+    // own gap card with userTask + pendingRunId. Any code reaching here had
+    // `missingRole === 'none'` by definition.
 
     yield { type: "done" };
   }
@@ -743,13 +861,28 @@ export function createOrchestrator({
       }
     }
 
-    // Save the direct response to DB (no agent_id — it's the team lead) — fire-and-forget
-    conversation.addMessage(ctx.conversationId, {
-      role: "assistant",
-      content: fullContent,
-    }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+    // R3-E: await the direct-answer save. Terminal write for the direct path;
+    // fire-and-forget risks Vercel terminating before the DB commits.
+    try {
+      await conversation.addMessage(ctx.conversationId, {
+        role: "assistant",
+        content: fullContent,
+      });
+    } catch (err) {
+      console.warn('[orchestrator] addMessage failed (direct answer):', err instanceof Error ? err.message : err);
+    }
 
     yield { type: "agent_done", agent: leadName };
+
+    // Close any pending workspace skeleton. Covers two cases:
+    //   1. Skeleton was opened above in handleMessage (shouldn't happen on
+    //      direct route after Round 2, but belt-and-suspenders).
+    //   2. handleDirect was reached as a fallback from handleSingleAgent
+    //      (invalid agentId path, Phase 11) — a prior workspace_open may
+    //      have fired from the routing-level code before the fallback hit.
+    // Client handler at ChatPanel.tsx:464 closes gracefully and only closes
+    // the panel when there's no run history, so this is idempotent.
+    yield { type: "workspace_close" };
   }
 
   /**
@@ -869,18 +1002,15 @@ export function createOrchestrator({
         yield { type: "task_status", agentId: output.agentId, agentName: output.agentName, status: "approved", runId: runId ?? undefined };
       }
 
-      // Single agent: specialist output in workspace IS the answer — no chat message needed
-      if (specialistOutputs.length === 1) {
-        yield { type: "agent_done", agent: leadName };
-        return;
-      }
-
-      // Sequential pipeline (researcher → writer): the last specialist's output IS the
-      // deliverable. Don't re-stream content — just give a brief closing acknowledgment.
+      // Approved work — stream a brief 1-2 sentence team-lead closing.
+      // Covers single-agent AND sequential pipelines (researcher → writer).
+      // Parallel multi-agent tasks fall through to full synthesis because
+      // connecting separate outputs into a cohesive answer adds real value.
       const hasSequentialPipeline = specialistOutputs.some((o) => o.archetype === "researcher")
         && specialistOutputs.some((o) => o.archetype === "writer" || o.archetype === "communicator");
+      const isSingleAgent = specialistOutputs.length === 1;
 
-      if (hasSequentialPipeline) {
+      if (isSingleAgent || hasSequentialPipeline) {
         yield { type: "status", content: `${leadName} is preparing your response...` };
         yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
@@ -912,7 +1042,15 @@ export function createOrchestrator({
             session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
           }
         }
-        conversation.addMessage(conversationId, { role: "assistant", content: closingContent }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+        // Await — this is the final DB write for the single-agent / pipeline
+        // approved path. If we fire-and-forget, Vercel may terminate the
+        // function before the POST lands, dropping the team lead's closing
+        // bubble from the chat on reload.
+        try {
+          await conversation.addMessage(conversationId, { role: "assistant", content: closingContent });
+        } catch (err) {
+          console.warn('[orchestrator] addMessage failed (closing):', err instanceof Error ? err.message : err);
+        }
         yield { type: "agent_done", agent: leadName };
         return;
       }
@@ -980,12 +1118,19 @@ export function createOrchestrator({
             ...lastOutput,
             content: revisedContent,
           };
-          conversation.addMessage(conversationId, {
-            role: "assistant",
-            agentId: lastAgent.id,
-            content: revisedContent,
-            workflowRunId: runId ?? undefined,
-          }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+          // R3-E: await — review-triggered revision output is a terminal
+          // write before synthesis (which may or may not fire); don't let
+          // Vercel drop it.
+          try {
+            await conversation.addMessage(conversationId, {
+              role: "assistant",
+              agentId: lastAgent.id,
+              content: revisedContent,
+              workflowRunId: runId ?? undefined,
+            });
+          } catch (saveErr) {
+            console.warn('[orchestrator] addMessage failed (review revision):', saveErr instanceof Error ? saveErr.message : saveErr);
+          }
         } catch (err) {
           console.warn('[orchestrator] revision failed, using original output:', err instanceof Error ? err.message : err);
         }
@@ -1010,7 +1155,12 @@ export function createOrchestrator({
           session.logTokens(sessionId, chunk.inputTokens, chunk.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
         }
       }
-      conversation.addMessage(conversationId, { role: "assistant", content: fullContent }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+      // R3-E: await — terminal assistant message before the user's next turn.
+      try {
+        await conversation.addMessage(conversationId, { role: "assistant", content: fullContent });
+      } catch (err) {
+        console.warn('[orchestrator] addMessage failed (ask_user):', err instanceof Error ? err.message : err);
+      }
       yield { type: "agent_done", agent: leadName };
       return; // No synthesis — wait for user to answer
     }
@@ -1042,8 +1192,115 @@ export function createOrchestrator({
       }
     }
 
-    conversation.addMessage(conversationId, { role: "assistant", content: fullContent }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+    // R3-E: await — terminal synthesis output (parallel multi-agent full
+    // synthesis). Last write in the review/synthesis flow.
+    try {
+      await conversation.addMessage(conversationId, { role: "assistant", content: fullContent });
+    } catch (err) {
+      console.warn('[orchestrator] addMessage failed (synthesis):', err instanceof Error ? err.message : err);
+    }
     yield { type: "agent_done", agent: leadName };
+  }
+
+  /**
+   * Bug 7: gap-block path. Fires when the team lead decision wants to dispatch
+   * but flagged a missing role. Instead of a stranded partial dispatch, we
+   * persist the task as `awaiting_gap` and stream a short explainer message
+   * with a [CREATE_AGENT] marker. The interview finalize endpoint will find
+   * this run by matching the new specialist's archetype and trigger the
+   * ResumeBanner flow on the chat page so the original task finishes
+   * automatically — the user never re-types their request.
+   */
+  async function* handleGapBlock(
+    ctx: RoutingContext,
+    missingArchetype: string,
+    wfOpts: {
+      projectId: string | null;
+      messageId: string | null;
+      executionMode: "auto" | "interactive";
+    },
+  ): AsyncIterable<OrchestratorEvent> {
+    // Entry log fires BEFORE any early-return paths. Even if validation
+    // fails or workflow is null, this tells us gap-block was triggered —
+    // makes "was the function called at all?" a trivial grep.
+    console.log(`[orchestrator] handleGapBlock ENTRY: missingArchetype="${missingArchetype}" userId=${ctx.userId.slice(0, 8)} conversationId=${ctx.conversationId.slice(0, 8)}`);
+
+    const teamLead = team.agents.find((a) => a.isTeamLead);
+    const leadName = teamLead?.name ?? "Team lead";
+
+    // Normalize + validate before writing to DB. Haiku's team_lead_decision
+    // tool has an enforced enum, but this is a defensive fence against schema
+    // drift (new archetype added to ARCHETYPES but not to the tool enum, etc.)
+    // A bad value here silently breaks findPendingGapRuns' case-insensitive
+    // match later, so we fail loudly now instead.
+    const archetype = missingArchetype.trim().toLowerCase();
+    const allowedArchetypes = new Set(Object.keys(ARCHETYPES));
+    if (!allowedArchetypes.has(archetype)) {
+      console.error(`[orchestrator] handleGapBlock: invalid missingArchetype "${missingArchetype}" — aborting gap block`);
+      yield { type: "error", content: "Something went wrong while planning that task. Try again?" };
+      return;
+    }
+
+    // Persist the stranded task so interview finalize can resume it.
+    let runId: string | null = null;
+    if (workflow) {
+      try {
+        const run = await workflow.createRun({
+          userId: ctx.userId,
+          projectId: wfOpts.projectId,
+          conversationId: ctx.conversationId,
+          sessionId: ctx.sessionId,
+          messageId: wfOpts.messageId,
+          userMessage: ctx.message,
+          executionMode: wfOpts.executionMode,
+          triggerSource: "chat",
+          gapArchetype: archetype,
+        });
+        runId = run.id;
+        yield { type: "workflow_run_id", runId };
+        console.log(`[orchestrator] handleGapBlock: runId=${runId} archetype=${archetype} persisted=true`);
+      } catch (err) {
+        // Upgraded from warn→error. If this fires on every gap-block, the
+        // most common cause is that migration 20260416_008_workflow_runs_awaiting_gap.sql
+        // hasn't been applied to the Supabase DB. Without the gap_archetype
+        // column + awaiting_gap status value, createRun throws and the whole
+        // auto-resume chain silently breaks — this log makes the failure
+        // mode obvious in Vercel function logs.
+        console.error('[orchestrator] handleGapBlock createRun FAILED — auto-resume will not work for this gap. Common cause: migration 20260416_008_workflow_runs_awaiting_gap.sql not applied to Supabase. err=', err instanceof Error ? err.message : err);
+      }
+    }
+
+    const archetypeLabel = archetype.charAt(0).toUpperCase() + archetype.slice(1);
+    const body = `To do this well I need a ${archetypeLabel} on the team. Once you add one, I'll pick this task up automatically — you won't have to ask again.`;
+
+    yield { type: "agent_start", agent: leadName, role: "Team Lead" };
+    yield { type: "text", content: body };
+
+    // Stamp the assistant message with the awaiting_gap runId. Await the
+    // write so Vercel doesn't kill the function before the save lands.
+    try {
+      await conversation.addMessage(ctx.conversationId, {
+        role: "assistant",
+        content: `${body}\n\n[CREATE_AGENT]`,
+        workflowRunId: runId ?? undefined,
+      });
+    } catch (err) {
+      console.warn('[orchestrator] addMessage failed (gap-block):', err instanceof Error ? err.message : err);
+    }
+
+    yield { type: "agent_done", agent: leadName };
+
+    // Emit gap_suggestion with the user's task + pending runId so the
+    // frontend's gap card builds an interview link pre-loaded with context,
+    // and the interview finalize endpoint can find this exact run. Use the
+    // normalized (lowercase) archetype so the event shape matches what the
+    // frontend + downstream queries expect.
+    yield {
+      type: "gap_suggestion",
+      archetype,
+      userTask: ctx.message,
+      pendingRunId: runId ?? undefined,
+    };
   }
 
   async function* handleSingleAgent(
@@ -1153,6 +1410,14 @@ export function createOrchestrator({
       yield { type: "agent_start", agent: leadName, role: "Team Lead", runId: runId ?? undefined };
       yield { type: "text", content: decomposition.kickoffMessage, runId: runId ?? undefined };
       yield { type: "agent_done", agent: leadName, runId: runId ?? undefined };
+      // R3-E: persist the kickoff so it survives reload. Matches the team
+      // path's kickoff save at line 1573. Previously the single-agent
+      // kickoff was only streamed, never saved — disappeared on refresh.
+      try {
+        await conversation.addMessage(ctx.conversationId, { role: "assistant", content: decomposition.kickoffMessage });
+      } catch (err) {
+        console.warn('[orchestrator] addMessage failed (single-agent kickoff):', err instanceof Error ? err.message : err);
+      }
     }
 
     const priorWork = ctx.priorWorkByAgent.get(agent.id);
@@ -1278,8 +1543,13 @@ export function createOrchestrator({
       decomposition.briefs, toolUsage, runId ?? undefined,
     );
 
-    // Finalize the workflow run — fire-and-forget
-    if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
+    // Finalize + drain the write queue before the generator returns. Vercel
+    // kills the function when the SSE stream closes, so finalize() must
+    // actually land in the DB before this handler resolves.
+    if (runId) {
+      wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
+      await wfDrain(runId);
+    }
   }
 
   async function* handleTeam(
@@ -1373,7 +1643,14 @@ export function createOrchestrator({
     yield { type: "agent_start", agent: leadName, role: "Team Lead", runId: runId ?? undefined };
     yield { type: "text", content: kickoff, runId: runId ?? undefined };
     yield { type: "agent_done", agent: leadName, runId: runId ?? undefined };
-    conversation.addMessage(ctx.conversationId, { role: "assistant", content: kickoff }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+    // R3-E: await — kickoff is a transition-state message. Specialist streams
+    // usually follow, but immediate specialist errors could leave the kickoff
+    // unpersisted if fire-and-forget. Cheap to await for structural safety.
+    try {
+      await conversation.addMessage(ctx.conversationId, { role: "assistant", content: kickoff });
+    } catch (err) {
+      console.warn('[orchestrator] addMessage failed (team kickoff):', err instanceof Error ? err.message : err);
+    }
 
     if (needsSequential) {
       // ── Sequential path: agents build on each other's output ──────────────
@@ -1532,7 +1809,10 @@ export function createOrchestrator({
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
         decomposition.briefs, toolUsage, runId ?? undefined,
       );
-      if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
+      if (runId) {
+        wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
+        await wfDrain(runId);
+      }
     } else {
       // ── Parallel path: independent specialists run simultaneously ──────────
       // Emit agent_start for all specialists upfront so bubbles appear immediately
@@ -1678,7 +1958,10 @@ export function createOrchestrator({
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
         decomposition.briefs, toolUsage, runId ?? undefined,
       );
-      if (runId) wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
+      if (runId) {
+        wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
+        await wfDrain(runId);
+      }
     }
   }
 

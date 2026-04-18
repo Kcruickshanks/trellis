@@ -50,6 +50,7 @@ interface WorkflowRunRow {
   review_verdict: string | null;
   review_feedback: string | null;
   checkpoint?: CheckpointRecord | null;
+  gap_archetype?: string | null;
   started_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -77,6 +78,7 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
     reviewVerdict: (row.review_verdict as ReviewVerdict | null) ?? null,
     reviewFeedback: row.review_feedback,
     checkpoint: (row.checkpoint as CheckpointRecord | null) ?? null,
+    gapArchetype: row.gap_archetype ?? null,
     startedAt: new Date(row.started_at),
     updatedAt: new Date(row.updated_at),
     endedAt: row.ended_at ? new Date(row.ended_at) : null,
@@ -113,6 +115,13 @@ export function createWorkflowModule(db: Database): WorkflowModule {
 
   return {
     async createRun(input: CreateRunInput): Promise<WorkflowRun> {
+      // When gapArchetype is provided, the run is born awaiting a missing
+      // specialist — no dispatch will happen until interview finalize resumes.
+      // Normalize to lowercase at the write boundary so findPendingGapRuns can
+      // do a case-insensitive match even if a caller forgets to normalize.
+      const gapArchetype = input.gapArchetype?.trim().toLowerCase();
+      const initialStatus = gapArchetype ? "awaiting_gap" : undefined;
+
       const { data, error } = await db
         .from("workflow_runs")
         .insert({
@@ -126,7 +135,9 @@ export function createWorkflowModule(db: Database): WorkflowModule {
           trigger_source: input.triggerSource ?? "chat",
           trigger_metadata: input.triggerMetadata ?? {},
           template_id: input.templateId ?? null,
-          // Defaults (status='running', briefs=[], task_statuses={}, specialist_outputs=[])
+          ...(initialStatus ? { status: initialStatus } : {}),
+          ...(gapArchetype ? { gap_archetype: gapArchetype } : {}),
+          // Other defaults (briefs=[], task_statuses={}, specialist_outputs=[])
           // come from the table's DEFAULT clauses.
         })
         .select("*")
@@ -248,6 +259,10 @@ export function createWorkflowModule(db: Database): WorkflowModule {
     },
 
     async getRunById({ userId, runId }) {
+      // userId filter guards against cross-user run access. A crafted
+      // ?resume=<otherUserRunId> would otherwise load another user's run
+      // into the orchestrator's routing context. maybeSingle returns null
+      // when no row matches both id AND user_id — safe degrade.
       const { data, error } = await db
         .from("workflow_runs")
         .select("*")
@@ -286,7 +301,9 @@ export function createWorkflowModule(db: Database): WorkflowModule {
 
     async abandonStaleRunning({ olderThanMinutes }) {
       const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000).toISOString();
-      // Also finalize stale "held" runs (checkpoint never resolved)
+      // Also finalize stale "held" and "awaiting_gap" runs — users may create
+      // an agent but never return to trigger auto-resume, leaving the run
+      // pending forever. Cron catches them after N minutes.
       const { data, error } = await db
         .from("workflow_runs")
         .update({
@@ -294,11 +311,28 @@ export function createWorkflowModule(db: Database): WorkflowModule {
           ended_at: new Date().toISOString(),
           checkpoint: null,
         })
-        .in("status", ["running", "held"])
+        .in("status", ["running", "held", "awaiting_gap"])
         .lt("updated_at", cutoff)
         .select("id");
       if (error) throw new Error(`[workflow] abandonStaleRunning failed: ${error.message}`);
       return (data ?? []).length;
+    },
+
+    async findPendingGapRuns({ userId, archetype }): Promise<WorkflowRun[]> {
+      // Normalize at the read boundary too — belt-and-suspenders with the
+      // lowercase write in createRun. Any legacy row written before the
+      // normalization landed will still be found if archetype comes in
+      // any case (Sonnet sometimes title-cases its `extract_data` archetype).
+      const needle = archetype.trim().toLowerCase();
+      const { data, error } = await db
+        .from("workflow_runs")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("status", "awaiting_gap")
+        .eq("gap_archetype", needle)
+        .order("started_at", { ascending: false });
+      if (error) throw new Error(`[workflow] findPendingGapRuns failed: ${error.message}`);
+      return (data ?? []).map((row) => rowToRun(row as WorkflowRunRow));
     },
 
     // ── Sprint 1: HITL checkpoint methods ─────────────────────────────────

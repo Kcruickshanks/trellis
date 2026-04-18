@@ -1,9 +1,12 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import { MessageInput } from "./MessageInput";
 import { MessageBubble, type MessageBubbleMsg } from "./MessageBubble";
+import { WelcomeCard } from "./WelcomeCard";
+import { ResumeBanner } from "./ResumeBanner";
 import { uuid } from "@/lib/uuid";
 import { usePanelStore } from "@/stores/panel-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
@@ -45,10 +48,17 @@ function friendlyError(error: unknown): string {
 }
 
 export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelProps) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const [messages, setMessages] = useState<Message[]>([]);
+  // Bug 7 auto-resume: when the chat page loads with `?resume=<runId>`, show
+  // a 3-second countdown banner + auto-dispatch. Cleared on Cancel or completion.
+  const [resumeRunId, setResumeRunId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedResponse, setHasStartedResponse] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [teamLeadInfo, setTeamLeadInfo] = useState<{ name: string; emoji: string } | null>(null);
+  const [hasSpecialists, setHasSpecialists] = useState(false);
   /**
    * Sprint 2: tracks whether the current conversation has any persisted
    * workflow_runs rows. When true, MessageBubble renders specialist messages
@@ -64,7 +74,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
   // Ref guard prevents the intro message from firing more than once (React Strict Mode double-invoke)
   const introSentRef = useRef(false);
   // Stable ref to handleSend — avoids stale closure in the intro useEffect
-  const handleSendRef = useRef<((content: string) => Promise<void>) | null>(null);
+  const handleSendRef = useRef<((content: string, opts?: { resumeRunId?: string }) => Promise<void>) | null>(null);
 
   const scrollToBottom = useCallback((instant = false) => {
     const el = scrollAreaRef.current;
@@ -120,13 +130,19 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     }
 
     async function loadMessagesAndHydrateWorkflow() {
-      // Fetch messages and the conversation's workflow runs in parallel.
+      // Fetch messages, workflow runs, and team in parallel.
       // Most-recent run hydrates the workspace panel; older runs are reachable
       // via "View in workspace" pills on historical messages (Sprint 2.8).
+      // Round-5 fix: team roster is fetched here (cheap, cached route) so we
+      // can cross-reference awaiting_gap runs against current team archetypes
+      // for the DB-backed resume fallback below. This makes auto-resume
+      // robust against URL-propagation failures (SSE miss, sessionStorage
+      // wipe, mount-race, etc.).
       try {
-        const [messagesRes, workflowsRes] = await Promise.all([
+        const [messagesRes, workflowsRes, teamRes] = await Promise.all([
           fetch(`/api/conversations/${conversationId}/messages`),
           fetch(`/api/workflows/conversation/${conversationId}`),
+          fetch(`/api/team`),
         ]);
 
         if (messagesRes.ok) {
@@ -161,6 +177,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               title?: string | null;
               briefs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
               specialistOutputs?: Array<{ agentId: string; agentName: string; archetype?: string }>;
+              gapArchetype?: string | null;
             };
             const typedRuns = runs as ApiRunForHistory[];
             const summaries = [...typedRuns].reverse().map((r) => {
@@ -176,7 +193,16 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               const allowed: Array<"running" | "done" | "cancelled" | "abandoned"> = [
                 "running", "done", "cancelled", "abandoned",
               ];
-              const normalizedStatus = allowed.includes(r.status as "running" | "done" | "cancelled" | "abandoned")
+              const isAllowed = allowed.includes(r.status as "running" | "done" | "cancelled" | "abandoned");
+              const isKnownHeld = r.status === "held" || r.status === "awaiting_gap";
+              // Silently coerce held/awaiting_gap to running-equivalent display
+              // (pill logic treats both the same). Log loudly on ANY other
+              // unknown status so schema drift or typos in orchestrator code
+              // don't silently corrupt the UI state.
+              if (!isAllowed && !isKnownHeld) {
+                console.warn(`[chat] unknown run status "${r.status}" on run ${r.id} — defaulting to "done"`);
+              }
+              const normalizedStatus = isAllowed
                 ? (r.status as "running" | "done" | "cancelled" | "abandoned")
                 : "done";
               return {
@@ -215,6 +241,59 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 totalSteps: latestRun.checkpoint.totalSteps,
               });
               store.openPanel();
+            }
+
+            // Round-5 fix: DB-backed auto-resume fallback. If the URL-based
+            // resume chain broke (SSE event miss, sessionStorage wiped by
+            // refresh, mount race with intro effect, etc.), we still want
+            // the user's original task to resume when they return to chat
+            // after creating the missing agent.
+            //
+            // Logic: find any awaiting_gap run in this conversation whose
+            // missing archetype now matches a current team agent. If found,
+            // fire setResumeRunId which triggers the existing ResumeBanner
+            // component and its 3s countdown → resume POST.
+            //
+            // The setResumeRunId functional form means "only set if not
+            // already set" — if the URL path already populated it, this is
+            // a no-op. Whichever trigger fires first wins.
+            try {
+              const awaitingGap = typedRuns.filter(
+                (r) => r.status === "awaiting_gap" && r.gapArchetype,
+              );
+              if (awaitingGap.length > 0 && teamRes.ok) {
+                const teamData = await teamRes.json() as {
+                  team?: { agents?: Array<{ archetype?: string | null }> };
+                };
+                const teamArchetypes = new Set(
+                  (teamData.team?.agents ?? [])
+                    .map((a) => a.archetype?.toLowerCase().trim())
+                    .filter((a): a is string => Boolean(a)),
+                );
+                // Newest first (API already orders by started_at DESC)
+                const resumable = awaitingGap.find(
+                  (r) => r.gapArchetype && teamArchetypes.has(r.gapArchetype.toLowerCase().trim()),
+                );
+                if (resumable) {
+                  console.log(
+                    `[chat] mount: DB-backed resume — found awaiting_gap run ${resumable.id.slice(0, 8)} matching team archetype "${resumable.gapArchetype}" — triggering ResumeBanner`,
+                  );
+                  // Functional form: only set if still null. If the URL-based
+                  // read effect already populated resumeRunId, this is a
+                  // no-op and we avoid double-firing the POST.
+                  setResumeRunId((prev) => prev ?? resumable.id);
+                } else {
+                  console.log(
+                    `[chat] mount: ${awaitingGap.length} awaiting_gap run(s) found but no current team archetype matches — user hasn't created the right agent yet`,
+                  );
+                }
+              }
+            } catch (err) {
+              // Fallback failure is non-fatal — URL path may still work.
+              console.warn(
+                "[chat] mount: DB-backed resume check failed (non-fatal):",
+                err instanceof Error ? err.message : err,
+              );
             }
           } else {
             // No runs for this conversation — clear any leftover panel state
@@ -289,15 +368,18 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
   );
 
   const handleSend = useCallback(
-    async (content: string) => {
-      const userMessage: Message = {
-        id: uuid(),
-        role: "user",
-        content,
-      };
+    async (content: string, opts?: { resumeRunId?: string }) => {
+      const isResume = Boolean(opts?.resumeRunId);
 
-      if (!content.startsWith("[SYSTEM:")) {
-        setMessages((prev) => [...prev, userMessage]);
+      if (!isResume) {
+        const userMessage: Message = {
+          id: uuid(),
+          role: "user",
+          content,
+        };
+        if (!content.startsWith("[SYSTEM:")) {
+          setMessages((prev) => [...prev, userMessage]);
+        }
       }
       setIsLoading(true);
       setHasStartedResponse(false);
@@ -373,6 +455,14 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         }
       };
 
+      // Consume workspace pin (if any). Set by explicit pill clicks —
+      // see MessageBubble.handlePillClick. One-shot: read + clear so the
+      // next send gets a clean prompt unless the user pins again.
+      const pinnedRunId = usePanelStore.getState().pinnedForNextSend;
+      if (pinnedRunId) {
+        usePanelStore.getState().setPinnedForNextSend(null);
+      }
+
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
@@ -380,7 +470,8 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            message: content,
+            message: isResume ? undefined : content,
+            resumeRunId: opts?.resumeRunId,
             conversationId: conversationId ?? undefined,
             // Read activeProjectId from the workspace store at send time — same
             // pattern as executionMode below. Avoids a stale-closure bug where
@@ -390,12 +481,12 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             // Sprint 1.3: thread the user's chosen execution mode (auto vs interactive).
             // Server stores it but doesn't act on it yet — Sprint 4 (10a.4) adds the countdown gate.
             executionMode: usePanelStore.getState().executionMode,
-            // The workflow run currently displayed in the workspace panel, if any.
-            // The orchestrator uses this as deterministic context: when the user
-            // says "revise this", it knows which run "this" refers to. Read at send
-            // time so it reflects the run shown in the panel right now (e.g. if
-            // the user clicked an older pill, that pill's run is the context).
-            activeRunId: usePanelStore.getState().activeRunId ?? undefined,
+            // Workspace context pin — only set when the user explicitly pinned
+            // a run by clicking its pill right before sending. Consumed and
+            // cleared here so subsequent messages do NOT carry old workspace
+            // context into the prompt. Fixes the team-lead hallucination bug
+            // where every message saw the most recent run's specialist outputs.
+            activeRunId: pinnedRunId ?? undefined,
           }),
         });
 
@@ -554,14 +645,21 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               // Code-level capability gap detection — router identified a missing specialist role.
               // Render as a persistent suggestion card (not transient — stays visible after stream).
               const archetype = json.archetype as string;
+              const userTask = (json.userTask as string | undefined) ?? "";
+              const pendingRunId = json.pendingRunId as string | undefined;
               setMessages((prev) => [
                 ...prev,
                 {
                   id: uuid(),
                   role: "status" as const,
-                  content: "", // context for interview link built in MessageBubble
+                  // Put the user's original task in content so MessageBubble's
+                  // `contextParam` picks it up and passes it to the interview.
+                  // For bug 7, this is how the new specialist's interview
+                  // starts already oriented around the waiting work.
+                  content: userTask,
                   isGapSuggestion: true,
                   gapArchetype: archetype,
+                  pendingRunId,
                 },
               ]);
             } else if (json.type === "status") {
@@ -774,12 +872,17 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 });
               }
             } else if (json.type === "revision_feedback") {
-              // Sprint 1 HITL: track revision info on the task card
-              usePanelStore.getState().setRevisionInfo(json.agentId as string, {
-                feedback: json.feedback as string,
-                source: json.source as "team_lead" | "user",
-                revisionNumber: json.revisionNumber as number,
-              });
+              // Sprint 1 HITL: track revision info on the task card, scoped
+              // to its run so old feedback doesn't bleed onto new dispatches
+              // of the same specialist.
+              const feedbackRunId = (json.runId as string | undefined) ?? currentRunId;
+              if (feedbackRunId) {
+                usePanelStore.getState().setRevisionInfo(feedbackRunId, json.agentId as string, {
+                  feedback: json.feedback as string,
+                  source: json.source as "team_lead" | "user",
+                  revisionNumber: json.revisionNumber as number,
+                });
+              }
             } else if (json.type === "checkpoint") {
               // Sprint 1 HITL: orchestrator paused for user decision
               usePanelStore.getState().setCheckpoint({
@@ -790,6 +893,16 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                 stepIndex: json.stepIndex as number,
                 totalSteps: json.totalSteps as number,
               });
+            } else if (json.type === "checkpoint_resolved") {
+              // Server decided (either user action landed in time OR 3-min
+              // timeout fired). Clear the CheckpointBar — it's stale regardless.
+              usePanelStore.getState().clearCheckpoint();
+            } else if (json.type === "done") {
+              // Run completed successfully — patch the pill status so it stops
+              // pulsing green and switches to the done treatment.
+              if (currentRunId) {
+                usePanelStore.getState().updateRunSummary(currentRunId, { status: "done" });
+              }
             } else {
               console.warn('[chat] unrecognized SSE event type:', json.type);
             }
@@ -807,6 +920,14 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           currentSpecialistAgentId = null;
         }
       } catch (error) {
+        // Before surfacing the error: if the orchestrator errored AFTER
+        // emitting workspace_open but before decomposition (or any path
+        // that completes the panel), the skeleton is stuck on "your team
+        // is planning this…" forever. Clear it so the user can recover.
+        const panelStore = usePanelStore.getState();
+        if (panelStore.skeletonMode) {
+          panelStore.closeSkeletonGracefully();
+        }
         const msg = friendlyError(error);
         toast.error(msg);
         if (!currentAgentId) {
@@ -825,6 +946,22 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         setHasStartedResponse(false);
         // Remove transient tool_activity status messages now that the stream is done
         setMessages((prev) => prev.filter((m) => !m.isToolActivity));
+        // Safety net: if the stream ended without emitting `done` (transient
+        // disconnect, aborted request), stop the pill from pulsing forever.
+        if (currentRunId) {
+          const store = usePanelStore.getState();
+          const run = store.runHistory.find((r) => r.id === currentRunId);
+          if (run?.status === "running") {
+            store.updateRunSummary(currentRunId, { status: "done" });
+          }
+        }
+        // Last-resort skeleton cleanup. If every exit path somehow missed
+        // closing the skeleton (e.g., early return above, unhandled event
+        // path), clear it here so the user never sees a stuck panel.
+        const panelStoreFinal = usePanelStore.getState();
+        if (panelStoreFinal.skeletonMode) {
+          panelStoreFinal.closeSkeletonGracefully();
+        }
       }
     },
     [conversationId, onConversationCreated],
@@ -833,25 +970,110 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
   // Keep the ref in sync so the intro effect always calls the latest handleSend
   handleSendRef.current = handleSend;
 
+  // Bug 7 auto-resume: read `?resume=<runId>` once on mount, stash in state
+  // AND sessionStorage, then strip from the URL so a refresh doesn't re-fire
+  // via the URL path. sessionStorage is the source of truth across refreshes
+  // within the same tab — prevents the banner from vanishing mid-countdown
+  // if the user refreshes. Tab-scoped + clears on tab close, which is the
+  // correct lifetime (short-lived, not stored long-term).
+  const RESUME_STORAGE_KEY = "trellis:resumeRunId";
+  const resumeReadRef = useRef(false);
+  useEffect(() => {
+    if (resumeReadRef.current) return;
+    const fromUrl = searchParams.get("resume");
+    let fromSession: string | null = null;
+    try {
+      fromSession = typeof window !== "undefined" ? window.sessionStorage.getItem(RESUME_STORAGE_KEY) : null;
+    } catch {
+      // Private-browsing or storage-unavailable; fall through to URL-only path.
+    }
+    const param = fromUrl ?? fromSession;
+    if (param) {
+      resumeReadRef.current = true;
+      setResumeRunId(param);
+      try {
+        window.sessionStorage.setItem(RESUME_STORAGE_KEY, param);
+      } catch {
+        /* non-fatal */
+      }
+      if (fromUrl) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("resume");
+        router.replace(url.pathname + url.search);
+      }
+    }
+  }, [searchParams, router]);
+
+  const handleResumeFire = useCallback(
+    (runId: string) => {
+      setResumeRunId(null);
+      try {
+        window.sessionStorage.removeItem(RESUME_STORAGE_KEY);
+      } catch {
+        /* non-fatal */
+      }
+      handleSend("", { resumeRunId: runId });
+    },
+    [handleSend],
+  );
+
+  const handleResumeCancel = useCallback(() => {
+    setResumeRunId(null);
+    try {
+      window.sessionStorage.removeItem(RESUME_STORAGE_KEY);
+    } catch {
+      /* non-fatal */
+    }
+  }, []);
+
   // DB-driven intro: check for un-introduced agents once on mount.
   // Immune to URL params, back navigation, and React Strict Mode — the DB flag
   // ensures the intro fires exactly once per agent.
+  //
+  // R3-D: skip the intro when returning from a gap-fill interview
+  // (?resume=<runId> present). The ResumeBanner countdown dispatches the
+  // original task; the new agent gets introduced naturally via the dispatch
+  // kickoff. Without this gate, the intro fires 500ms after mount, POSTs a
+  // [SYSTEM: introduce X] message to /api/chat, and the team lead ends up
+  // inline-answering the pending task in the intro response — bypassing the
+  // workspace dispatch entirely. Intros will fire on a subsequent visit when
+  // no resume is pending.
   useEffect(() => {
     if (introSentRef.current) return;
+    // Auto-resume chain telemetry — pairs with [interview] finalized: log.
+    // Expected pattern on a successful gap-fill auto-resume:
+    //   [interview] finalized: ... resumeEmitted=true runId=<X>
+    //   [chat] intro effect: resume=<X> skipped=true
+    // If you see "resume=none skipped=false", the URL param didn't make it
+    // across — the upstream chain broke.
+    const resumeParam = searchParams.get("resume");
+    console.log(`[chat] intro effect: resume=${resumeParam ?? "none"} skipped=${!!resumeParam}`);
+    if (resumeParam) return;
 
     async function checkForNewAgents() {
       try {
         const res = await fetch("/api/team");
         if (!res.ok) return;
-        const data = await res.json() as { team?: { agents?: Array<{ id: string; name: string; role: string; domain?: string; personalitySummary?: string; introduced: boolean; isTeamLead: boolean }> } };
+        const data = await res.json() as { team?: { agents?: Array<{ id: string; name: string; role: string; archetype?: string; domain?: string; personalitySummary?: string; introduced: boolean; isTeamLead: boolean }> } };
         const agents = data.team?.agents ?? [];
+
+        // Capture team lead info + specialist presence for onboarding WelcomeCard
+        const teamLead = agents.find((a) => a.isTeamLead);
+        if (teamLead) {
+          setTeamLeadInfo({
+            name: teamLead.name,
+            emoji: teamLead.archetype === "team_lead" ? "\u2B50" : "\u2B50",
+          });
+        }
+        setHasSpecialists(agents.some((a) => !a.isTeamLead));
 
         // Priority 1: Un-introduced team lead (first chat after team lead creation)
         const unintroducedLead = agents.find((a) => !a.introduced && a.isTeamLead);
         if (unintroducedLead) {
           introSentRef.current = true;
+          const hasOtherAgents = agents.some((a) => !a.isTeamLead);
           handleSendRef.current?.(
-            `[SYSTEM: You are the team lead and this is your very first conversation with this user. They just finished creating you. Introduce yourself warmly — say your name, your communication style, and that you're here to help. If the team has other specialist members, briefly mention them. Keep it to 2-3 sentences. Be welcoming and set a friendly tone.]`,
+            `[SYSTEM: You are the team lead and this is your very first conversation with this user. They just finished creating you. Introduce yourself warmly — say your name, your communication style, and that you're here to help. If the team has other specialist members, briefly mention them.${!hasOtherAgents ? " Since there are no other specialist agents on the team yet, naturally mention that the user can add teammates to help with specific tasks like research, writing, or analysis. Keep it brief and natural — not a sales pitch." : ""} Keep it to 2-3 sentences. Be welcoming and set a friendly tone.]`,
           );
           await fetch(`/api/team/introduce/${unintroducedLead.id}`, {
             method: "POST",
@@ -888,6 +1110,13 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
 
   const panelOpen = usePanelStore((s) => s.panelOpen);
   const togglePanel = usePanelStore((s) => s.togglePanel);
+  const onboardingDismissed = useWorkspaceStore((s) => s.onboardingDismissed);
+  const dismissOnboarding = useWorkspaceStore((s) => s.dismissOnboarding);
+
+  const handleAddTeammate = useCallback(() => {
+    dismissOnboarding();
+    router.push("/interview?type=specialist");
+  }, [dismissOnboarding, router]);
 
   return (
     <div className="flex flex-col h-full">
@@ -906,15 +1135,31 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           </svg>
         </button>
         <div className="mx-auto max-w-3xl space-y-6">
+          {resumeRunId && (
+            <ResumeBanner
+              runId={resumeRunId}
+              onResume={handleResumeFire}
+              onCancel={handleResumeCancel}
+            />
+          )}
           {messages.length === 0 && !isLoading && (
-            <div className="flex flex-col items-center justify-center h-full min-h-[50vh] text-center space-y-3">
-              <p className="font-[family-name:var(--font-display)] text-2xl font-semibold text-accent-primary">
-                What can I help with?
-              </p>
-              <p className="text-text-secondary text-base">
-                Send a message to get started.
-              </p>
-            </div>
+            teamLeadInfo && !hasSpecialists && !onboardingDismissed ? (
+              <WelcomeCard
+                teamLeadName={teamLeadInfo.name}
+                teamLeadEmoji={teamLeadInfo.emoji}
+                onDismiss={dismissOnboarding}
+                onAddTeammate={handleAddTeammate}
+              />
+            ) : (
+              <div className="flex flex-col items-center justify-center h-full min-h-[50vh] text-center space-y-3">
+                <p className="font-[family-name:var(--font-display)] text-2xl font-semibold text-accent-primary">
+                  What can I help with?
+                </p>
+                <p className="text-text-secondary text-base">
+                  Send a message to get started.
+                </p>
+              </div>
+            )
           )}
 
           {messages.map((msg) => (

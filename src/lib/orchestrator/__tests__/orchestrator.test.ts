@@ -116,18 +116,20 @@ describe("orchestrator — direct intent", () => {
     });
     const events = await collectEvents(orchestrator.handleMessage("Hi!", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // Commit 5: workspace_open fires FIRST, before any routing work.
-    // workspace_close fires when the merged call resolves to direct,
-    // before the team lead's first agent_start (so the skeleton fades
-    // out as the team lead's response begins streaming).
-    expect(events[0]).toEqual({ type: "workspace_open" });
-    expect(events[1]).toEqual({ type: "status", content: "Thinking..." });
-    expect(events[2]).toEqual({ type: "workspace_close" });
-    expect(events[3]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
-    expect(events[4]).toEqual({ type: "text", content: "Hello " });
-    expect(events[5]).toEqual({ type: "text", content: "there!" });
-    expect(events[6]).toEqual({ type: "agent_done", agent: "Trellis" });
-    expect(events[7]).toEqual({ type: "done" });
+    // Round-2 fix: workspace_open fires only on dispatch routes now —
+    // direct answers never open the workspace panel. Round-4 B2 fix:
+    // handleDirect now emits workspace_close at the end as a safety net
+    // (covers the fallback-from-handleSingleAgent edge case + prior-open
+    // panel hygiene). The client handler is idempotent so the event is
+    // harmless when the panel wasn't open.
+    expect(events[0]).toEqual({ type: "status", content: "Thinking..." });
+    expect(events[1]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
+    expect(events[2]).toEqual({ type: "text", content: "Hello " });
+    expect(events[3]).toEqual({ type: "text", content: "there!" });
+    expect(events[4]).toEqual({ type: "agent_done", agent: "Trellis" });
+    expect(events[5]).toEqual({ type: "workspace_close" });
+    expect(events[6]).toEqual({ type: "done" });
+    expect(events.some((e) => e.type === "workspace_open")).toBe(false);
   });
 });
 
@@ -160,13 +162,13 @@ describe("orchestrator — single_agent intent", () => {
     });
     const events = await collectEvents(orchestrator.handleMessage("Proofread this", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // Team lead kickoff + specialist (Casey) runs
+    // Team lead kickoff + specialist (Casey) + team lead closing (bug 6 fix)
     const agentStarts = events.filter((e) => e.type === "agent_start");
     expect(agentStarts[0]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" }); // kickoff
     expect(agentStarts[1]).toEqual({ type: "agent_start", agent: "Casey", agentId: "reviewer", role: "Reviewer" });
-
-    // Kickoff + specialist only — single-agent approve skips synthesis bubble
-    expect(agentStarts).toHaveLength(2);
+    // Bug 6: single-agent approved now streams a 1-2 sentence team-lead closing
+    expect(agentStarts[2]).toEqual({ type: "agent_start", agent: "Trellis", role: "Team Lead" });
+    expect(agentStarts).toHaveLength(3);
 
     // Specialist text appears
     const textEvents = events.filter((e) => e.type === "text");
@@ -814,6 +816,7 @@ describe("orchestrator — prior specialist work threading", () => {
       reviewVerdict: "approve",
       reviewFeedback: null,
       checkpoint: null,
+      gapArchetype: null,
       startedAt: overrides.startedAt ?? new Date(Date.now() - 15 * 60 * 1000),
       updatedAt: new Date(),
       endedAt: new Date(),
@@ -1026,6 +1029,7 @@ describe("orchestrator — workspace context (activeRunId)", () => {
       reviewVerdict: runStatus === "done" ? "approve" : null,
       reviewFeedback: null,
       checkpoint: null,
+      gapArchetype: null,
       startedAt: new Date(Date.now() - 30 * 60 * 1000),
       updatedAt: new Date(),
       endedAt: runStatus === "done" || runStatus === "cancelled" ? new Date() : null,
@@ -1694,8 +1698,11 @@ describe("orchestrator — merged decision (commit 4b)", () => {
     });
     await collectEvents(orchestrator.handleMessage("Proofread this document", "conv-1", TEST_USER_ID, TEST_SESSION_ID));
 
-    // The specialist should have received the merged brief, not the raw message
-    expect(capturedMessages).toHaveLength(1);
+    // Two streamAgent calls: (1) the specialist, (2) the team-lead closing
+    // that Bug 6 added for single-agent approved dispatches.
+    expect(capturedMessages).toHaveLength(2);
+    // The specialist (first call) should have received the merged brief,
+    // not the raw message — that's the actual invariant under test here.
     expect(capturedMessages[0].userContent).toContain("Review the document for grammar errors");
     expect(capturedMessages[0].userContent).toContain("Grammar and punctuation");
     expect(capturedMessages[0].userContent).not.toContain("Proofread this document");

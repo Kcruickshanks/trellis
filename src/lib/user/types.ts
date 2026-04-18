@@ -7,4 +7,10 @@ export interface UserModule {
 
   /** Link an existing anonymous user to a Supabase Auth account. One-time migration helper. */
   linkAuthToAnonymous(anonymousId: string, authId: string): Promise<{ id: string }>;
+
+  /** Set a user's display name (e.g., extracted from onboarding interview). */
+  setDisplayName(userId: string, name: string): Promise<void>;
+
+  /** Get a user's display name. Returns null if not set. */
+  getDisplayName(userId: string): Promise<string | null>;
 }

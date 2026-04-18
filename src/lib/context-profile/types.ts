@@ -1,4 +1,4 @@
-// The 10 section keys (7 active V1 + 3 deferred)
+// The 16 section keys (13 active + 3 deferred)
 export type SectionKey =
   | 'identity'
   | 'communication_style'
@@ -7,9 +7,15 @@ export type SectionKey =
   | 'current_projects'
   | 'domain_knowledge'
   | 'decision_log'
+  | 'operating_rhythms'
+  | 'dependencies'
+  | 'friction_points'
+  | 'quality_standards'
+  | 'delegation_boundaries'
+  | 'mental_models'
   | 'role_and_responsibilities'  // V2 deferred
   | 'team_and_relationships'     // V2 deferred
-  | 'tools_and_systems';         // V2 deferred
+  | 'tools_and_systems';
 
 export type UpdateSource = 'system' | 'onboarding' | 'interview' | 'memory' | 'user';
 

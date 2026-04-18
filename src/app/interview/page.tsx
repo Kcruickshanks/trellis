@@ -40,10 +40,11 @@ function InterviewContent() {
   const [isStarting, setIsStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [cardData, setCardData] = useState<Partial<CardUpdateData>>({});
-  const [phase, setPhase] = useState("purpose");
+  const [phase, setPhase] = useState(isTeamLeadInterview ? "intro" : "purpose");
   const [showArchetypePicker, setShowArchetypePicker] = useState(false);
   const [finalized, setFinalized] = useState(false);
   const [teamLeadName, setTeamLeadName] = useState("Trellis");
+  const [learnedSections, setLearnedSections] = useState<Set<string>>(new Set());
 
   // Start interview session on mount — ref guard prevents React Strict Mode double-fire
   const sessionStartedRef = useRef(false);
@@ -109,22 +110,35 @@ function InterviewContent() {
     setPhase(newPhase);
   }, []);
 
+  const handleSectionLearned = useCallback((sectionKey: string) => {
+    setLearnedSections((prev) => {
+      const next = new Set(prev);
+      next.add(sectionKey);
+      return next;
+    });
+  }, []);
+
   const handleArchetypeSelect = useCallback((archetypeId: string) => {
     setCardData((prev) => ({ ...prev, archetype: archetypeId }));
     setShowArchetypePicker(false);
   }, []);
 
-  const handleFinalized = useCallback(() => {
-    setFinalized(true);
-    // Backend already created the agent — navigate back after a brief delay.
-    // If we came from a specific conversation, return to it.
-    const returnPath = returnToConversation
-      ? `/chat?conversation=${returnToConversation}`
-      : "/chat";
-    setTimeout(() => {
-      router.push(returnPath);
-    }, 2000);
-  }, [router, returnToConversation]);
+  const handleFinalized = useCallback(
+    (resumeInfo?: { runId: string; conversationId: string }) => {
+      setFinalized(true);
+      // Backend already created the agent — navigate back after a brief delay.
+      // If a workflow was stranded waiting for this archetype, tack on a
+      // `resume` query param; the chat page uses it to show the ResumeBanner
+      // and auto-dispatch the original task (bug 7).
+      const conv = resumeInfo?.conversationId ?? returnToConversation;
+      const base = conv ? `/chat?conversation=${conv}` : "/chat";
+      const returnPath = resumeInfo ? `${base}&resume=${resumeInfo.runId}` : base;
+      setTimeout(() => {
+        router.push(returnPath);
+      }, 2000);
+    },
+    [router, returnToConversation],
+  );
 
   return (
     <div className="flex h-screen flex-col bg-[var(--color-bg-primary)]">
@@ -153,12 +167,14 @@ function InterviewContent() {
             <InterviewChat
               sessionId={sessionId}
               teamLeadName={teamLeadName}
+              isTeamLeadInterview={isTeamLeadInterview}
               chatContext={chatContext}
               chatHistory={chatHistory}
               onCardUpdate={handleCardUpdate}
               onPhaseChange={handlePhaseChange}
               onFinalized={handleFinalized}
               onShowArchetypePicker={() => { if (!cardData.archetype) setShowArchetypePicker(true); }}
+              onSectionLearned={handleSectionLearned}
             />
           ) : startError ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8">
@@ -180,6 +196,8 @@ function InterviewContent() {
             data={cardData}
             phase={phase}
             finalized={finalized}
+            isTeamLead={isTeamLeadInterview}
+            learnedSections={learnedSections}
           />
         </div>
       </div>

@@ -15,6 +15,7 @@ export function ProjectSwitcher() {
   const router = useRouter();
   const pathname = usePathname();
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
+  const activeProjectName = useWorkspaceStore((s) => s.activeProjectName);
   const setActiveProject = useWorkspaceStore((s) => s.setActiveProject);
   const setDefaultProjectId = useWorkspaceStore((s) => s.setDefaultProjectId);
 
@@ -25,6 +26,10 @@ export function ProjectSwitcher() {
   const dropdownRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  // Keep fetchProjects stable across activeProjectId changes. Prior deps
+  // on activeProjectId caused handleCreate's fetchProjects() call to run
+  // with a stale closure and re-sync from the stale value, clobbering the
+  // freshly-set new project — visual oscillation.
   const fetchProjects = useCallback(async () => {
     try {
       const res = await fetch("/api/projects");
@@ -32,26 +37,51 @@ export function ProjectSwitcher() {
       const data = await res.json();
       const list = (data.projects ?? []) as ProjectItem[];
       setProjects(list);
-      // Track the default "General" project
       const general = list.find((p) => p.name === "General");
       if (general) setDefaultProjectId(general.id);
-      // If no active project, pick General (or first)
-      if (!activeProjectId && list.length > 0) {
-        const pick = general ?? list[0];
-        setActiveProject(pick.id, pick.name);
-      } else if (activeProjectId) {
-        // Ensure project name is synced on load
-        const active = list.find((p) => p.id === activeProjectId);
-        if (active) setActiveProject(active.id, active.name);
-      }
     } catch {
       // Silently fail — sidebar still renders
     }
-  }, [activeProjectId, setActiveProject]);
+  }, [setDefaultProjectId]);
 
   useEffect(() => {
     fetchProjects();
   }, [fetchProjects]);
+
+  useEffect(() => {
+    if (activeProjectId || projects.length === 0) return;
+    const general = projects.find((p) => p.name === "General");
+    const pick = general ?? projects[0];
+    setActiveProject(pick.id, pick.name);
+  }, [projects, activeProjectId, setActiveProject]);
+
+  const nameSyncedRef = useRef(false);
+  useEffect(() => {
+    if (nameSyncedRef.current) return;
+    if (!activeProjectId || projects.length === 0) return;
+    const active = projects.find((p) => p.id === activeProjectId);
+    if (active) {
+      setActiveProject(active.id, active.name);
+      nameSyncedRef.current = true;
+    }
+  }, [projects, activeProjectId, setActiveProject]);
+
+  // R3-A: recover from a stale `activeProjectId` that no longer matches any
+  // server-side project (deleted, different user, old localStorage). Without
+  // this, the button stays on "Loading..." forever because the default-
+  // selection effect above skips when `activeProjectId` is truthy.
+  const staleCheckedRef = useRef(false);
+  useEffect(() => {
+    if (staleCheckedRef.current) return;
+    if (!activeProjectId || projects.length === 0) return;
+    const exists = projects.some((p) => p.id === activeProjectId);
+    if (!exists) {
+      const general = projects.find((p) => p.name === "General");
+      const pick = general ?? projects[0];
+      setActiveProject(pick.id, pick.name);
+    }
+    staleCheckedRef.current = true;
+  }, [projects, activeProjectId, setActiveProject]);
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -106,7 +136,7 @@ export function ProjectSwitcher() {
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-[13px]">📁</span>
           <span className="text-xs font-semibold text-text-primary truncate">
-            {activeProject?.name ?? "Loading..."}
+            {activeProject?.name ?? (activeProjectName && activeProjectName !== "Workspace" ? activeProjectName : "Loading...")}
           </span>
         </div>
         <span className="text-[10px] text-text-secondary shrink-0">▾</span>

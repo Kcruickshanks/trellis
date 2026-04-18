@@ -11,6 +11,7 @@ export function Sidebar() {
   const toggleSidebar = useWorkspaceStore((s) => s.toggleSidebar);
   const sections = useWorkspaceStore((s) => s.sidebarSections);
   const toggleSection = useWorkspaceStore((s) => s.toggleSection);
+  const onboardingDismissed = useWorkspaceStore((s) => s.onboardingDismissed);
 
   return (
     <>
@@ -34,6 +35,8 @@ export function Sidebar() {
           <CollapsedIcon emoji="➕" label="Add teammate" href="/interview?type=specialist" />
         </div>
         <div className="flex-1" />
+        <CollapsedIcon emoji="&#9881;" label="Settings" href="/settings" />
+        <div className="mt-1" />
         <UserArea collapsed />
       </div>
 
@@ -82,6 +85,7 @@ export function Sidebar() {
             open={sections.team}
             onToggle={() => toggleSection("team")}
             action={{ label: "Add teammate", href: "/interview?type=specialist" }}
+            pulseAction={!onboardingDismissed}
           >
             <TeamList />
           </SidebarSection>
@@ -101,12 +105,14 @@ function SidebarSection({
   open,
   onToggle,
   action,
+  pulseAction,
   children,
 }: {
   label: string;
   open: boolean;
   onToggle: () => void;
   action?: { label: string; href: string };
+  pulseAction?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -132,7 +138,7 @@ function SidebarSection({
         {action && (
           <a
             href={action.href}
-            className="w-[18px] h-[18px] flex items-center justify-center rounded text-accent-primary text-sm font-light hover:bg-bg-surface transition-colors"
+            className={`w-[18px] h-[18px] flex items-center justify-center rounded text-accent-primary text-sm font-light hover:bg-bg-surface transition-colors${pulseAction ? " animate-gentle-pulse" : ""}`}
             title={action.label}
             style={{ transitionDuration: "var(--duration-micro)" }}
           >

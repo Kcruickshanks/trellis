@@ -19,6 +19,7 @@ import type { TaskBrief } from "../orchestrator/types";
 export type WorkflowRunStatus =
   | "running"
   | "held"
+  | "awaiting_gap"
   | "done"
   | "cancelled"
   | "abandoned";
@@ -145,6 +146,13 @@ export interface WorkflowRun {
   /** HITL checkpoint — non-null when the run is paused for user decision */
   checkpoint: CheckpointRecord | null;
 
+  /**
+   * Bug 7: missing specialist archetype this run is waiting for. Non-null
+   * only when `status === 'awaiting_gap'`. On interview finalize, a newly
+   * created agent with matching archetype triggers auto-resume.
+   */
+  gapArchetype: string | null;
+
   startedAt: Date;
   updatedAt: Date;
   endedAt: Date | null;
@@ -163,6 +171,16 @@ export interface CreateRunInput {
   triggerSource?: TriggerSource; // defaults to "chat"
   triggerMetadata?: Record<string, unknown>;
   templateId?: string | null;
+  /**
+   * Bug 7: when provided, creates the run with status='awaiting_gap' and
+   * stores the missing archetype so interview finalize can auto-resume.
+   */
+  gapArchetype?: string;
+}
+
+export interface FindPendingGapRunsInput {
+  userId: string;
+  archetype: string;
 }
 
 export interface SetBriefsInput {
@@ -269,6 +287,13 @@ export interface WorkflowModule {
     userId: string;
     conversationId: string;
   }): Promise<WorkflowRun | null>;
+
+  /**
+   * Bug 7: find runs currently awaiting a gap-fill with the matching archetype.
+   * Ordered newest-first — caller picks the most recent. Interview finalize
+   * uses this to trigger auto-resume when a compatible agent is created.
+   */
+  findPendingGapRuns(input: FindPendingGapRunsInput): Promise<WorkflowRun[]>;
 
   // Cron maintenance — marks `running` runs older than N minutes as `abandoned`
   abandonStaleRunning(input: { olderThanMinutes: number }): Promise<number>;

@@ -162,7 +162,23 @@ export type OrchestratorEvent =
    * identified that the task needed a specialist role that doesn't exist on the team.
    * The frontend renders this as a persistent suggestion card with a [Create teammate] button.
    */
-  | { type: "gap_suggestion"; archetype: string }
+  | {
+      type: "gap_suggestion";
+      archetype: string;
+      /**
+       * Bug 7: the user's original task description. Frontend builds the
+       * interview link with this as the `context` query param so the new
+       * specialist's interview is already oriented around the waiting work.
+       */
+      userTask?: string;
+      /**
+       * Bug 7: the workflow_runs.id of the awaiting_gap run that interview
+       * finalize will auto-resume on. Only set when the orchestrator blocked
+       * dispatch via handleGapBlock; absent for informational gap suggestions
+       * attached to direct answers.
+       */
+      pendingRunId?: string;
+    }
   /**
    * Emitted once per request, BEFORE decomposition, as soon as a workflow_runs row is
    * created. Carries the UUID of the persisted run so the client can associate any
@@ -212,6 +228,18 @@ export type OrchestratorEvent =
       phase: "post_specialist" | "pre_review";
       stepIndex: number;
       totalSteps: number;
+    }
+  /**
+   * Sprint 1 HITL: yielded when a checkpoint resolves — either the user's
+   * decision arrived via POST /api/checkpoint/[runId] OR the 3-minute polling
+   * deadline expired and the orchestrator auto-continued. The client uses this
+   * to clear the CheckpointBar even when the server made the decision (timeout
+   * path), fixing the orphan-bar bug where the bar stayed visible indefinitely.
+   */
+  | {
+      type: "checkpoint_resolved";
+      runId: string;
+      resolution: "continue" | "revise" | "timeout";
     };
 
 /**
@@ -279,6 +307,14 @@ export interface HandleMessageOptions {
    * dispatched." Null when no run is displayed (e.g. fresh conversation).
    */
   activeRunId?: string | null;
+  /**
+   * Bug 7 auto-resume: when provided, the orchestrator skips the normal
+   * decision path, loads the referenced run from the DB (must be status
+   * `awaiting_gap`), flips it to `running`, and dispatches the saved task
+   * with the now-complete roster. Reuses the same runId so chat-history
+   * pills stay linked to the same workflow run across the gap fill.
+   */
+  resumeRunId?: string | null;
 }
 
 /** The orchestrator module interface */

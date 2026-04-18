@@ -16,7 +16,7 @@ import {
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
 const BodySchema = z.object({
-  message: z.string().min(1),
+  message: z.string().min(1).optional(),
   conversationId: z.string().uuid().optional(),
   projectId: z.string().uuid().optional(),
   /**
@@ -32,6 +32,15 @@ const BodySchema = z.object({
    * decomposition / dispatched specialist as deterministic source material.
    */
   activeRunId: z.string().uuid().nullable().optional(),
+  /**
+   * Bug 7 auto-resume: the chat page POSTs this when returning from the
+   * interview finalize flow. The orchestrator loads the awaiting_gap run,
+   * uses its saved user_message, and dispatches normally — the user never
+   * re-types their original request.
+   */
+  resumeRunId: z.string().uuid().optional(),
+}).refine((data) => data.message !== undefined || data.resumeRunId !== undefined, {
+  message: "Either 'message' or 'resumeRunId' is required",
 });
 
 export async function POST(req: NextRequest) {
@@ -45,7 +54,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Message is required" }, { status: 400 });
   }
 
-  const { message, conversationId: providedConvId, projectId, executionMode, activeRunId } = parsed.data;
+  const { message, conversationId: providedConvId, projectId, executionMode, activeRunId, resumeRunId } = parsed.data;
 
   // Team and session are independent of each other — run in parallel
   const [team, activeSession] = await Promise.all([
@@ -80,7 +89,7 @@ export async function POST(req: NextRequest) {
         const sessionPayload = JSON.stringify({ type: "session_id", id: activeSession.id });
         controller.enqueue(encoder.encode(`data: ${sessionPayload}\n\n`));
 
-        for await (const event of orchestrator.handleMessage(message, conversationId, user.id, activeSession.id, { executionMode, activeRunId })) {
+        for await (const event of orchestrator.handleMessage(message ?? "", conversationId, user.id, activeSession.id, { executionMode, activeRunId, resumeRunId })) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

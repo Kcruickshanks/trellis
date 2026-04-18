@@ -180,6 +180,7 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 - **Chat Fixes + Retry Robustness (57f6b50)** — COMPLETE
 - **Phase 11: Routing Simplification + Skeleton-First Workspace UX** — COMPLETE
 - **Sprint 1: HITL Foundation** — COMPLETE
+- **Sprint 2: Interview Revamp + PCP Enrichment + Bug 7 Auto-Resume** — COMPLETE
 
 ### What Phases 1-9c Delivered
 
@@ -208,6 +209,14 @@ The project is built in incremental phases. Each phase ends with something Kyle 
 22. **Phase 11 — Routing Simplification + Skeleton-First Workspace UX** — Resolves Known Gap #7 from the routing audit at `docs/orchestration-audit.md`. The 3-Haiku routing chain (`router.classifyIntent` → `assembleDirectIntentCheck` pre-check → `assembleDecomposition`) collapsed into ONE merged `team_lead_decision` call. The team lead now sees full context (PCP + memory + workspace summary + roster with triggers + archetype reference) in one place and produces `{ route, briefs, kickoffMessage, title, missingRole }` in a single forced tool call. Eliminates the asymmetric-context bugs the audit identified: router blindness (no PCP/memory/workspace), pre-check only fires on `direct`, decomposition can't re-route, and the `handleSingleAgent` silent fallback to `specialists[0]` (Riley-vs-Morgan root cause). `router.ts` + `router.test.ts` deleted entirely. New `TEAM_LEAD_DECISION_MODEL` constant reads `TRELLIS_ROUTING_MODEL` env var — one-line swap between Haiku (default, ~$0.0004/call) and Sonnet (`claude-sonnet-4-20250514`, ~$0.005/call) if Haiku stumbles on the merged task. `RoutingContext` bundle threaded through every decision point + dispatch handler (replaces 12+ positional parameters). Required `runId?` field on every streaming `OrchestratorEvent` variant; panel store `specialistTabs` rekeyed by composite `(runId, agentId)` — fixes the tab-switch corruption bug where clicking a different run pill mid-stream corrupted the displayed tab. `hydrateFromRun` MERGES tabs instead of replacing the array, so in-flight streams aren't wiped on pill click. New `workspace_open` SSE event emitted as the FIRST event in `handleMessage`, before any routing work — frontend slides the panel open in ~200ms with `<TaskPanelSkeleton />` showing the user's request + "your team is planning this…" pulse. New `workspace_close` event emitted on the direct route for graceful fadeout. Routing latency (~600-1200ms) now happens on a visible, alive-looking workspace instead of a blank chat. Haiku validation corpus (10 entries) at `src/lib/orchestrator/__tests__/routing-corpus.json` + gated vitest runner (`ROUTING_CORPUS=true npm test -- routing-corpus`) — covers Riley-vs-Morgan canary, trigger-domain mismatch, confirm pattern, gap detection, and workspace-pin direct-question cases. Telemetry: `[orchestrator] team_lead_decision: model=… latencyMs=… route=… briefs=… missingRole=…` on every routing call + boot-time `[orchestrator] TEAM_LEAD_DECISION_MODEL=…` log. Legacy `decomposeTask` function + dead synthetic-brief fallback removed from `handleSingleAgent` / `handleTeam` — prefetched briefs from the merged call are now required. Tests: 316 → 337 + 11 skipped (corpus, ROUTING_CORPUS=true gated). ✅
 
 23. **Sprint 1 — HITL Foundation** — `executionMode: "interactive"` now pauses the orchestrator between specialists. Database-backed checkpoint coordination: orchestrator writes checkpoint to `workflow_runs.checkpoint` jsonb column, sets run status to `"held"`, yields `checkpoint` SSE event, then polls DB every 2s until the user's decision arrives via `POST /api/checkpoint/[runId]`. CheckpointBar component slides up in the workspace panel with Continue / Revise buttons + 3-minute countdown. Revise flow reuses `assembleRevisionHandoff` — specialist re-runs with user feedback, new output replaces old in workspace panel, then checkpoints again (max 2 revisions). Auto mode unchanged (zero behavioral difference). `ExecutionModeToggle` in workspace panel header (Auto/Review). `maxDuration=300` on chat route for Vercel. Hydration: held runs with pending checkpoints restore CheckpointBar on page refresh. `abandonStaleRunning` extended to clean up stale `held` runs. Tests: 337 → 342 + 11 skipped. ✅
+
+24. **Sprint 2 — Interview Revamp + PCP Enrichment + Bug 7 Auto-Resume** — Three tightly-linked shipped pieces.
+
+    **(a) Adaptive interview + PCP enrichment.** Rewrote `interview-prompt.ts` with module-based discovery flow: specialist interviews now branch by archetype and probe domain-specific discovery topics (e.g., Researcher asks about sources + verification habits, Writer asks about voice + audience). 7 new PCP sections added via migration `20260416_006_pcp_new_sections.sql`: `operating_rhythms`, `dependencies`, `friction_points`, `quality_standards`, `delegation_boundaries`, `mental_models`, `tools_and_systems`. Interview extracts richer user-level context alongside agent data via the `extract_data` tool's `contextSection` field — populates the PCP on the fly during conversation. New `PcpLearningIndicator` component shows what sections were populated during the interview. New `interview-modules.ts` holds per-archetype discovery guidance as pure data. Settings page (`/settings`) added with account reset (full data wipe) + guided onboarding replay.
+
+    **(b) Bug 7 auto-resume (gap-block → create agent → resume).** Orchestrator now persists gap-blocked tasks as `workflow_runs` rows with `status='awaiting_gap'` and `gap_archetype` set to the missing role. Interview finalize emits `resume_available` SSE event when a newly-created agent matches a pending gap run's archetype — chat page receives `?resume=<runId>` URL param, shows `ResumeBanner` with 3-second countdown, and auto-POSTs resume to `/api/chat`. Orchestrator loads the saved `user_message` and dispatches the original task with the complete roster. User never re-types their request. `workflow.findPendingGapRuns({ userId, archetype })` does the lookup; `workflow_runs.gap_archetype` column added via migration `20260416_008_workflow_runs_awaiting_gap.sql`. Falls back to `ResumeBanner` on chat mount via DB check (`findPendingGapRuns` cross-referenced against current team archetypes) if the URL propagation chain broke — structurally robust, not URL-dependent.
+
+    **(c) Auto-resume hardening (six compound fixes from 5 rounds of testing).** Archetype case-normalization at every read/write boundary (`finalizeInterview` validates + lowercases before DB insert; `workflow.createRun` + `findPendingGapRuns` both normalize; `handleGapBlock` validates against `ARCHETYPES` enum). `workflow_runs.status` CHECK constraint widened via migration `20260418_001_workflow_runs_status_check_awaiting_gap.sql` to include `'awaiting_gap'` — the original `20260413_001` constraint whitelist didn't include it, so every gap-block create was silently failing with `workflow_runs_status_check` violation for five rounds before the constraint was discovered. `handleDirect` emits `workspace_close` at completion so the skeleton from a prior workspace_open doesn't linger. Server + client both clear stuck skeleton on orchestrator error. `resumeRunId` persisted to `sessionStorage` so refresh during countdown doesn't orphan the pending run. `handleMessage` defers finalize of the resumed gap run to AFTER dispatch success (not before) — preserves original task if Haiku/dispatch throws. `InterviewChat.sendMessage` resets `resumeInfoRef` at stream start, not inside the `finalized` case — defense against future SSE event re-ordering. DB-backed auto-resume detection on chat mount picks up pending gap runs when the URL chain breaks. Full diagnostic telemetry: `[orchestrator] handleGapBlock ENTRY/persisted=true/FAILED`, `[interview] finalized: archetype=X→Y pendingRuns=N resumeEmitted=bool`, `[chat] intro effect: resume=X skipped=bool`, `[chat] mount: DB-backed resume`. Dead `/api/interview/[sessionId]/finalize/route.ts` deleted (InterviewChat only uses `/api/interview/message`). Tests: 342 + 11 skipped (unchanged). ✅
 
 ### Phase 6b: Onboarding + Team Lead Creation
 
@@ -335,6 +344,20 @@ The frontend doesn't have a strong information architecture yet — it's mostly 
 - Live stats: sources found, step X/Y, time elapsed, confidence score
 - Progress: organic vine grows horizontally beneath active card
 
+### Post-Phase 11 Roadmap (Active)
+
+9-sprint sequence decided 2026-04-15. Full details at `docs/roadmap-post-phase11.md`.
+
+1. **Sprint 1**: HITL foundation (approve-between-specialists)
+2. **Sprint 2**: Mid-stream interrupt
+3. **Sprint M**: Memory upgrade (5-piece package) — fully planned at `docs/sprint-m-memory-upgrade.md`
+4. **Sprint M.5**: Cost governance (workflow limits, budget caps, pricing tiers)
+5. **Sprint 3**: Project-as-homepage + project interview + silent context injection
+6. **Sprint 4**: Tool registry refactor (pluggable adapter interface)
+7. **Sprint 5**: Runtime + data upload (Vercel Sandbox, artifacts, charts)
+8. **Sprint 6**: Google Drive (read-only)
+9. **Sprint 7**: Write scopes + Notion/Slack/Gmail adapters
+
 ### Future Phases (Post-MVP)
 
 These are designed but not scheduled:
@@ -362,19 +385,21 @@ Resolved in Phase 8c. Team lead now decomposes requests into scoped task briefs 
 
 **Related UX vision (still open)**: Kyle envisions a side-by-side editor for content tasks — left panel for conversation/status, right panel for the live deliverable where users can edit and collaborate with agents. This replaces chat bubbles for content work and would be part of the Execution Theater evolution.
 
-### 2. Researcher architecture: one adaptive vs. multiple domain-locked — HIGH (OPEN DECISION)
+### 2. ~~Researcher architecture: one adaptive vs. multiple domain-locked~~ — RESOLVED (Sprint 3 plan)
 
-When a user creates a domain-specific researcher (e.g., UC/biologics), then asks about an unrelated topic, the same researcher handles it with mismatched domain context. Options analyzed: multiple domain-locked researchers (routing nightmare), one generalist (loses specialization), or hybrid. Recommendation leans toward one adaptive researcher per user with domain expertise from memories/PCP, not identity. Kyle is thinking on this. See `memory/project_researcher_architecture.md` for full analysis.
+Resolved by the "silent project context injection" approach planned for Sprint 3 (see `docs/roadmap-post-phase11.md`). Instead of project-scoped agents (which Kyle's sister flagged as too cumbersome), projects capture context via a lightweight interview at creation time. Each agent's prompt silently gets the active project's `context_brief` injected at dispatch. One adaptive researcher per user — domain expertise comes from project context + memories, not identity. No `agents.project_id` column needed.
 
-### 3. PCP does not evolve from conversations — MEDIUM
+### 3. PCP does not evolve from conversations — PLANNED (Sprint M)
 
-The Personal Context Profile is populated at onboarding and never updated afterward. When a user's needs change, the PCP stays frozen. Memories capture the new context, but don't flow back into PCP sections.
+Sprint 2's adaptive interview now enriches the PCP during interview flows (7 new sections + `extract_data` tool extracts `contextSection` values inline). The remaining gap is the chat-time path: memories captured during conversations don't flow back into PCP sections.
 
-**What's needed:** A memory → PCP update pathway. The `UpdateSource` type already includes `'memory'` and the `context-profile` module has `proposeUpdate()` (currently auto-accepts). The architecture is ready — this is wiring, not redesign.
+**Planned fix (Sprint M, Piece 5):** Team lead gets a `propose_pcp_update` tool during review. When the team lead notices something identity-level about the user, it proposes a PCP update. Updates land as `status: 'pending_review'` for user confirmation. `proposeUpdate()` already exists and auto-accepts — Sprint M changes it to pending-state for agent-initiated proposals while preserving auto-apply for user-initiated updates. Full plan at `docs/sprint-m-memory-upgrade.md`.
 
-### 4. Token budget enforcement before scaling — MEDIUM
+### 4. Token budget enforcement before scaling — PLANNED (Sprint M.5)
 
 Research agents with loosened limits can cost $0.08-0.12 per deep query. Per-session/per-day budget caps with UI warnings need to be wired before opening to real users. The session system has `token_usage` tracking and `budget` fields designed for this — plumbing is ready, enforcement is not.
+
+**Planned fix (Sprint M.5 — Cost Governance):** Dedicated sprint immediately after Sprint M. Consumes Sprint M's cost telemetry hooks (`sessions.memory_operation_costs`, `memory_reconciliations` cost fields). Builds: per-user-per-day cost rollup, workflow/dispatch limits per pricing tier (Free/Pro/Team), pre-dispatch budget checks with friendly warning UX. Scheduled before runtime (Sprint 5) where per-user costs start mattering. See `docs/roadmap-post-phase11.md`.
 
 ### 5. Conversation summarization — MEDIUM
 
@@ -494,6 +519,14 @@ Full audit at `docs/orchestration-audit.md`. Resolved in Phase 11 via a simpler 
 - **Max 2 revision rounds per checkpoint** (Sprint 1): After 2 revisions of the same specialist at the same checkpoint, auto-continue to prevent infinite loops. The user can still give feedback on the next message.
 - **`workflow_runs.checkpoint` jsonb column** (Sprint 1): Single column holds the active checkpoint record (agentId, agentName, phase, stepIndex, totalSteps, createdAt, decision). `decision` is null while waiting, populated when the user responds. Overwritten on each new checkpoint (only one active per run). No index needed — reads are always by primary key.
 - **`held` status now actively used** (Sprint 1): Previously forward-declared but never written. Now set by `awaitCheckpoint` and cleared when the decision arrives or timeout fires. `abandonStaleRunning` extended to clean up both `running` and `held` runs older than the threshold.
+- **Update CHECK constraints alongside new enum values** (Sprint 2 lesson): PostgreSQL CHECK constraints that whitelist specific values must be widened in the SAME migration that introduces a new value. `20260416_008` added the `gap_archetype` column + `awaiting_gap` status in app code but left the `workflow_runs_status_check` constraint whitelist from `20260413_001` untouched. Every `createRun` with the new status failed silently for 5 rounds of debugging because `handleGapBlock`'s try/catch swallowed the violation. Fix: migration `20260418_001_workflow_runs_status_check_awaiting_gap.sql` drops and re-adds the constraint with the full current set (`running`, `held`, `awaiting_gap`, `done`, `cancelled`, `abandoned`). Always grep for `CHECK.*IN.*(<column>)` before adding a new enum value to an existing TEXT column.
+- **Adaptive interview + per-archetype discovery modules** (Sprint 2): `interview-modules.ts` holds pure-data discovery guidance per archetype (Researcher: sources + verification habits; Writer: voice + audience; Analyst: data sources + output format; Strategist: decision cadence + frameworks). `buildInterviewSystemPrompt` in `interview-prompt.ts` merges the relevant module's topics into the interview prompt at runtime. Sonnet's interview can now probe domain-specific context without the prompt having to enumerate every archetype's concerns inline. Keeps the prompt short AND the interview deep.
+- **PCP richer + extraction flows inline** (Sprint 2): 7 new PCP sections via migration `20260416_006_pcp_new_sections.sql` (`operating_rhythms`, `dependencies`, `friction_points`, `quality_standards`, `delegation_boundaries`, `mental_models`, `tools_and_systems`) capture operational reality, not just preferences. The interview's `extract_data` tool call includes a `contextSection` field; when Sonnet identifies a PCP-worthy learning it populates that section inline during the conversation. `PcpLearningIndicator` component shows the user which sections were populated. Memory-update pathway (chat → PCP) is still open (Sprint M), but the onboarding path now produces a deep PCP from the start.
+- **Settings page with account reset + onboarding replay** (Sprint 2): `/settings` exposes account actions — full data wipe (via `user.resetAccount`) + guided onboarding replay (re-runs the team-lead interview + first specialist creation). `ConfirmationDialog` component handles destructive actions with Greenhouse Minimal styling. `users.display_name` column added via migration `20260416_007_users_display_name.sql` + optional field in sign-up flow.
+- **Bug 7 auto-resume via awaiting_gap workflow_runs + DB-backed fallback** (Sprint 2): `handleGapBlock` in orchestrator persists the stranded task as `workflow_runs` row (status=`'awaiting_gap'`, `gap_archetype` populated, `user_message` saved). Interview finalize queries `findPendingGapRuns({ userId, archetype })` and emits `resume_available` SSE event with `{ runId, conversationId }`. Interview page builds `/chat?conversation=X&resume=<runId>` navigation; ChatPanel's resume-read effect picks up the param, persists to `sessionStorage` for refresh safety, and shows `ResumeBanner` with 3-second countdown before POST-ing resume. User never re-types their request. DB-backed fallback in `loadMessagesAndHydrateWorkflow` queries `/api/team` + scans for awaiting_gap runs with matching archetype → triggers ResumeBanner even if URL propagation breaks. Structurally robust: URL, SSE, sessionStorage, or the R3-D intro gate can each fail and the fallback catches it. Functional `setResumeRunId((prev) => prev ?? resumable.id)` prevents double-firing.
+- **Archetype case-normalization at every boundary** (Sprint 2): Sonnet's `extract_data` tool call for `archetype` is instructed (not enforced) to use lowercase IDs. If it ever title-cases "Writer", downstream features that key on archetype (memory-type selector, tool resolution, pipeline detection, findPendingGapRuns) silently degrade. Fix: `finalizeInterview` in `agent-management/index.ts` lowercases + validates against the `ARCHETYPES` enum before insert (throws if invalid — loud fail instead of silent corruption). `workflow.createRun` + `findPendingGapRuns` + `handleGapBlock` all normalize at their boundary too. `capitalizeFirst` hardened to lowercase input first.
+- **`handleDirect` emits `workspace_close` at completion** (Sprint 2): Previously only the routing-level direct branch emitted the event. The `handleDirect`-level emit covers two cases Round 2's routing-level close missed: (a) `handleDirect` reached as a fallback from `handleSingleAgent` (invalid agentId Phase 11 path) where a prior `workspace_open` may have fired, (b) panel hygiene when user had the panel open from a prior run and then sent a direct-route message. Client handler is idempotent.
+- **Resume-load defers finalize to after dispatch success** (Sprint 2): Previously `handleMessage` finalized the resumed gap run (`status: "abandoned"`) BEFORE the decision call. If Haiku threw in the next 500ms, the `awaiting_gap` row was gone and the original task was lost. Now captures `resumedGapRunId`, defers, and finalizes AFTER the dispatch `yield*` completes in the try block. Catch block preserves the gap run so the user can retry.
 
 ---
 
@@ -520,7 +553,8 @@ src/
     team/                 → Team CRUD + Content Team seeding ✅
     conversation/         → Message persistence + conversation CRUD ✅
     agent-management/     → Agent CRUD + Interview ✅
-      interview-prompt.ts → Meta-prompts for team lead + specialist interviews
+      interview-prompt.ts → Meta-prompts for team lead + specialist interviews (adaptive per-archetype — Sprint 2)
+      interview-modules.ts → Per-archetype discovery topics + probe guidance (pure data, Sprint 2)
       extraction.ts       → Parse [EXTRACT: {...}] markers (incl. contextSection, agentStructure)
       archetypes.ts       → 7 archetype definitions (incl. team_lead)
     context-profile/      → Personal Context Profile (PCP) — 7 sections ✅
@@ -566,6 +600,7 @@ src/
     interview/error.tsx   → Error boundary for interview ✅
     team/page.tsx         → Team roster with sidebar layout (trading card grid + detail panel) ✅
     team/error.tsx        → Error boundary for team ✅
+    settings/page.tsx     → Settings (account reset + guided onboarding replay) — Sprint 2 ✅
     page.tsx              → Landing page (public) ✅
   middleware.ts           → Route protection + auth token refresh ✅
   components/
@@ -584,8 +619,9 @@ src/
       SpecialistTabContent.tsx → Composite (runId, agentId) tab lookup, markdown stream, source pills
       RunHistoryStrip.tsx → Run history pills with inline title edit
       CheckpointBar.tsx  → Sprint 1 HITL: Continue/Revise buttons + countdown timer
-    chat/                 → ChatPanel, MessageInput, MessageBubble ✅
-    interview/            → InterviewChat, LiveCardPreview, ArchetypePicker ✅
+    chat/                 → ChatPanel, MessageInput, MessageBubble, ResumeBanner (Sprint 2 auto-resume) ✅
+    interview/            → InterviewChat, LiveCardPreview, ArchetypePicker, PcpLearningIndicator (Sprint 2) ✅
+    settings/             → ConfirmationDialog (destructive-action confirmation) — Sprint 2 ✅
     ui/                   → shadcn/ui components + Skeleton ✅
 docs/                     → Historical only (all active docs consolidated in this CLAUDE.md)
 ```

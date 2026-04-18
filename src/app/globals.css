@@ -157,6 +157,11 @@ body::before {
   50% { opacity: 1; transform: scale(1.5); }
 }
 
+@keyframes typing-dot {
+  0%, 60%, 100% { opacity: 0.3; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
+
 /* Prevent bottom margin jump on last element during streaming */
 .streaming-content > :last-child {
   margin-bottom: 0;
@@ -166,6 +171,17 @@ body::before {
 .prose a {
   overflow-wrap: break-word;
   word-break: break-all;
+}
+
+/* Gentle pulse animation — sidebar "add teammate" nudge */
+@keyframes gentle-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(27, 67, 50, 0.4); }
+  50% { box-shadow: 0 0 0 6px rgba(27, 67, 50, 0); }
+}
+
+.animate-gentle-pulse {
+  animation: gentle-pulse 2s ease-in-out infinite;
+  border-radius: 4px;
 }
 
 /* Agent editor input fields */

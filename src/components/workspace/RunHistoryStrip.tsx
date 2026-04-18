@@ -456,10 +456,13 @@ function truncateAtWordBoundary(text: string, maxChars: number): string {
   return head.slice(0, cutAt).trimEnd() + "…";
 }
 
+// Candidate for future extraction to a shared util when a second consumer
+// (agent card "Created 3d ago", memory timestamps) lands.
 function formatRelativeTime(isoString: string): string {
   const then = new Date(isoString).getTime();
   if (Number.isNaN(then)) return "—";
-  const seconds = Math.floor((Date.now() - then) / 1000);
+  const elapsedMs = Date.now() - then;
+  const seconds = Math.floor(elapsedMs / 1000);
   if (seconds < 30) return "now";
   const minutes = Math.floor(seconds / 60);
   if (minutes < 1) return "now";
@@ -467,6 +470,10 @@ function formatRelativeTime(isoString: string): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h`;
   const days = Math.floor(hours / 24);
+  // R3-B: added "today" bucket so pills from the current day (but >24h
+  // elapsed — rare, but possible around midnight + long sessions) don't
+  // fall into "yesterday" by mistake.
+  if (days === 0) return "today";
   if (days === 1) return "yesterday";
   if (days < 7) return `${days}d`;
   return new Date(isoString).toLocaleDateString(undefined, {

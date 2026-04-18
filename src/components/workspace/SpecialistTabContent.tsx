@@ -225,13 +225,14 @@ function Toolbar({
   const briefs = usePanelStore((s) => s.briefs);
   const taskStatuses = usePanelStore((s) => s.taskStatuses);
   const revisionInfo = usePanelStore((s) => s.revisionInfo);
+  const activeRunId = usePanelStore((s) => s.activeRunId);
 
   const archetypeData = archetype ? ARCHETYPES[archetype] : null;
   const color = archetypeData?.color ?? "var(--color-accent-soft)";
   const emoji = archetypeData?.emoji ?? "✦";
   const brief = briefs.find((b) => b.agentId === agentId);
   const status = taskStatuses[agentId];
-  const revision = revisionInfo[agentId];
+  const revision = activeRunId ? revisionInfo[activeRunId]?.[agentId] : undefined;
 
   const handleCopy = () => {
     navigator.clipboard.writeText(content).then(() => {

@@ -9,6 +9,7 @@ import type {
 import { buildInterviewSystemPrompt, buildTeamLeadInterviewPrompt } from "./interview-prompt";
 import { validateAgentStructure } from "./extraction";
 import type { AgentStructure } from "./extraction";
+import { ARCHETYPES } from "./archetypes";
 
 const INTERVIEW_MODEL = "claude-sonnet-4-20250514";
 const INTERVIEW_MAX_TOKENS = 2048;
@@ -24,7 +25,7 @@ const EXTRACT_TOOL: Tool = {
         type: "string",
         enum: ["name", "archetype", "avatarEmoji", "personalitySummary", "domain",
                "systemPrompt", "agentStructure", "contextSection", "userContext", "phase",
-               "taskFamily"],
+               "taskFamily", "userName"],
         description: "The type of data being extracted.",
       },
       value: {
@@ -95,6 +96,10 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
   async function* sendInterviewMessage(
     sessionId: string,
     message: string,
+    options?: {
+      /** PCP sections fetched in the API route (Layer 2 isolation) */
+      pcpSections?: Array<{ sectionKey: string; content: string }>;
+    },
   ): AsyncIterable<InterviewEvent> {
     const session = await getInterviewSession(sessionId);
     if (!session) {
@@ -141,6 +146,7 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
           archetype: a.archetype,
         })),
         userContext,
+        pcpSections: options?.pcpSections,
       });
     }
 
@@ -191,6 +197,16 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
             .from("users")
             .update({ context: mergedContext })
             .eq("id", session.userId);
+        } else if (field === "userName") {
+          // Save user's display name to the users table
+          const displayName = typeof value === "string" ? value.trim() : "";
+          if (displayName) {
+            await db
+              .from("users")
+              .update({ display_name: displayName })
+              .eq("id", session.userId);
+            yield { type: "extraction", field: "userName", value: displayName };
+          }
         } else if (field === "phase") {
           yield { type: "phase_change", phase: value as string };
         } else if (field === "systemPrompt") {
@@ -258,16 +274,30 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
 
     // Validate required fields
     const name = extracted.name as string | undefined;
-    const archetype = extracted.archetype as string | undefined;
+    const rawArchetype = extracted.archetype as string | undefined;
     const systemPrompt = extracted.systemPrompt as string | undefined;
 
-    if (!name || !archetype || !systemPrompt) {
+    if (!name || !rawArchetype || !systemPrompt) {
       throw new Error(
         `Interview incomplete. Missing: ${[
           !name && "name",
-          !archetype && "archetype",
+          !rawArchetype && "archetype",
           !systemPrompt && "systemPrompt",
         ].filter(Boolean).join(", ")}`,
+      );
+    }
+
+    // Normalize archetype to lowercase and validate against the canonical enum.
+    // Sonnet's extract_data tool is instructed to use lowercase IDs (see
+    // interview-prompt.ts), but the tool schema doesn't enforce it — if Sonnet
+    // ever emits "Writer" or "RESEARCHER", downstream archetype-keyed features
+    // (gap match, memory-type selector, tool resolution, pipeline detection)
+    // silently fall back to defaults. Fail loudly at the write boundary instead.
+    const archetype = rawArchetype.trim().toLowerCase();
+    const allowedArchetypes = new Set(Object.keys(ARCHETYPES));
+    if (!allowedArchetypes.has(archetype)) {
+      throw new Error(
+        `Interview produced invalid archetype: "${rawArchetype}" (normalized: "${archetype}"). Must be one of: ${Array.from(allowedArchetypes).join(", ")}`,
       );
     }
 
@@ -449,5 +479,10 @@ function mapAgentRow(row: Record<string, unknown>): Agent {
 }
 
 function capitalizeFirst(str: string): string {
-  return str.charAt(0).toUpperCase() + str.slice(1);
+  // Lowercase-first so inputs like "RESEARCHER" or "reseArcher" normalize to
+  // "Researcher". Callers can then rely on title-case output regardless of
+  // input case drift (e.g., if Sonnet's extraction ever varies).
+  if (!str) return str;
+  const lower = str.toLowerCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
 }

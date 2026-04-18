@@ -294,7 +294,7 @@ export function TaskPanel({ briefs, taskStatuses }: TaskPanelProps) {
               status={taskStatuses[brief.agentId] ?? "pending"}
               index={i}
               hasSpecialistTab={specialistIds.has(brief.agentId)}
-              revisionInfo={revisionInfo[brief.agentId]}
+              revisionInfo={activeRunId ? revisionInfo[activeRunId]?.[brief.agentId] : undefined}
             />
           ))}
         </AnimatePresence>

@@ -72,6 +72,14 @@ Piggybacks entirely on Sprint M plumbing (Piece 2 reconciler, Piece 5 proposal f
 
 Toggle in workspace panel header (evolution of Sprint 1's Auto/Review toggle). Contextual suggestion: on vague or multi-directional first messages, Team Lead proactively offers *"This feels like something we should work on together — want to switch to Brainstorm mode?"* Mode selection becomes a relationship moment, not a settings panel.
 
+### Specialist-question prediction during decomposition (BM-Core)
+
+Pre-brief clarifying questions (above) catch **user-intent ambiguity** at the team-lead level. They don't catch **domain-specific ambiguity** the specialist would have once they receive the brief (e.g., a CRM-research brief that doesn't say "US-only or global?"). Specialists never talk to the user directly, so that ambiguity either gets guessed (risk) or surfaces post-hoc via the review / ask_user path (late).
+
+Fix: during decomposition, the team lead's prompt explicitly asks *"For each brief, what domain-specific questions would this specialist likely have that aren't answered here?"* Surfaced questions get handled one of two ways: (a) answered from PCP/memory when the answer is there, or (b) bundled into the pre-brief ask to the user. Rides on BM-Core's pre-brief infrastructure — a prompt change, not a new orchestrator capability.
+
+**Trade-off.** The team lead is guessing what the specialist would ask — hit rate is lower than the real thing. The richer alternative is a mid-dispatch clarification gate where the specialist emits a `needs_clarification` signal on brief receipt and the orchestrator pauses + round-trips to the team lead + user. That's a new orchestrator capability (pause/resume + SSE event + UI) and is deferred until post-BM-Core. If BM-Core data shows the prompt-level prediction misses material domain ambiguity, evaluate the gate then.
+
 ### Sprint BM-Graph — Conditional Sprint
 
 Brainstorm Mode's Live Task Web UI reworks the horizontal lineup into an interactive node graph. Agents = nodes, dependencies = edges. Node states: `queued / briefing / working / needs-you / done / user-edited`. Questions pulse on nodes (non-blocking). Clicking opens a side drawer (not a popup — popups fight text editing) via a content-type adapter interface. Auto-fit by default. Explicitly the evolution of Execution Theater planned in Phase 7b — vine-like connection animations, glow pulses, completion blooms — leveled up into genuine graph interaction.

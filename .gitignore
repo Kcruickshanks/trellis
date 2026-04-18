@@ -47,3 +47,6 @@ next-env.d.ts
 # local claude code settings and brainstorm workspaces
 .claude/
 .superpowers/
+
+# supabase CLI runtime state (contains link pooler URL with password)
+supabase/.temp/

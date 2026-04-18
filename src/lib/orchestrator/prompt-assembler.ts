@@ -4,6 +4,7 @@ import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
 import type { Tool, ToolCall } from "../agent-execution/types";
 import { getArchetype } from "../agent-management/archetypes";
+import { buildVoiceBlock } from "../voice-block";
 
 const SPECIALIST_GUARDRAIL = `\n\nIMPORTANT — Specialist Rules:
 - Focus ONLY on YOUR role's part of the task. If you are a Researcher, research. If you are a Writer, write. Do not do other specialists' work.
@@ -150,6 +151,16 @@ export function buildMemoryBlock(memories: ScoredMemory[], tokenBudget = 800): s
 export function compileSystemPrompt(
   agent: AgentTemplate,
   contextSections?: ContextSection[],
+  /**
+   * When provided (string OR explicit null), appends the universal Voice & Tone
+   * block so this prompt feels like a named colleague to the user. Caller signals
+   * "I'm a user-facing surface" by passing this parameter at all — even with a
+   * null value (fresh user, name not captured yet). Caller signals "I'm a
+   * specialist / deliverable-production surface" by omitting it entirely
+   * (undefined), which skips the voice block so the handoff stays rich and
+   * focused on methodology, not conversational rules.
+   */
+  displayName?: string | null,
 ): string {
   const hasStructuredFields = typeof agent.steps === 'string' && agent.steps.trim() !== '';
 
@@ -190,6 +201,14 @@ You are part of Trellis, an AI team platform where users build personalized team
     prompt += buildPcpBlock(contextSections);
   }
 
+  // Universal voice block — appended last so it references any user context
+  // rendered above (PCP communication_style, etc.). Only fires when the caller
+  // signals a user-facing surface by passing displayName (string OR null).
+  // Specialist / deliverable paths omit the parameter entirely.
+  if (displayName !== undefined) {
+    prompt += buildVoiceBlock(displayName, contextSections);
+  }
+
   return prompt;
 }
 
@@ -208,6 +227,7 @@ export function assembleDirectHandoff(
   contextSections?: ContextSection[],
   memoryBlock?: string,
   workspaceBlock?: string | null,
+  displayName?: string | null,
 ): HandoffEnvelope {
   let systemPrompt = directPrompt;
 
@@ -217,6 +237,12 @@ export function assembleDirectHandoff(
 
   if (contextSections && contextSections.length > 0) {
     systemPrompt += buildPcpBlock(contextSections);
+  }
+
+  // Voice block after PCP so it can reference the user's communication_style
+  // rendered above. Only injected on user-facing surface (direct answer).
+  if (displayName !== undefined) {
+    systemPrompt += buildVoiceBlock(displayName, contextSections);
   }
 
   const userContent = workspaceBlock ? message + workspaceBlock : message;
@@ -1167,6 +1193,7 @@ export function assembleReviewHandoff(
   history?: ChatMessage[],
   briefs?: TaskBrief[],
   toolUsage?: Map<string, ToolCounts>,
+  displayName?: string | null,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
   // Check if any specialist is a researcher — triggers research-specific review criteria
   const researcherOutputs = specialistOutputs.filter((o) => o.archetype === "researcher");
@@ -1218,6 +1245,13 @@ Do NOT flag a specialist as unresearched just because the output doesn't list UR
 
   if (contextSections && contextSections.length > 0) {
     systemPrompt += buildPcpBlock(contextSections);
+  }
+
+  // Voice block — review can lead to ask_user / synthesis that flows to the
+  // user, so the reviewing team lead benefits from the same voice rules the
+  // direct-answer surface gets.
+  if (displayName !== undefined) {
+    systemPrompt += buildVoiceBlock(displayName, contextSections);
   }
 
   const outputSections: string[] = [`## Original User Request\n${userMessage}`];
@@ -1288,6 +1322,7 @@ export function assembleSynthesisHandoff(
   contextSections?: ContextSection[],
   memoryBlock?: string,
   briefMode = false,
+  displayName?: string | null,
 ): HandoffEnvelope {
   let systemPrompt = directPrompt;
 
@@ -1318,6 +1353,12 @@ INSTEAD, briefly acknowledge the work is done and guide the user on what to look
 
   if (contextSections && contextSections.length > 0) {
     systemPrompt += buildPcpBlock(contextSections);
+  }
+
+  // Voice block — synthesis IS the team lead speaking directly to the user,
+  // so this is one of the most important surfaces to feel personal.
+  if (displayName !== undefined) {
+    systemPrompt += buildVoiceBlock(displayName, contextSections);
   }
 
   const outputSections = [

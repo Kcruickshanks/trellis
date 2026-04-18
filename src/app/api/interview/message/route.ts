@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { agentManagementModule, contextProfileModule, workflowModule } from "@/lib/modules";
+import { agentManagementModule, contextProfileModule, userModule, workflowModule } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import type { SectionKey } from "@/lib/context-profile/types";
 
@@ -46,7 +46,8 @@ export async function POST(req: NextRequest) {
   }
 
   // Fetch PCP sections for the specialist interview (adaptive questions based on user's domain)
-  // This stays in the API route (adapter layer) to preserve Layer 2 module isolation.
+  // AND the user's display name for the voice block. Both stay in the API route (adapter
+  // layer) to preserve Layer 2 module isolation.
   let pcpSections: Array<{ sectionKey: string; content: string }> | undefined;
   if (interviewSession.sessionType !== "team_lead") {
     try {
@@ -59,11 +60,16 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  const displayName = await userModule.getDisplayName(user.id).catch((err) => {
+    console.warn("[interview] getDisplayName failed (non-fatal):", err?.message ?? err);
+    return null;
+  });
+
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
       try {
-        for await (const event of agentManagementModule.sendInterviewMessage(sessionId, message, { pcpSections })) {
+        for await (const event of agentManagementModule.sendInterviewMessage(sessionId, message, { pcpSections, displayName })) {
           if (event.type === "context_section_update") {
             // The agentManagement module cannot call contextProfile directly (Layer 2 isolation).
             // The API route handles the cross-module call here.
@@ -117,7 +123,7 @@ export async function POST(req: NextRequest) {
                 // Auto-resume chain telemetry. Grep Vercel logs for
                 // "[interview] finalized:" to see if the chain works end-to-end.
                 // If pendingRuns=0 when you expect one, the gap-block create
-                // never persisted (check migration 20260416_008) or the
+                // never persisted (check migration 202604160000008_workflow_runs_awaiting_gap) or the
                 // archetype mismatched.
                 console.log(`[interview] finalized: archetype=${rawArchetype}→${normalizedArchetype} pendingRuns=${pendingRuns.length} resumeEmitted=${!!resumeCandidate} runId=${resumeCandidate?.id ?? "none"}`);
               } catch (err) {

@@ -57,13 +57,13 @@ These docs are NOT auto-loaded. Read them when the current task calls for it.
 
 ---
 
-## Current State (2026-04-18)
+## Current State (2026-04-19)
 
 - **Active work**: Sprint M — Memory Upgrade (fully planned at `docs/sprint-m-memory-upgrade.md`).
-- **Last shipped**: Sprint 2 (Interview Revamp + PCP Enrichment + Bug 7 Auto-Resume).
+- **Last shipped**: Voice & Personality Block + Profile Editor + Supabase Auto-Migration (out-of-band polish, merged 2026-04-19).
 - **Active gaps**: PCP chat-time updates (Sprint M), token budget enforcement (Sprint M.5), conversation summarization (backlog).
 - **Modules**: 12 active Layer 2 modules.
-- **Tests**: 342 + 11 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
+- **Tests**: 355 + 11 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
 - **Post-Phase 11 plan**: sequenced by tester-value-per-ship (not calendar): Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`.
 
 ---
@@ -221,6 +221,12 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 - Trellis `## Platform Context` section injected into all agent prompts via `compileSystemPrompt()`. Prevents finding Microsoft's unrelated Trellis project.
 - Archetype behavioral protocols injected at runtime — NOT stored in DB. Update `archetypes.ts` and every agent gets it immediately.
 
+### Voice
+- **Voice rules live in `src/lib/voice-block.ts` — single source of truth.** Do NOT scatter voice/tone language across prompts (`content-team.ts`, archetype protocols, interview prompts). Add to voice-block.ts; it's appended at six call sites.
+- **Voice block injected ONLY at conversation-mode surfaces** (team lead direct, review, synthesis, team-lead interview, specialist interview). Specialist dispatch + revision bypass it — they produce deliverables, not chat.
+- **`displayName` threads via `HandleMessageOptions` → `RoutingContext` → assemblers.** Orchestrator does NOT import user module; the API route (chat, interview) fetches `userModule.getDisplayName(user.id)` and passes it in options. Preserves Layer 2 isolation.
+- **`compileSystemPrompt(agent, contextSections, displayName?)`** — third parameter signals "user-facing surface." `undefined` = specialist (no voice); `string | null` = conversational surface (voice appended).
+
 ### Streaming & Reliability
 - Streaming always renders Markdown. 80ms throttle.
 - `isTransientError` covers overloaded/429/5xx/network errors. Used by both `executeAgent` and `streamAgent`.
@@ -233,6 +239,13 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 - `wfSafe(runId, fn)` serializes workflow writes per run. Prevents JSONB read-modify-write races.
 - `messages.workflow_run_id` stamps specialist messages so pill clicks fetch the exact run.
 - **CHECK constraint gotcha**: When adding a new enum value to a TEXT column with `CHECK IN (...)`, widen the constraint in the SAME migration or writes fail silently under try/catch. Always grep for `CHECK.*IN.*(<column>)` first.
+
+### Migrations
+- **Migration filenames use 15-digit unique numeric prefixes**: `YYYYMMDD0000NNN_name.sql` (e.g., `202604160000007_users_display_name.sql`). Do NOT use the old `YYYYMMDD_NNN_name.sql` format — Supabase CLI collapses shared date prefixes into one version bucket and can't track them individually.
+- **Auto-applied on merge to main** via `.github/workflows/db-migrate.yml`. Runs `supabase db push` in CI using three GitHub secrets (`SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, `SUPABASE_PROJECT_ID`). Never run migrations manually in Studio.
+- **Make every migration idempotent** (`ADD COLUMN IF NOT EXISTS`, `DROP CONSTRAINT IF EXISTS` + `ADD CONSTRAINT`, `ON CONFLICT DO NOTHING`). Re-runs in staging/dev mustn't hard-fail.
+- **`supabase/.temp/` is gitignored** — contains the pooler URL with the embedded DB password.
+- **When schema changes seem absent after push**: issue `NOTIFY pgrst, 'reload schema';` to refresh PostgREST's cache. "Could not find column X in the schema cache" is cache staleness, not a missing column.
 
 ### Interview & Identity
 - **Archetype lowercase normalization at every boundary** — Sonnet's extract_data is instructed but not enforced; `finalizeInterview`, `workflow.createRun`, `findPendingGapRuns`, `handleGapBlock` all normalize + validate against `ARCHETYPES` enum.
@@ -253,23 +266,29 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 
 ## Recent Changes (last 3 sprints, full detail)
 
-When Sprint 3 ships, Phase 11 moves to `docs/build-history.md` and Sprint 3's entry slots in.
+When the next sprint ships, the oldest entry rolls to `docs/build-history.md`.
 
-### Phase 11 — Routing Simplification + Skeleton-First Workspace UX
+### Voice & Personality Block + Profile Editor + Supabase Auto-Migration — 2026-04-19
 
-Resolves Known Gap #7 from the routing audit at `docs/orchestration-audit.md`. The 3-Haiku routing chain (`router.classifyIntent` → `assembleDirectIntentCheck` pre-check → `assembleDecomposition`) collapsed into ONE merged `team_lead_decision` call. The team lead now sees full context (PCP + memory + workspace summary + roster with triggers + archetype reference) in one place and produces `{ route, briefs, kickoffMessage, title, missingRole }` in a single forced tool call.
+Out-of-band polish prompted by testing feedback that agents still felt "AI-ish." Three connected pieces in one squash-merge from `voice-block` branch.
 
-Eliminates the asymmetric-context bugs the audit identified: router blindness (no PCP/memory/workspace), pre-check only fires on `direct`, decomposition can't re-route, and the `handleSingleAgent` silent fallback to `specialists[0]` (Riley-vs-Morgan root cause). `router.ts` + `router.test.ts` deleted entirely.
+**(a) Global voice block.** New `src/lib/voice-block.ts` is the single source of truth for how agents talk to the user: greeting rule (uses `users.display_name` when set), tone calibration from PCP `communication_style` (falls back to "warm, direct, concise"), explicit anti-AI-ish rules (no "I'd be happy to" openers, no meta-narration, no fluffy hedging, no emoji-unless-user-used-them-first, no AI em-dash tics), specific identity-question guidance that forbids the parallel-structure enumeration pattern ("You're X. You prefer Y. You value Z." — labeled in-prompt as "the AI profile-dump pattern"), and warmth-from-substance framing ("Being known should feel like talking to someone who gets it, not someone reading your file in front of you").
 
-`TEAM_LEAD_DECISION_MODEL` constant reads `TRELLIS_ROUTING_MODEL` env var — one-line swap between Haiku (default, ~$0.0004/call) and Sonnet (`claude-sonnet-4-20250514`, ~$0.005/call) if Haiku stumbles.
+Injected at SIX call sites — all user-facing: `compileSystemPrompt` (when caller opts in by passing `displayName`), `assembleDirectHandoff`, `assembleReviewHandoff`, `assembleSynthesisHandoff`, `buildTeamLeadInterviewPrompt`, `buildInterviewSystemPrompt`. Specialist dispatch + revision intentionally skip the block — they produce deliverables, not conversation. `displayName` threads via `HandleMessageOptions` → `RoutingContext` → assemblers; chat + interview API routes fetch `userModule.getDisplayName(user.id)` and pass it through, preserving Layer 2 isolation (orchestrator + agent-management don't import the user module).
 
-`RoutingContext` bundle threaded through every decision point + dispatch handler (replaces 12+ positional parameters). Required `runId?` field on every streaming `OrchestratorEvent`; panel store `specialistTabs` rekeyed by composite `(runId, agentId)` — fixes the tab-switch corruption bug where clicking a different run pill mid-stream corrupted the displayed tab. `hydrateFromRun` MERGES tabs instead of replacing, so in-flight streams aren't wiped on pill click.
+Consolidation pass: voice/tone rules stripped from `src/lib/templates/content-team.ts` (`buildBaseDirectPrompt`'s "## How to communicate" section removed) and `src/lib/agent-management/interview-prompt.ts` ("## Your Personality" blocks in both team-lead and specialist interviews). Kept in those files: methodology, pacing, routing rules, phase flow. Archetype behavioral protocols in `archetypes.ts` verified clean of voice language — nothing moved.
 
-New `workspace_open` SSE event emitted as the FIRST event in `handleMessage`, before any routing work — frontend slides the panel open in ~200ms with `<TaskPanelSkeleton />` showing the user's request + "your team is planning this…" pulse. New `workspace_close` event for direct route. Routing latency (~600-1200ms) now happens on a visible, alive-looking workspace instead of a blank chat.
+Protocol accuracy fixes in `archetypes.ts`: Researcher's "Verify Before Elaborating," Writer's "Audience First," and Engineer's "State Environment Assumptions" previously said things like "ask if you're unsure" — but specialists never talk to the user directly (they receive briefs from the team lead). Rewrote to match architectural reality: specialists state assumptions in output; the team lead confirms with the user via review/ask_user.
 
-Haiku validation corpus (10 entries) at `src/lib/orchestrator/__tests__/routing-corpus.json` + gated vitest runner (`ROUTING_CORPUS=true npm test -- routing-corpus`) covers Riley-vs-Morgan canary, trigger-domain mismatch, confirm pattern, gap detection, workspace-pin direct-question cases.
+**(b) Profile editor in Settings.** New "Your profile" section in `/settings` with display-name input + freeform "About you" textarea (4000-char cap). `PATCH /api/user/profile` accepts `{ displayName?, about? }` — display name writes to `users.display_name`, `about` writes to `context_sections.identity` with `source='user'` (auto-applies; Sprint M's `pending_review` path is reserved for agent-initiated proposals). Partial updates via `Promise.allSettled`. Both fields feed the voice block + PCP injection for every agent response.
 
-Telemetry: `[orchestrator] team_lead_decision: model=… latencyMs=… route=… briefs=… missingRole=…` on every routing call + boot-time `TEAM_LEAD_DECISION_MODEL=…` log. Tests: 316 → 337 + 11 skipped (corpus gated). ✅
+**(c) Supabase auto-migration via GitHub Actions.** First-test exposed migration drift: remote database had 4 orphan history entries not in local, and 19 local migration files the CLI couldn't track individually because the `YYYYMMDD_NNN_name.sql` naming scheme confused it into per-date version buckets (e.g., all 6 files with `20260404_*` prefix collapsed into one version). Every schema change had been happening via Studio out-of-band.
+
+All 19 migrations renamed to 15-digit unique numeric prefixes (`202604040000001_create_projects.sql`, etc.) — each file now its own trackable version. Remote history reconciled via `supabase migration repair` (reverted the 4 orphan entries, marked the 19 renamed files as applied since schema was already in the DB). New migration `20260419000001_display_name_fix.sql` is idempotent (`ADD COLUMN IF NOT EXISTS`) and ends with `NOTIFY pgrst, 'reload schema'` — fixes the PostgREST schema-cache staleness that produced Kyle's "column not in schema cache" error.
+
+New `.github/workflows/db-migrate.yml` runs `supabase db push` on every push to main that touches `supabase/migrations/` or the workflow itself. Manual trigger available via `workflow_dispatch`. Uses three secrets (`SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, `SUPABASE_PROJECT_ID`). Runs BEFORE Vercel deploys, so schema's ready by the time new code boots.
+
+Tests: 342 → 355 (+13 voice-block tests). Typecheck clean. ✅
 
 ### Sprint 1 — HITL Foundation
 

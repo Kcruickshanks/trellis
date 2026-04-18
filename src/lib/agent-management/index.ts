@@ -99,6 +99,8 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
     options?: {
       /** PCP sections fetched in the API route (Layer 2 isolation) */
       pcpSections?: Array<{ sectionKey: string; content: string }>;
+      /** User's display name from users.display_name — threaded into the voice block */
+      displayName?: string | null;
     },
   ): AsyncIterable<InterviewEvent> {
     const session = await getInterviewSession(sessionId);
@@ -117,7 +119,7 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
     let userContext: Record<string, unknown> = {};
 
     if (session.sessionType === "team_lead") {
-      systemPrompt = buildTeamLeadInterviewPrompt();
+      systemPrompt = buildTeamLeadInterviewPrompt(options?.displayName);
     } else {
       // Load team context for the regular agent creation meta-prompt
       const { data: teamAgents } = await db
@@ -147,6 +149,7 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
         })),
         userContext,
         pcpSections: options?.pcpSections,
+        displayName: options?.displayName,
       });
     }
 

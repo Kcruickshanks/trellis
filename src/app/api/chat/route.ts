@@ -11,6 +11,7 @@ import {
   teamModule,
   conversationModule,
   sessionModule,
+  userModule,
   createOrchestratorForTeam,
 } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
@@ -56,10 +57,15 @@ export async function POST(req: NextRequest) {
 
   const { message, conversationId: providedConvId, projectId, executionMode, activeRunId, resumeRunId } = parsed.data;
 
-  // Team and session are independent of each other — run in parallel
-  const [team, activeSession] = await Promise.all([
+  // Team, session, and display name are independent of each other — run in parallel.
+  // displayName feeds the voice block injected into every user-facing prompt surface.
+  const [team, activeSession, displayName] = await Promise.all([
     teamModule.ensureDefaultTeam(user.id),
     sessionModule.getOrCreateSession(user.id),
+    userModule.getDisplayName(user.id).catch((err) => {
+      console.warn("[chat] getDisplayName failed (non-fatal):", err?.message ?? err);
+      return null;
+    }),
   ]);
 
   let conversationId: string;
@@ -89,7 +95,7 @@ export async function POST(req: NextRequest) {
         const sessionPayload = JSON.stringify({ type: "session_id", id: activeSession.id });
         controller.enqueue(encoder.encode(`data: ${sessionPayload}\n\n`));
 
-        for await (const event of orchestrator.handleMessage(message ?? "", conversationId, user.id, activeSession.id, { executionMode, activeRunId, resumeRunId })) {
+        for await (const event of orchestrator.handleMessage(message ?? "", conversationId, user.id, activeSession.id, { executionMode, activeRunId, resumeRunId, displayName })) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

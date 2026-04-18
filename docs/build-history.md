@@ -2,7 +2,7 @@
 
 Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints in its "Recent Changes" section; older entries live here.
 
-**Current: Phase 11, Sprint 1, Sprint 2 live in CLAUDE.md. Everything below is archive.**
+**Current: Sprint 1, Sprint 2, and the Voice Block + Auto-Migration ship live in CLAUDE.md. Everything below is archive.**
 
 ## Index
 
@@ -27,6 +27,7 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Phase 10 Sprint 1 — Foundation Fixes](#phase-10-sprint-1--foundation-fixes)
 - [Phase 10 Sprint 2 — Workflow Persistence + Project UX](#phase-10-sprint-2--workflow-persistence--project-ux)
 - [Chat Fixes + Retry Robustness (57f6b50)](#chat-fixes--retry-robustness-57f6b50)
+- [Phase 11 — Routing Simplification + Skeleton-First Workspace UX](#phase-11--routing-simplification--skeleton-first-workspace-ux)
 
 ---
 
@@ -129,3 +130,19 @@ Six compound fixes squashed.
 **(g) Team Lead brief closing rewired** through `assembleSynthesisHandoff(briefMode=true)` — previously the closing had a stale "visible in chat bubbles above" prompt and zero context, causing "I don't see any specialist work" hallucinations; now it receives real outputs + history + 1-2 sentence cap.
 
 Tests: 226 → 254. ✅
+
+## Phase 11 — Routing Simplification + Skeleton-First Workspace UX
+
+Resolves Known Gap #7 from the routing audit at `docs/orchestration-audit.md`. The 3-Haiku routing chain (`router.classifyIntent` → `assembleDirectIntentCheck` pre-check → `assembleDecomposition`) collapsed into ONE merged `team_lead_decision` call. The team lead now sees full context (PCP + memory + workspace summary + roster with triggers + archetype reference) in one place and produces `{ route, briefs, kickoffMessage, title, missingRole }` in a single forced tool call.
+
+Eliminates the asymmetric-context bugs the audit identified: router blindness (no PCP/memory/workspace), pre-check only fires on `direct`, decomposition can't re-route, and the `handleSingleAgent` silent fallback to `specialists[0]` (Riley-vs-Morgan root cause). `router.ts` + `router.test.ts` deleted entirely.
+
+`TEAM_LEAD_DECISION_MODEL` constant reads `TRELLIS_ROUTING_MODEL` env var — one-line swap between Haiku (default, ~$0.0004/call) and Sonnet (`claude-sonnet-4-20250514`, ~$0.005/call) if Haiku stumbles.
+
+`RoutingContext` bundle threaded through every decision point + dispatch handler (replaces 12+ positional parameters). Required `runId?` field on every streaming `OrchestratorEvent`; panel store `specialistTabs` rekeyed by composite `(runId, agentId)` — fixes the tab-switch corruption bug where clicking a different run pill mid-stream corrupted the displayed tab. `hydrateFromRun` MERGES tabs instead of replacing, so in-flight streams aren't wiped on pill click.
+
+New `workspace_open` SSE event emitted as the FIRST event in `handleMessage`, before any routing work — frontend slides the panel open in ~200ms with `<TaskPanelSkeleton />` showing the user's request + "your team is planning this…" pulse. New `workspace_close` event for direct route. Routing latency (~600-1200ms) now happens on a visible, alive-looking workspace instead of a blank chat.
+
+Haiku validation corpus (10 entries) at `src/lib/orchestrator/__tests__/routing-corpus.json` + gated vitest runner (`ROUTING_CORPUS=true npm test -- routing-corpus`) covers Riley-vs-Morgan canary, trigger-domain mismatch, confirm pattern, gap detection, workspace-pin direct-question cases.
+
+Telemetry: `[orchestrator] team_lead_decision: model=… latencyMs=… route=… briefs=… missingRole=…` on every routing call + boot-time `TEAM_LEAD_DECISION_MODEL=…` log. Tests: 316 → 337 + 11 skipped (corpus gated). ✅

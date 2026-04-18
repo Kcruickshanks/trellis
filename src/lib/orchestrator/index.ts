@@ -475,6 +475,7 @@ export function createOrchestrator({
 
     const executionMode = options?.executionMode ?? "interactive";
     const activeRunId = options?.activeRunId ?? null;
+    const displayName = options?.displayName ?? null;
 
     // Bug 7 auto-resume: if we were handed a resumeRunId, the user just
     // finalized a gap-fill agent and the chat sent us back here to finish
@@ -669,6 +670,7 @@ export function createOrchestrator({
       lastAgentId: lastAgentTemplateId,
       executionMode,
       getAgentMemoryBlock,
+      displayName,
     };
 
     // ── ONE merged routing call (commit 4b) ──────────────────────────────
@@ -829,7 +831,7 @@ export function createOrchestrator({
     // "the blog post" / "this revision" instead of hallucinating.
     const envelope = assembleDirectHandoff(
       directAnswerPrompt, ctx.message, ctx.history, ctx.allSections, memoryBlock,
-      ctx.workspaceHandoffBlock,
+      ctx.workspaceHandoffBlock, ctx.displayName,
     );
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
@@ -905,6 +907,7 @@ export function createOrchestrator({
     briefs?: TaskBrief[],
     toolUsage?: Map<string, ToolCounts>,
     runId?: string,
+    displayName?: string | null,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
@@ -933,7 +936,7 @@ export function createOrchestrator({
 
     let reviewResult: ReviewResult = { verdict: "approve" };
     try {
-      const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage);
+      const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage, displayName);
       const reviewResponse = await agentExecution.executeAgent(
         {
           systemPrompt: reviewEnvelope.systemPrompt,
@@ -1029,6 +1032,7 @@ export function createOrchestrator({
           allSections,
           closingMemoryBlock,
           true, // briefMode
+          displayName,
         );
         let closingContent = "";
         for await (const chunk of agentExecution.streamAgent(
@@ -1177,6 +1181,8 @@ export function createOrchestrator({
       specialistOutputs,
       allSections,
       synthesisMemoryBlock,
+      false, // briefMode
+      displayName,
     );
 
     let fullContent = "";
@@ -1261,12 +1267,12 @@ export function createOrchestrator({
         console.log(`[orchestrator] handleGapBlock: runId=${runId} archetype=${archetype} persisted=true`);
       } catch (err) {
         // Upgraded from warn→error. If this fires on every gap-block, the
-        // most common cause is that migration 20260416_008_workflow_runs_awaiting_gap.sql
+        // most common cause is that migration 202604160000008_workflow_runs_awaiting_gap.sql
         // hasn't been applied to the Supabase DB. Without the gap_archetype
         // column + awaiting_gap status value, createRun throws and the whole
         // auto-resume chain silently breaks — this log makes the failure
         // mode obvious in Vercel function logs.
-        console.error('[orchestrator] handleGapBlock createRun FAILED — auto-resume will not work for this gap. Common cause: migration 20260416_008_workflow_runs_awaiting_gap.sql not applied to Supabase. err=', err instanceof Error ? err.message : err);
+        console.error('[orchestrator] handleGapBlock createRun FAILED — auto-resume will not work for this gap. Common cause: migration 202604160000008_workflow_runs_awaiting_gap.sql not applied to Supabase. err=', err instanceof Error ? err.message : err);
       }
     }
 
@@ -1540,7 +1546,7 @@ export function createOrchestrator({
     yield* reviewAndSynthesize(
       ctx.message, ctx.history, outputs, ctx.conversationId,
       ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
-      decomposition.briefs, toolUsage, runId ?? undefined,
+      decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
     );
 
     // Finalize + drain the write queue before the generator returns. Vercel
@@ -1807,7 +1813,7 @@ export function createOrchestrator({
       yield* reviewAndSynthesize(
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
-        decomposition.briefs, toolUsage, runId ?? undefined,
+        decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
       );
       if (runId) {
         wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
@@ -1956,7 +1962,7 @@ export function createOrchestrator({
       yield* reviewAndSynthesize(
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
-        decomposition.briefs, toolUsage, runId ?? undefined,
+        decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
       );
       if (runId) {
         wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));

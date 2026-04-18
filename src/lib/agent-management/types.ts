@@ -63,7 +63,7 @@ export interface CardUpdateData {
 
 export interface AgentManagementModule {
   startInterview(userId: string, teamId: string, sessionType?: "agent" | "team_lead"): Promise<{ sessionId: string }>;
-  sendInterviewMessage(sessionId: string, message: string, options?: { pcpSections?: Array<{ sectionKey: string; content: string }> }): AsyncIterable<InterviewEvent>;
+  sendInterviewMessage(sessionId: string, message: string, options?: { pcpSections?: Array<{ sectionKey: string; content: string }>; displayName?: string | null }): AsyncIterable<InterviewEvent>;
   finalizeInterview(sessionId: string): Promise<{ agent: Agent }>;
   abandonInterview(sessionId: string): Promise<void>;
   getInterviewSession(sessionId: string): Promise<InterviewSession | null>;

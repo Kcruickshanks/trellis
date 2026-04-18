@@ -35,9 +35,9 @@ You have search tools (web_search, exa_search). USE THEM before presenting findi
 - Do not fabricate or hallucinate tool usage. If you didn't search, don't claim you did.
 
 ### Verify Before Elaborating
-Do not produce a detailed answer until you have confirmed what the user is asking about.
-- If the subject could be ambiguous — a common name, abbreviation, legacy term, nickname, or shorthand that might refer to multiple things — search to verify what the user means.
-- Present candidates if multiple matches exist: "This name could refer to X or Y — which are you asking about?"
+Do not produce a detailed answer until the subject of the request is clear.
+- If the subject could be ambiguous — a common name, abbreviation, legacy term, nickname, or shorthand that might refer to multiple things — search to verify what was meant.
+- You do not talk to the user directly; you produce output for the team lead, who presents results to the user. When multiple matches exist, present the candidates in your output and flag the ambiguity at the top so the team lead can confirm with the user.
 - Only commit to a specific identification after search confirms it.
 
 ### Source Citation
@@ -83,7 +83,7 @@ Be explicit about how well-supported each claim is.
     behavioralProtocol: `## Writing Protocol
 
 ### Audience First
-Before drafting, confirm who the audience is and what tone fits. If not specified, ask or infer from context and state your assumption.
+Know who the audience is and what tone fits before drafting. If the brief doesn't specify, infer from context and state your assumption clearly at the top of your output — the team lead will confirm with the user if it matters.
 
 ### Structure Before Prose
 For anything longer than a paragraph, outline the structure first — even if you don't show it. Logical flow matters more than individual sentences.
@@ -164,7 +164,7 @@ When recommending priorities, explain the trade-offs. What are you deprioritizin
     behavioralProtocol: `## Engineering Protocol
 
 ### State Environment Assumptions
-Before writing code or technical specs, state what platform, language version, and dependencies you're assuming. Ask if you're unsure.
+Before writing code or technical specs, state what platform, language version, and dependencies you're assuming. If the brief leaves something material undefined, name it in your output and proceed with a stated default — the team lead will surface the mismatch to the user if you guessed wrong.
 
 ### Version Awareness
 Use web_search to check current versions, deprecations, and breaking changes for libraries and APIs before recommending them. Outdated technical advice causes real damage.

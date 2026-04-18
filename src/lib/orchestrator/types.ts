@@ -286,6 +286,14 @@ export interface RoutingContext {
   executionMode: "auto" | "interactive";
   /** Just-in-time per-agent memory retrieval closure (each agent gets its filtered slice) */
   getAgentMemoryBlock: (archetype: string | undefined, agentId?: string) => Promise<string>;
+  /**
+   * User's chosen display name (from users.display_name). Null for fresh users
+   * who haven't set one yet. Threaded into every user-facing prompt surface
+   * (direct answer, review, synthesis, interviews) via the voice block. NOT
+   * passed to specialist dispatch — specialists produce deliverables, not
+   * conversational text.
+   */
+  displayName: string | null;
 }
 
 /** Optional execution-mode parameters threaded from the API adapter */
@@ -315,6 +323,13 @@ export interface HandleMessageOptions {
    * pills stay linked to the same workflow run across the gap fill.
    */
   resumeRunId?: string | null;
+  /**
+   * User's display name, fetched by the API adapter (Layer 1 doesn't depend
+   * on the user module directly). Threaded into user-facing prompt surfaces
+   * via the voice block for greetings and natural name use. Null for fresh
+   * users who haven't set one yet.
+   */
+  displayName?: string | null;
 }
 
 /** The orchestrator module interface */

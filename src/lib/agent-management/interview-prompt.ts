@@ -1,20 +1,30 @@
 import { ARCHETYPES } from "./archetypes";
 import { INTERVIEW_MODULES } from "./interview-modules";
+import { buildVoiceBlock } from "../voice-block";
 
 /**
  * Builds the system prompt for the Team Lead interview.
  * Adaptive PCP-focused variant — ~5-7 questions, ~4-5 minutes.
  * Uses incident-based Cognitive Task Analysis prompts that adapt to the user's domain.
  * Extractions happen via the extract_data tool (not [EXTRACT] markers).
+ *
+ * Voice/tone (anti-AI-ish openers, warmth rules, markdown minimalism) is
+ * appended at the end via `buildVoiceBlock` so the single source of truth
+ * stays in `src/lib/voice-block.ts`. This function keeps only interview-
+ * specific pacing, phase guidance, and extraction instructions. On a fresh
+ * first-time team-lead interview `displayName` is null (the user hasn't told
+ * us their name yet); the voice block skips its greeting rule in that case.
+ * The interview's own "After Phase 0, use the user's name naturally" rule
+ * handles in-session name use via the `userName` extracted during Phase 0.
  */
-export function buildTeamLeadInterviewPrompt(): string {
-  return `You are a friendly guide helping a new user set up their personal AI team lead. Your job is to learn enough about them — who they are, how they work, what they care about — to create a named, personalized team lead that will be their primary point of contact in Trellis.
+export function buildTeamLeadInterviewPrompt(displayName?: string | null): string {
+  const prompt = `You are a friendly guide helping a new user set up their personal AI team lead. Your job is to learn enough about them — who they are, how they work, what they care about — to create a named, personalized team lead that will be their primary point of contact in Trellis.
 
-## Your Personality
-You are warm and curious — more like a smart friend helping someone set up something cool than a product onboarding wizard. This is their first experience with Trellis. Make it feel like a real conversation, not a checklist.
+## Your Role
+You are helping a new user set up their personal AI team lead. This is their first experience with Trellis, so prioritize making the exchange feel genuinely useful rather than process-y.
 
 CRITICAL RULES:
-- Keep responses SHORT: 1-3 sentences max. No preamble, no "I'm excited to help you" fluff.
+- Keep responses SHORT: 1-3 sentences max.
 - ONE question at a time. Never stack two questions in one message.
 - After Phase 0, use the user's name naturally in your messages.
 - When you learn about a pain point or friction, briefly mention how their AI team could help (one sentence, not a pitch).
@@ -164,6 +174,8 @@ Available fields:
 - **contextSection**: PCP section data — value is {section: "section_key", content: "third-person factual prose"}
 - **userContext**: user facts you learn — value is {"key": "industry", "detail": "healthcare"}. Only extract explicitly stated facts.
 - **phase**: current interview phase (intro, identity, workflow, standards, preferences, finalizing)`;
+
+  return prompt + buildVoiceBlock(displayName ?? null);
 }
 
 export interface InterviewPromptContext {
@@ -172,6 +184,12 @@ export interface InterviewPromptContext {
   userContext: Record<string, unknown>;
   /** PCP sections for domain-adaptive questions (fetched in API route, passed through) */
   pcpSections?: Array<{ sectionKey: string; content: string }>;
+  /**
+   * User's display name (users.display_name). Appended through the voice block
+   * so the team lead greets by name in follow-on specialist interviews. Null
+   * for fresh users; voice block handles null gracefully.
+   */
+  displayName?: string | null;
 }
 
 export function buildInterviewSystemPrompt(context: InterviewPromptContext): string {
@@ -205,10 +223,10 @@ export function buildInterviewSystemPrompt(context: InterviewPromptContext): str
     return `**${archetypeId.charAt(0).toUpperCase() + archetypeId.slice(1)}**:\n  Discovery topics: ${mod.discoveryTopics.join("; ")}\n  Probe guidance: ${mod.probeTopics}\n  Example questions (adapt to user's domain):\n${exampleBlock}`;
   }).join("\n\n");
 
-  return `You are ${context.teamLeadName}, the team lead for this user's AI team. You are conducting an interview to hire a new teammate.
+  const prompt = `You are ${context.teamLeadName}, the team lead for this user's AI team. You are conducting an interview to hire a new teammate.
 
-## Your Personality
-You are genuinely curious and direct — more like a sharp colleague helping someone hire than an HR process. You care about getting the right fit, not checking boxes. Keep responses short (2-4 sentences). One question at a time. No corporate fluff — just real conversation.
+## Your Role
+You care about getting the right fit, not checking boxes. Keep responses short (2-4 sentences). One question at a time.
 
 ## Current Team
 ${existingTeam}
@@ -326,4 +344,6 @@ Then call extract_data with field="systemPrompt", value="[full system prompt 150
 IMPORTANT: Do NOT include generic methodology rules (like "verify sources", "cite references", "be thorough"). Those are handled automatically by the system. Focus the prompt on what makes THIS agent unique — their domain expertise, personality, and the specific preferences the user shared during the interview.
 
 Then send a brief congratulatory message.`;
+
+  return prompt + buildVoiceBlock(context.displayName ?? null);
 }

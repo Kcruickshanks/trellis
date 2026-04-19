@@ -296,16 +296,22 @@ function formatAgoLabel(date: Date): string {
  * null when the context is empty (no done outputs) so the caller can skip
  * appending an empty header.
  *
- * Per-output truncation: 4000 chars (`truncateForPriorWork`). Total cap:
- * 8000 chars. Enforcement order is "overall first, then per-output" — if
- * the sum of output lengths blows the total cap, each output is given a
- * proportional share of the budget so every specialist still gets some
- * representation, then `truncateForPriorWork` finalizes each one.
+ * Per-output truncation: 8000 chars default (via `truncateForPriorWork` with
+ * the cap passed in explicitly — NOT the function's own 4000-char default).
+ * Total cap: 24000 chars default. Both raised from their pre-2026-04-21 values
+ * of 4000/8000 after preview testing showed single-hop continuations hitting
+ * the cap and dropping the conclusion/recommendation section of specialist
+ * outputs (tail-first truncation). Enforcement order is "overall first, then
+ * per-output" — if the sum of output lengths blows the total cap, each
+ * output is given a proportional share of the budget so every specialist
+ * still gets some representation, then `truncateForPriorWork` finalizes
+ * each one. Tracked for replacement by summary-on-ingest + lookup-tool
+ * architecture in Sprint 4 (see design-decisions.md `[workflow]` entry).
  */
 export function buildWorkspaceContextBlock(
   ctx: WorkspaceRunContext | null,
-  perOutputMaxChars = 4000,
-  totalMaxChars = 8000,
+  perOutputMaxChars = 8000,
+  totalMaxChars = 24000,
 ): string | null {
   if (!ctx || ctx.outputs.length === 0) return null;
 
@@ -951,6 +957,13 @@ CRITICAL — mirror the user's framing; do not invent specifics they did not sta
 - "plan our product launch" → "Plan the user's product launch" — NOT inventing product names, dates, or channels
 - "draft a market-entry strategy" → "Draft a market-entry strategy for the user's new market" — NOT inventing geography, competitors, or segments
 
+CRITICAL — when workspace context is present, write CONTINUATION briefs, not fresh ones.
+If the \`## Workspace Context (User Is Viewing This Run)\` section is populated, the user's new request is almost always an expansion or revision of that prior run, NOT an unrelated task. Your briefs MUST:
+- Reference the prior specialist outputs as starting material. "Build on Maya's prior research by adding X, Y, Z" — NOT "Research X, Y, Z from scratch."
+- Scope the new work as ADDITIONS, REVISIONS, or DEEPER DIVES — not from-scratch work.
+- Each specialist already receives the full prior run's output in their handoff automatically. Do NOT copy prior content into \`relevantContext\` — just point them at it: "build on the prior research in your handoff" is enough.
+- If the user is EXPLICITLY asking to disregard the prior run and start over ("ignore that and redo", "scratch that, research Y instead"), only then write fresh briefs — and call it out in the brief so the specialist knows to ignore what their handoff carries forward.
+
 ### missingRole
 
 Set to the archetype that WOULD handle this task if no specialist on the team matches. Use "none" when the message is pure conversation OR when all needed roles exist on the team. ALWAYS provide a value — this field is required.
@@ -1235,6 +1248,14 @@ export function assembleReviewHandoff(
   briefs?: TaskBrief[],
   toolUsage?: Map<string, ToolCounts>,
   displayName?: string | null,
+  /**
+   * Team lead's memory block — added 2026-04-21 so the reviewer SEES what's
+   * already remembered + captured in PCP when deciding what new memories to
+   * propose. Without this, reviews re-propose facts already stored (Kyle's
+   * "Remembered: [thing I already told you]" observation on WDK Stage 3
+   * preview). Paired with the "only propose NEW memories" prompt rule below.
+   */
+  memoryBlock?: string,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
   // Check if any specialist is a researcher — triggers research-specific review criteria
   const researcherOutputs = specialistOutputs.filter((o) => o.archetype === "researcher");
@@ -1253,7 +1274,15 @@ Evaluate the specialist output against what they asked for:
 
 IMPORTANT: The specialist's full output is visible in the user's workspace panel — they can read it directly. Your job is NOT to re-summarize or re-present the content. Instead, when approving, suggest 1-3 specific things for the user to focus on when reviewing the work in their workspace (strengths, gaps, areas that need attention).
 
-Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.`;
+Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.
+
+CRITICAL — only propose memories that are NEW.
+Before adding a memory to the \`memories\` array, run this 3-step check:
+1. Is this fact already in the \`## About This User\` (PCP) section above? → SKIP it.
+2. Is this fact already in the \`## What You Remember\` (memory) block above? → SKIP it.
+3. Is this fact something the user TOLD YOU in this specific interaction (explicitly stated, corrected, or revealed a preference just now)? → INCLUDE it.
+
+You are extracting what's NEW from THIS interaction, not cataloging what you already know. Re-saving known facts ("the user works at a Salesforce consultancy", "the user is building Trellis", "the user does BI dev") clutters their memory and makes every conversation feel like a first meeting. When in doubt, skip — deeper reconciliation is a future-sprint concern, not yours. Most reviews should produce 0 or 1 new memories, not 3+.`;
 
   if (hasResearcher) {
     // Build a per-researcher tool activity summary so the LLM can judge evidence-based, not format-based.
@@ -1284,6 +1313,14 @@ Judge research quality on CONTENT, not citation format. Source URLs are tracked 
 4. **NO tool activity + output is narrow/definitional** (e.g., a pure definition or opinion where search isn't needed) → APPROVE if accurate.
 
 Do NOT flag a specialist as unresearched just because the output doesn't list URLs in the prose. Judge the content.`;
+  }
+
+  // Memory block BEFORE PCP — matches the ordering in assembleDirectHandoff and
+  // assembleSynthesisHandoff. Lets the reviewer see what's already remembered
+  // so it can dedup its own memory proposals (paired with the "only propose
+  // NEW memories" rule below).
+  if (memoryBlock) {
+    systemPrompt += memoryBlock;
   }
 
   if (contextSections && contextSections.length > 0) {

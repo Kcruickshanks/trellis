@@ -370,6 +370,20 @@ export interface WorkflowModule {
    */
   findPendingGapRuns(input: FindPendingGapRunsInput): Promise<WorkflowRun[]>;
 
+  /**
+   * Continuity-on-resume: find the most recent `done` run in the conversation
+   * prior to a given timestamp. Used by the WDK orchestrator's loadRunContext
+   * to auto-derive workspaceContext when a gap-resume fires without an
+   * explicitly pinned activeRunId, so the resumed dispatch's specialists see
+   * the prior run's output in their handoffs. Returns null if no done run
+   * exists before the cutoff.
+   */
+  getMostRecentDoneRun(input: {
+    userId: string;
+    conversationId: string;
+    before?: Date;
+  }): Promise<WorkflowRun | null>;
+
   // Cron maintenance — marks `running` runs older than N minutes as `abandoned`
   abandonStaleRunning(input: { olderThanMinutes: number }): Promise<number>;
 }

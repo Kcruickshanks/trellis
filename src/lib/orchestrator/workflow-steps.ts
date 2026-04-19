@@ -270,6 +270,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
 
   let effectiveMessage = input.message;
   let fromResume = false;
+  let resumeGapStartedAt: Date | null = null;
 
   // Bug 7 auto-resume: load the awaiting_gap run and use its persisted message.
   if (input.resumeRunId) {
@@ -280,6 +281,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
     if (gapRun && gapRun.status === "awaiting_gap" && gapRun.userMessage) {
       effectiveMessage = gapRun.userMessage;
       fromResume = true;
+      resumeGapStartedAt = gapRun.startedAt;
     } else {
       console.warn(
         `[wdk.loadRunContext] resumeRunId=${input.resumeRunId.slice(0, 8)} not found or not awaiting_gap — ignoring`,
@@ -287,7 +289,24 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
     }
   }
 
-  const [allSections, activeRun, storedMessages] = await Promise.all([
+  // Continuity-on-resume: when resuming a gap-blocked dispatch without an
+  // explicit workspace pin, auto-derive workspaceContext from the most recent
+  // `done` run in this conversation prior to the gap. Threads prior specialist
+  // outputs through to the resumed dispatch's specialists so they continue
+  // rather than starting fresh. Preserves the natural-follow-up invariant
+  // (ChatPanel.tsx:489) — non-resume follow-ups still require explicit pinning.
+  const resumeContinuityPromise =
+    fromResume && !input.activeRunId && resumeGapStartedAt
+      ? workflowModule
+          .getMostRecentDoneRun({
+            userId: input.userId,
+            conversationId: input.conversationId,
+            before: resumeGapStartedAt,
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  const [allSections, explicitActiveRun, storedMessages, resumeContinuityRun] = await Promise.all([
     contextProfileModule.getAllSections(input.userId),
     input.activeRunId
       ? workflowModule
@@ -297,7 +316,11 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
     conversationModule
       .getMessages(input.conversationId)
       .catch(() => [] as Array<{ id: string; role: string; content: string; agentId: string | null; createdAt: Date }>),
+    resumeContinuityPromise,
   ]);
+
+  // Explicit user pin always wins. Resume-continuity only fills the null.
+  const activeRun = explicitActiveRun ?? resumeContinuityRun;
 
   const history = storedToChatMessages(storedMessages);
 
@@ -1157,6 +1180,16 @@ export async function reviewOutputsStep(
   const toolUsage = new Map<string, ToolCounts>();
   for (const o of outputs) toolUsage.set(o.agentId, o.toolCounts);
 
+  // Team lead's memory block — lets the reviewer see what's already remembered
+  // so it doesn't re-propose PCP/memory facts as "new" (paired with the
+  // "only propose NEW memories" rule in assembleReviewHandoff's prompt).
+  const memoryBlock = await buildAgentMemoryBlock(
+    input.userId,
+    input.projectId,
+    context.memoryQuery,
+    "team_lead",
+  );
+
   const handoff = assembleReviewHandoff(
     teamLead.name,
     input.message,
@@ -1166,6 +1199,7 @@ export async function reviewOutputsStep(
     briefs,
     toolUsage,
     input.displayName,
+    memoryBlock,
   );
 
   const result = await agentExecution.executeAgent(
@@ -1192,6 +1226,56 @@ export async function reviewOutputsStep(
       feedback: parsed.feedback,
     })
     .catch((err) => console.warn("[wdk.review] setReview:", err instanceof Error ? err.message : err));
+
+  // Persist extracted memories + emit SSE events. Mirrors the legacy
+  // orchestrator/index.ts:964-999 pattern. Without this, the WDK path silently
+  // drops review-extracted memories — a Stage 4 blocker surfaced during Stage 3
+  // preview (plan: elegant-imagining-puddle.md, Part 2C).
+  if (parsed.memories?.length) {
+    for (const extracted of parsed.memories) {
+      try {
+        // R1: only user_explicit + user_approved auto-save at high confidence.
+        // Everything else lands as `pending` for user confirmation.
+        const isAutoSave =
+          extracted.confidence === "high" &&
+          (extracted.source === "user_explicit" || extracted.source === "user_approved");
+
+        const saved = await memoryModule.saveMemory({
+          userId: input.userId,
+          sessionId: input.sessionId,
+          conversationId: input.conversationId,
+          projectId: input.projectId ?? undefined,
+          type: extracted.type,
+          content: extracted.content,
+          contextQualifier: extracted.contextQualifier,
+          source: extracted.source,
+          confidence: extracted.confidence,
+          status: isAutoSave ? "confirmed" : "pending",
+        });
+
+        if (isAutoSave) {
+          await emitToStream({
+            type: "memory_saved",
+            content: extracted.content,
+            memoryType: extracted.type,
+          });
+        } else {
+          await emitToStream({
+            type: "memory_suggestion",
+            memoryId: saved.id,
+            content: extracted.content,
+            memoryType: extracted.type,
+          });
+        }
+      } catch (err) {
+        // One memory failing should not block the others or the review step.
+        console.warn(
+          "[wdk.review.saveMemory] non-critical:",
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+  }
 
   return parsed;
 }

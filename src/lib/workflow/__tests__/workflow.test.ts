@@ -270,6 +270,101 @@ describe("createWorkflowModule", () => {
     });
   });
 
+  describe("getMostRecentDoneRun", () => {
+    it("returns the most recent done run in the conversation", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "older-done",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "newer-done",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T12:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getMostRecentDoneRun({ userId, conversationId: "conv-1" });
+      expect(run?.id).toBe("newer-done");
+    });
+
+    it("respects the before cutoff so a gap-resume finds only runs prior to the awaiting_gap row", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "pre-gap",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "post-gap",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T14:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const cutoff = new Date("2026-04-20T12:00:00Z");
+      const run = await mod.getMostRecentDoneRun({
+        userId,
+        conversationId: "conv-1",
+        before: cutoff,
+      });
+      expect(run?.id).toBe("pre-gap");
+    });
+
+    it("returns null when no done runs exist in the conversation", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "still-running",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "running",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "awaiting",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "awaiting_gap",
+          started_at: "2026-04-20T11:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getMostRecentDoneRun({ userId, conversationId: "conv-1" });
+      expect(run).toBeNull();
+    });
+
+    it("scopes by user — other users' done runs are invisible", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "mine",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "theirs",
+          user_id: "other-user",
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T12:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getMostRecentDoneRun({ userId, conversationId: "conv-1" });
+      expect(run?.id).toBe("mine");
+    });
+  });
+
   describe("abandonStaleRunning", () => {
     it("marks running runs older than threshold as abandoned", async () => {
       const oldTime = new Date(Date.now() - 20 * 60 * 1000).toISOString(); // 20 min ago

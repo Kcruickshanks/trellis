@@ -335,7 +335,8 @@ describe("buildWorkspaceContextBlock", () => {
   });
 
   it("truncates per-output content over the cap with the shared marker", () => {
-    const longBody = "x".repeat(6000);
+    // 10000 chars is over the post-2026-04-21 8000 per-output default cap.
+    const longBody = "x".repeat(10000);
     const ctx = makeWorkspaceCtx({
       outputs: [{ agentId: "writer", agentName: "Morgan", role: "Writer", content: longBody }],
     });
@@ -343,14 +344,34 @@ describe("buildWorkspaceContextBlock", () => {
     expect(block).toContain("[…truncated — full version visible in the workspace panel]");
   });
 
-  it("enforces the overall cap by giving each output a fair share", () => {
-    // Three outputs of 5000 chars each = 15000 raw, well over 8000 default cap.
-    // Each output should get ~2666 chars (8000 / 3).
+  it("fits typical content-team continuations under the default caps without truncation", () => {
+    // 5000 chars × 3 agents = 15000 raw — well under the post-2026-04-21
+    // 24000 total cap. Intent: typical single-hop continuations stop hitting
+    // the cap and losing tail content.
     const ctx = makeWorkspaceCtx({
       outputs: [
         { agentId: "a", agentName: "A", role: "Researcher", content: "a".repeat(5000) },
         { agentId: "b", agentName: "B", role: "Writer", content: "b".repeat(5000) },
         { agentId: "c", agentName: "C", role: "Reviewer", content: "c".repeat(5000) },
+      ],
+    });
+    const block = buildWorkspaceContextBlock(ctx);
+    expect(block).toBeTruthy();
+    expect(block!).toContain("A's Researcher Output");
+    expect(block!).toContain("B's Writer Output");
+    expect(block!).toContain("C's Reviewer Output");
+    expect(block!).not.toContain("[…truncated");
+  });
+
+  it("enforces the overall cap by giving each output a fair share when total exceeds cap", () => {
+    // 10000 chars × 3 agents = 30000 raw, over the 24000 default total cap.
+    // Fair-share: each gets ~24000/3 = 8000 chars (then truncateForPriorWork
+    // trims each to cap - 200 = 7800 chars + marker).
+    const ctx = makeWorkspaceCtx({
+      outputs: [
+        { agentId: "a", agentName: "A", role: "Researcher", content: "a".repeat(10000) },
+        { agentId: "b", agentName: "B", role: "Writer", content: "b".repeat(10000) },
+        { agentId: "c", agentName: "C", role: "Reviewer", content: "c".repeat(10000) },
       ],
     });
     const block = buildWorkspaceContextBlock(ctx);
@@ -361,8 +382,8 @@ describe("buildWorkspaceContextBlock", () => {
     expect(block!).toContain("C's Reviewer Output");
     // Each output should have been truncated (the marker appears for at least one).
     expect(block!).toContain("[…truncated");
-    // The combined block should be bounded — well below the raw 15000 chars.
-    expect(block!.length).toBeLessThan(11000);
+    // The combined block should be bounded — well below the raw 30000 chars.
+    expect(block!.length).toBeLessThan(28000);
   });
 
   it("respects custom perOutputMaxChars + totalMaxChars", () => {
@@ -776,6 +797,29 @@ describe("assembleReviewHandoff", () => {
     expect(envelope.messages[0].content).toContain("Help me with research");
     expect(envelope.messages[0].content).toContain("Riley");
     expect(envelope.messages[0].content).toContain("Research findings here.");
+  });
+
+  it("injects the memory block when provided so reviewer sees existing memories before proposing new ones", () => {
+    const memoryBlock = "\n\n## What You Remember\n[Lessons — always follow these]\n- user prefers concise output (today)";
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Help me with research",
+      sampleOutputs,
+      undefined, // contextSections
+      undefined, // history
+      undefined, // briefs
+      undefined, // toolUsage
+      undefined, // displayName
+      memoryBlock,
+    );
+    expect(envelope.systemPrompt).toContain("## What You Remember");
+    expect(envelope.systemPrompt).toContain("user prefers concise output");
+  });
+
+  it("includes the 'only propose NEW memories' dedup rule in the system prompt", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    expect(envelope.systemPrompt).toContain("only propose memories that are NEW");
+    expect(envelope.systemPrompt).toContain("SKIP");
   });
 });
 
@@ -1408,6 +1452,15 @@ describe("assembleTeamLeadDecision", () => {
       "\n\n## Workspace Context\nThe user is viewing a prior run.",
     );
     expect(env.systemPrompt).toContain("The user is viewing a prior run");
+  });
+
+  it("includes the continuation-briefs rule so Haiku writes expansion briefs when workspace context is present", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    // The rule is always in the prompt (not conditional on workspaceSummary).
+    // It tells Haiku what to do WHEN it sees workspace context — so having it
+    // unconditionally is cheap and catches the gap-resume case automatically.
+    expect(env.systemPrompt).toContain("CONTINUATION briefs");
+    expect(env.systemPrompt).toContain("Workspace Context");
   });
 
   it("returns a forced tool call configured for team_lead_decision", () => {

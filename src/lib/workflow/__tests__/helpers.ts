@@ -152,6 +152,10 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
         const next = (r: WorkflowRunRow) => filter(r) && r[col] === val;
         return buildSelectChain(next, order);
       },
+      lt: (col: keyof WorkflowRunRow, val: string) => {
+        const next = (r: WorkflowRunRow) => filter(r) && String(r[col] ?? "") < val;
+        return buildSelectChain(next, order);
+      },
       order: (col: keyof WorkflowRunRow, opts?: { ascending?: boolean }) =>
         buildSelectChain(filter, { col, ascending: opts?.ascending ?? true }),
       limit: (_n: number) => buildSelectChain(filter, order),

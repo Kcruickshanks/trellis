@@ -343,6 +343,19 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
     getRunsByConversation: async () => [...priorRuns],
     getLatestForConversation: async () => priorRuns[0] ?? snapshot(),
     findPendingGapRuns: async () => [],
+    // Stage 3 gap-resume continuity: return the most recent pre-seeded done
+    // run that falls before the cutoff (or the most recent overall if no
+    // cutoff provided). Tests that pre-seed via `priorRuns` automatically
+    // get realistic workspace-context behavior on auto-resume paths.
+    getMostRecentDoneRun: async ({ before }) => {
+      const done = priorRuns.filter((r) => r.status === "done");
+      if (done.length === 0) return null;
+      const eligible = before
+        ? done.filter((r) => r.startedAt.getTime() < before.getTime())
+        : done;
+      if (eligible.length === 0) return null;
+      return eligible.reduce((a, b) => (a.startedAt > b.startedAt ? a : b));
+    },
     abandonStaleRunning: async () => 0,
     // Sprint 1: HITL checkpoint mocks — auto-continue so existing tests don't
     // block on the poll loop. Tests for checkpoint behavior override these.

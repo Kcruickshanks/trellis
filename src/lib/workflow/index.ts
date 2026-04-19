@@ -449,6 +449,25 @@ export function createWorkflowModule(db: Database): WorkflowModule {
       return (data ?? []).length;
     },
 
+    async getMostRecentDoneRun({ userId, conversationId, before }): Promise<WorkflowRun | null> {
+      let query = db
+        .from("workflow_runs")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("conversation_id", conversationId)
+        .eq("status", "done");
+      if (before) {
+        query = query.lt("started_at", before.toISOString());
+      }
+      const { data, error } = await query
+        .order("started_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw new Error(`[workflow] getMostRecentDoneRun failed: ${error.message}`);
+      if (!data) return null;
+      return await hydrateRun(data as WorkflowRunRow);
+    },
+
     async findPendingGapRuns({ userId, archetype }): Promise<WorkflowRun[]> {
       // Normalize at the read boundary too — belt-and-suspenders with the
       // lowercase write in createRun. Any legacy row written before the

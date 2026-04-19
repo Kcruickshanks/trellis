@@ -130,5 +130,17 @@
       "briefIds": [],
       "notes": "Direct question about pinned content. Team lead should answer from workspace context, not dispatch."
     }
+  },
+  {
+    "id": "11-gap-analyst-financial-model",
+    "message": "Can you build me a financial forecast model with Monte Carlo simulations?",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "direct",
+      "missingRole": "analyst",
+      "briefIds": [],
+      "notes": "Monte Carlo simulations + financial forecasting = analyst work (quantitative modeling), not engineer. Content team has no Analyst — must flag the gap to analyst. Regression lock for WDK Stage 3 preview bug where team lead picked engineer on 'build'."
+    }
   }
 ]

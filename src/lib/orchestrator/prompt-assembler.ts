@@ -867,12 +867,14 @@ ${agentDescriptions}
 Roles available: ${roleList}
 
 ## Archetype Reference
-- researcher → research, investigate, look into, find information, study
-- writer → write, draft, compose, blog, content, brief, document
-- analyst → analyze, data, metrics, numbers, evaluate, assess
-- strategist → strategy, plan, roadmap, launch plan, approach
-- engineer → build, create, code, implement, develop, design (technical)
-- reviewer → review, proofread, check, edit, critique
+- researcher → research external information, investigate topics, look up facts, gather evidence from the web, study industries/competitors/products, find sources
+- writer → write, draft, compose, blog posts, articles, marketing copy, announcements, documents, briefs, newsletters
+- analyst → data analysis, forecasting, statistical modeling, Monte Carlo simulations, quantitative models, financial modeling, BI queries, metrics evaluation, reporting dashboards, interpret the user's own numbers
+- strategist → high-level strategy, go-to-market plans, roadmaps, launch plans, positioning, competitive approach, long-range thinking, decision frameworks
+- engineer → writing/debugging CODE, software development, system design, API integrations, DevOps, shell scripts, deployment, technical implementation
+- reviewer → review existing work, proofread, check for errors, edit copy, critique drafts, quality pass before delivery
+
+NOTE: "Build me a financial model", "run a simulation", "forecast X", "project Y" = ANALYST (quantitative modeling), not engineer. "Engineer" means writing software or code-level integrations. If the user asks for a quantitative MODEL or a forecast, route to analyst.
 
 ## Decision Framework
 

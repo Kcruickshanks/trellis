@@ -5,6 +5,9 @@ import { z } from "zod";
 // per specialist. Sequential pipelines with 2 specialists need headroom for
 // 2 checkpoints + specialist execution. Also needed pre-Sprint-1 for long
 // Researcher + Writer sequential pipelines that already approach 60s.
+// Stage 3 note: under USE_WDK_ORCHESTRATOR the workflow suspends on hook —
+// no wall-clock burn during checkpoints — but keep maxDuration high so the
+// legacy path (flag off) still works.
 export const maxDuration = 300; // seconds
 
 import {
@@ -15,6 +18,8 @@ import {
   createOrchestratorForTeam,
 } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
+import { isWdkOrchestratorEnabledForUser } from "@/lib/feature-flags";
+import { startWdkOrchestratorRun } from "@/lib/orchestrator/wdk-runner";
 
 const BodySchema = z.object({
   message: z.string().min(1).optional(),
@@ -40,9 +45,16 @@ const BodySchema = z.object({
    * re-types their original request.
    */
   resumeRunId: z.string().uuid().optional(),
-}).refine((data) => data.message !== undefined || data.resumeRunId !== undefined, {
-  message: "Either 'message' or 'resumeRunId' is required",
-});
+  /**
+   * Stage 3 retry-from-step (WDK flag on only): load briefs + prior completed
+   * specialists from a failed run, skip what already succeeded, resume at the
+   * failed step. The old run's row stays as audit + retry source.
+   */
+  retryOfRunId: z.string().uuid().optional(),
+}).refine(
+  (data) => data.message !== undefined || data.resumeRunId !== undefined || data.retryOfRunId !== undefined,
+  { message: "Either 'message', 'resumeRunId', or 'retryOfRunId' is required" },
+);
 
 export async function POST(req: NextRequest) {
   const user = await getAuthenticatedUser();
@@ -55,7 +67,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Message is required" }, { status: 400 });
   }
 
-  const { message, conversationId: providedConvId, projectId, executionMode, activeRunId, resumeRunId } = parsed.data;
+  const {
+    message,
+    conversationId: providedConvId,
+    projectId,
+    executionMode,
+    activeRunId,
+    resumeRunId,
+    retryOfRunId,
+  } = parsed.data;
 
   // Team, session, and display name are independent of each other — run in parallel.
   // displayName feeds the voice block injected into every user-facing prompt surface.
@@ -80,6 +100,44 @@ export async function POST(req: NextRequest) {
     const newConv = await conversationModule.create(user.id, team.id, projectId);
     conversationId = newConv.id;
   }
+
+  // ─── Stage 3 WDK routing branch ────────────────────────────────────────
+  //
+  // Users on the allowlist go through the WDK workflow. Everyone else falls
+  // through to the legacy async-generator orchestrator below. One release
+  // cycle of dogfood then the flag default flips in Stage 4.
+  if (isWdkOrchestratorEnabledForUser(user.id)) {
+    try {
+      const wdkResponse = await startWdkOrchestratorRun({
+        userId: user.id,
+        team,
+        message: message ?? "",
+        conversationId,
+        sessionId: activeSession.id,
+        projectId: projectId ?? null,
+        executionMode,
+        displayName,
+        activeRunId: activeRunId ?? null,
+        resumeRunId: resumeRunId ?? null,
+        retryOfRunId: retryOfRunId ?? null,
+      });
+      return wdkResponse;
+    } catch (err) {
+      // If WDK start() itself fails, emit a failure event and return — let
+      // the user retry. Don't silently fall through to the legacy path;
+      // that'd mask a WDK-level infrastructure problem.
+      console.error(
+        "[chat] WDK start() failed:",
+        err instanceof Error ? err.message : err,
+      );
+      return NextResponse.json(
+        { error: "Failed to start workflow", detail: err instanceof Error ? err.message : String(err) },
+        { status: 500 },
+      );
+    }
+  }
+
+  // ─── Legacy async-generator orchestrator (flag off) ────────────────────
 
   const orchestrator = createOrchestratorForTeam(team, conversationModule);
 

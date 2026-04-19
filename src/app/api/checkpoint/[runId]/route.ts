@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { resumeHook } from "workflow/api";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import { workflowModule } from "@/lib/modules";
 import type { CheckpointRecord } from "@/lib/workflow/types";
@@ -12,9 +13,17 @@ const BodySchema = z.object({
 /**
  * POST /api/checkpoint/[runId]
  *
- * Sprint 1 HITL: receives the user's checkpoint decision (continue or revise)
- * and writes it into the workflow_runs.checkpoint jsonb column. The orchestrator's
- * poll loop picks up the decision on its next tick (~2s max latency).
+ * Sprint 1 HITL + Stage 3 WDK: receives the user's checkpoint decision.
+ *
+ * Under the legacy orchestrator: writes the decision into
+ * workflow_runs.checkpoint jsonb. The orchestrator's poll loop picks it up
+ * on its next tick (~2s max latency).
+ *
+ * Under Stage 3 (wdk_run_id set on the run): calls resumeHook with the
+ * token `checkpoint:<trellisRunId>:<stepIndex>` so the workflow resumes in
+ * a fresh Vercel function invocation. Also writes the decision into JSONB
+ * as audit trail — makes rehydration trivial if the client never reconnects
+ * to the stream.
  *
  * Uses the auth user ID directly (same as the chat route and workflow routes)
  * — NOT the app user ID from ensureUserByAuthId, which is a different UUID.
@@ -58,8 +67,8 @@ export async function POST(
       );
     }
 
-    // Write the decision into the checkpoint jsonb — the orchestrator's poll
-    // loop will pick this up on the next tick
+    // Write the decision into the checkpoint jsonb — serves as audit for both
+    // paths and as the coordination channel for the legacy poll loop.
     const updatedCheckpoint: CheckpointRecord = {
       ...run.checkpoint,
       decision: {
@@ -69,6 +78,31 @@ export async function POST(
       },
     };
     await workflowModule.setCheckpoint({ runId, checkpoint: updatedCheckpoint });
+
+    // Stage 3: resume the WDK hook if this run is on the WDK path.
+    if (run.wdkRunId) {
+      // Token format mirrors the workflow body's createHook call.
+      const token = `checkpoint:${run.id}:${run.checkpoint.stepIndex}`;
+      try {
+        await resumeHook(token, {
+          action: parsed.data.action,
+          feedback: parsed.data.feedback,
+        });
+      } catch (err) {
+        // Double-click / race: the first POST already resumed. Return 409
+        // so the client can stop spinning. Don't bubble a 500 for this —
+        // it's a benign race.
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes("already") || msg.toLowerCase().includes("resolved")) {
+          return NextResponse.json({ error: "Checkpoint already resolved" }, { status: 409 });
+        }
+        console.error("[api.checkpoint] resumeHook failed:", msg);
+        return NextResponse.json(
+          { error: "Failed to resume workflow", detail: msg },
+          { status: 500 },
+        );
+      }
+    }
 
     return NextResponse.json({ ok: true });
   } catch (error) {

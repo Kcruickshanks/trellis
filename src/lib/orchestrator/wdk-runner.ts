@@ -1,0 +1,154 @@
+/**
+ * Stage 3 adapter: creates the workflow_runs row, starts the WDK workflow,
+ * stamps the WDK run id back onto the row, and returns an SSE-formatted
+ * Response that pipes the WDK readable through a TransformStream.
+ *
+ * This is the ONLY file that calls `start()` from `workflow/api` for the
+ * orchestrator path — the chat route imports this adapter. Keeping the WDK
+ * boundary here means the rest of the app doesn't need to know about WDK
+ * internals (Layer 2 isolation still holds).
+ */
+
+import { start } from "workflow/api";
+import { workflowModule } from "@/lib/modules";
+import { orchestratorWorkflow } from "@/lib/orchestrator/workflow";
+import type { TeamTemplate } from "@/lib/shared-types/team";
+import type { OrchestratorEvent } from "@/lib/orchestrator/types";
+
+interface WdkStartParams {
+  userId: string;
+  team: TeamTemplate;
+  message: string;
+  conversationId: string;
+  sessionId: string;
+  projectId: string | null;
+  executionMode: "auto" | "interactive";
+  displayName: string | null;
+  activeRunId: string | null;
+  resumeRunId: string | null;
+  retryOfRunId: string | null;
+}
+
+const sseHeaders = {
+  "Content-Type": "text/event-stream",
+  "Cache-Control": "no-cache",
+  Connection: "keep-alive",
+};
+
+/**
+ * Convert the WDK stream of typed OrchestratorEvent objects into an SSE
+ * byte stream. Prepends a few pre-stream events (conversation_id, session_id,
+ * workflow_run_id) so the client can start wiring up state before the first
+ * workflow step fires.
+ */
+export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<Response> {
+  // Pre-create the workflow_runs row with status='running'. The workflow
+  // itself uses this id for every downstream write. If start() fails after
+  // this, the row stays as 'running' until the stale-running cron reaps it
+  // or the user retries — not ideal but better than a zombie WDK run with
+  // no Trellis row backing it.
+  let trellisRunId: string;
+  if (params.retryOfRunId) {
+    // Retry-from-step: create a fresh row with retry_of pointing at the
+    // original. briefs/kickoff/title are NOT copied forward — the new run
+    // re-runs decideRoute (which can skip the Haiku call on retry thanks to
+    // the prior briefs present on the original).
+    const run = await workflowModule.createRetryRun({
+      userId: params.userId,
+      retryOfRunId: params.retryOfRunId,
+    });
+    trellisRunId = run.id;
+  } else {
+    const run = await workflowModule.createRun({
+      userId: params.userId,
+      projectId: params.projectId,
+      conversationId: params.conversationId,
+      sessionId: params.sessionId,
+      messageId: null,
+      userMessage: params.message,
+      executionMode: params.executionMode,
+      triggerSource: "chat",
+    });
+    trellisRunId = run.id;
+  }
+
+  // Start the WDK workflow. Returns immediately with the run id + a readable.
+  const wdkRun = await start(orchestratorWorkflow, [
+    {
+      trellisRunId,
+      userId: params.userId,
+      conversationId: params.conversationId,
+      sessionId: params.sessionId,
+      projectId: params.projectId,
+      messageId: null,
+      message: params.message,
+      executionMode: params.executionMode,
+      displayName: params.displayName,
+      activeRunId: params.activeRunId,
+      resumeRunId: params.resumeRunId,
+      retryOfRunId: params.retryOfRunId,
+      team: params.team,
+    },
+  ]);
+
+  // Stamp the WDK run id on the trellis row so the checkpoint endpoint +
+  // stream endpoint can look up the WDK run later. Fire-and-forget — if it
+  // fails, the UI won't be able to reconnect but the workflow still runs.
+  workflowModule
+    .setWdkRunId({ runId: trellisRunId, wdkRunId: wdkRun.runId })
+    .catch((err) =>
+      console.warn("[wdk-runner] setWdkRunId failed:", err instanceof Error ? err.message : err),
+    );
+
+  const encoder = new TextEncoder();
+  const wdkReadable = wdkRun.getReadable<OrchestratorEvent>();
+
+  // Build the SSE stream: pre-stream events first, then pipe the WDK stream
+  // through a transform that serializes each typed event to `data: {...}\n\n`.
+  const sseStream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        // Pre-stream envelope: conversation + session + the Trellis run id.
+        // ChatPanel listens for these to hydrate its local state before
+        // the workflow events start arriving.
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ type: "conversation_id", id: params.conversationId })}\n\n`),
+        );
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ type: "session_id", id: params.sessionId })}\n\n`),
+        );
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ type: "workflow_run_id", runId: trellisRunId })}\n\n`),
+        );
+
+        // Pipe the WDK readable into SSE format. `for await` handles stream
+        // completion cleanly — when the workflow ends (or closes the writable)
+        // the loop exits.
+        const reader = wdkReadable.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value !== undefined && value !== null) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } catch (err) {
+        console.error("[wdk-runner] stream pipe error:", err instanceof Error ? err.message : err);
+        const errPayload = JSON.stringify({
+          type: "error",
+          content: err instanceof Error ? err.message : String(err),
+        });
+        controller.enqueue(encoder.encode(`data: ${errPayload}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "done" })}\n\n`));
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(sseStream, { headers: sseHeaders });
+}

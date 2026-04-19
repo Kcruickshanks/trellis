@@ -910,6 +910,13 @@ One brief per specialist who should run. Each brief MUST use the EXACT agentId f
 - relevantContext: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. OMIT if the message is self-contained.
 - downstreamNote: for sequential pipelines (Researcher → Writer), what the next specialist will use this output for
 
+CRITICAL — mirror the user's framing; do not invent specifics they did not state. Across every field (task, focus, avoidance, relevantContext, downstreamNote), do NOT add proper nouns, model names, version numbers, dates, prices, statistics, named entities, or any other facts the user did not provide. The team lead has no tools — specialists have search tools, domain expertise, and judgment, and they are the source of truth for facts about the world. Inventing specifics narrows the specialist's scope and risks locking them onto stale or wrong details from training data. Mirror, don't fill in. Examples across archetypes:
+- "research the latest macbooks" → "Research Apple's current MacBook lineup" — NOT "Research the M4, M4 Pro, and M4 Max"
+- "write a blog about the new iPhone features" → "Write a blog about the latest iPhone's features" — NOT "Write a blog about the iPhone 16 Pro's Camera Control and A18 chip"
+- "analyze my Q3 numbers" → "Analyze the user's Q3 numbers" — NOT inventing revenue figures or KPI names
+- "plan our product launch" → "Plan the user's product launch" — NOT inventing product names, dates, or channels
+- "draft a market-entry strategy" → "Draft a market-entry strategy for the user's new market" — NOT inventing geography, competitors, or segments
+
 ### missingRole
 
 Set to the archetype that WOULD handle this task if no specialist on the team matches. Use "none" when the message is pure conversation OR when all needed roles exist on the team. ALWAYS provide a value — this field is required.

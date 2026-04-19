@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createNormalizedWrites } from "../normalized";
 import { createMockWorkflowDb, makeWorkflowRunRow } from "./helpers";
+import type { SpecialistOutputRow } from "./helpers";
 
 /**
  * Stage 2 read-path tests for getSpecialistOutputsForRun.
@@ -178,6 +179,67 @@ describe("getSpecialistOutputsForRun — Stage 2 normalized read path", () => {
     expect(outputs[0].status).toBe("running");
     expect(outputs[0].content).toBe("partial...");
     expect(outputs[0].endedAt).toBeUndefined();
+  });
+
+  it("source URLs with null title/toolName emit only the url field (no null leaks)", async () => {
+    // The legacy JSONB stored bare URLs as { url: "..." } with no title /
+    // toolName key set. Our normalized SourceUrlRow stores them as explicit
+    // null, but the SpecialistOutput shape the UI consumes expects
+    // `title?: string` and `toolName?: string` — not `title: null`. This pins
+    // that the conditional-spread at normalized.ts emits keys only when the
+    // column is non-null.
+    const { db } = createMockWorkflowDb([makeWorkflowRunRow({ id: runId })]);
+    const n = createNormalizedWrites(db);
+
+    await n.createSpecialistOutput({
+      runId,
+      agentId: agentA,
+      agentName: "Maya",
+      role: "Researcher",
+    });
+    await n.appendSourceUrl({ runId, agentId: agentA, url: "https://bare.com" });
+
+    const outputs = await n.getSpecialistOutputsForRun(runId);
+    expect(outputs[0].sourceUrls).toHaveLength(1);
+    expect(Object.keys(outputs[0].sourceUrls[0]).sort()).toEqual(["url"]);
+  });
+
+  it("picks the highest revision_index per agent (Stage 3+ revision semantics)", async () => {
+    // Stage 1 only writes revisionIndex=0, so the dedup is a no-op today. This
+    // test seeds two revisions directly into the mock store (bypassing the
+    // module's createSpecialistOutput writer, which forces revision 0) to pin
+    // the future-looking branch that Stage 3's revise-specialist step depends
+    // on. If Stage 3 inadvertently breaks the "latest revision wins" contract,
+    // this test fails.
+    const initial = makeWorkflowRunRow({ id: runId });
+    const { db, normalized: store } = createMockWorkflowDb([initial]);
+    const n = createNormalizedWrites(db);
+
+    const baseRow = (rev: number, content: string): SpecialistOutputRow => ({
+      id: `wso-manual-${rev}`,
+      workflow_run_id: runId,
+      agent_id: agentA,
+      agent_name: "Maya",
+      role: "Researcher",
+      archetype: "researcher",
+      type: "text",
+      content,
+      status: "done",
+      revision_index: rev,
+      // rev 0 started earlier than rev 1 — lets us verify the winner was chosen
+      // by revision_index, not by started_at ordering.
+      started_at: new Date(Date.now() - 1000).toISOString(),
+      ended_at: new Date().toISOString(),
+      failure_reason: null,
+    });
+    // Insert out-of-order to make sure the selection is revision-based, not
+    // insertion-based.
+    store.specialistOutputs.push(baseRow(1, "revised content"));
+    store.specialistOutputs.push(baseRow(0, "original content"));
+
+    const outputs = await n.getSpecialistOutputsForRun(runId);
+    expect(outputs).toHaveLength(1);
+    expect(outputs[0].content).toBe("revised content");
   });
 
   it("maps non-'running' normalized statuses (e.g. 'failed') to 'done' for UI compat", async () => {

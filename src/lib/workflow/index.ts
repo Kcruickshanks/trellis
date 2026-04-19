@@ -105,25 +105,37 @@ export function createWorkflowModule(db: Database): WorkflowModule {
 
   // Stage 2 read path. Produces a WorkflowRun whose specialistOutputs come from
   // the normalized tables (workflow_specialist_outputs + friends), matching the
-  // JSONB shape the UI has always consumed. If the normalized read returns an
-  // empty list but the legacy JSONB column has rows, fall back to JSONB and
-  // warn. This catches runs where the Stage 1 dual-write dropped its shadow
-  // copy under a transient error (the .catch(warn) in the write path means it
-  // CAN fail silently — the fallback guards the read side).
+  // JSONB shape the UI has always consumed. If the normalized read is missing
+  // agents that the legacy JSONB column has, fall back to JSONB and warn. This
+  // catches runs where the Stage 1 dual-write dropped its shadow copy under a
+  // transient error (the .catch(warn) in the write path means it CAN fail
+  // silently — the fallback guards the read side).
+  //
+  // The comparison is "unique agent_ids in JSONB > normalized count" rather
+  // than "raw lengths differ" because the HITL revision path (rerunSpecialist)
+  // calls appendSpecialistOutput a second time for the same agent, appending a
+  // duplicate JSONB entry while the normalized table stays at one row per
+  // (run, agent, revision). A raw length comparison would mis-fire on every
+  // revised run; the unique-agent count correctly captures the invariant we
+  // care about: "every agent that has JSONB output has normalized output."
   async function hydrateRun(row: WorkflowRunRow): Promise<WorkflowRun> {
     const run = rowToRun(row);
     const normalizedOutputs = await normalized.getSpecialistOutputsForRun(row.id);
-    if (normalizedOutputs.length > 0) {
+    const jsonbOutputs = row.specialist_outputs ?? [];
+    const jsonbAgentCount = new Set(jsonbOutputs.map((o) => o.agentId)).size;
+
+    if (normalizedOutputs.length >= jsonbAgentCount) {
+      // Normalized covers every agent JSONB knew about (or more — post-Stage-3
+      // writes will only land in normalized). Use it.
       run.specialistOutputs = normalizedOutputs;
       return run;
     }
-    const jsonbOutputs = row.specialist_outputs ?? [];
-    if (jsonbOutputs.length > 0) {
-      console.warn(
-        `[workflow.readFallback] run=${row.id} normalized=empty jsonb=${jsonbOutputs.length}; falling back to legacy JSONB`,
-      );
-      run.specialistOutputs = jsonbOutputs;
-    }
+
+    // Normalized is missing one or more agents the JSONB saw. Fall back.
+    console.warn(
+      `[workflow.readFallback] run=${row.id} normalized=${normalizedOutputs.length} jsonb_agents=${jsonbAgentCount}; falling back to legacy JSONB`,
+    );
+    run.specialistOutputs = jsonbOutputs;
     return run;
   }
 

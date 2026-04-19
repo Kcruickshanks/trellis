@@ -388,6 +388,112 @@ describe("orchestrator — team intent", () => {
     expect(capturedMessages[2].userContent).toContain("Research findings");
     expect(capturedMessages[2].userContent).toContain("Written article");
   });
+
+  // Regression: sequential team pipelines previously persisted source_url to the
+  // workflow run but never emitted a source_url SSE event, so the workspace
+  // "Deep Research" pill rendered via the non-expandable count-only fallback
+  // during live streaming (only expandable after hard refresh / rehydration).
+  // handleSingleAgent and the parallel team path always yielded + persisted;
+  // the sequential path was the lone gap. Fix: yield a source_url event
+  // alongside the existing wfSafe persist.
+  it("sequential team dispatch yields source_url events for the client (runId envelope intact)", async () => {
+    let streamCallCount = 0;
+    let executeCallCount = 0;
+    const mock = createMockAgentExecution({
+      executeAgent: async () => {
+        executeCallCount++;
+        // Call 1 = merged team_lead_decision, call 2 = review
+        if (executeCallCount === 1) return routerResult("team");
+        return reviewResult("approve");
+      },
+      streamAgent: async function* () {
+        streamCallCount++;
+        if (streamCallCount === 1) {
+          // Riley (researcher) — emits the research-style source citations.
+          yield { type: "text" as const, content: "Research output" };
+          yield {
+            type: "source_url" as const,
+            url: "https://example.com/a",
+            title: "Article A",
+            toolName: "web_search",
+          };
+          yield {
+            type: "source_url" as const,
+            url: "https://example.com/b",
+            title: "Article B",
+            toolName: "web_search",
+          };
+        }
+        if (streamCallCount === 2) {
+          // Morgan (writer) — downstream of researcher. Real writers don't
+          // get search tools, but we still cover the case where a chunk
+          // somehow makes it through: every specialist in the sequential
+          // loop must yield if it produces a source_url.
+          yield { type: "text" as const, content: "Written draft" };
+          yield {
+            type: "source_url" as const,
+            url: "https://example.com/c",
+            title: "Article C",
+            toolName: "web_fetch",
+          };
+        }
+        if (streamCallCount === 3) yield { type: "text" as const, content: "Final review" };
+        if (streamCallCount === 4) yield { type: "text" as const, content: "Brief closing" };
+      },
+    });
+
+    const workflow = createMockWorkflow({ runId: "run-sequential" });
+    const orchestrator = createOrchestrator({
+      agentExecution: mock,
+      team: contentTeam,
+      directAnswerPrompt,
+      conversation: createMockConversation(),
+      contextProfile: createMockContextProfile(),
+      session: createMockSession(),
+      memory: createMockMemory(),
+      tools: createMockTools(),
+      workflow,
+    });
+
+    const events = await collectEvents(
+      orchestrator.handleMessage("Research & write about dogs", "conv-1", TEST_USER_ID, TEST_SESSION_ID),
+    );
+
+    // Collect all source_url events the client would see.
+    const sourceUrlEvents = events.filter((e) => e.type === "source_url");
+
+    // Three source URLs yielded across two specialists (2 from Riley, 1 from Morgan).
+    expect(sourceUrlEvents).toHaveLength(3);
+
+    // Shape sanity — url/title/toolName flow through, runId envelope is attached
+    // per CLAUDE.md routing invariant ("Every streaming SSE event carries a runId envelope").
+    for (const evt of sourceUrlEvents) {
+      if (evt.type !== "source_url") throw new Error("unreachable");
+      expect(evt.runId).toBe("run-sequential");
+    }
+    expect(sourceUrlEvents.map((e) => (e.type === "source_url" ? e.url : null))).toEqual([
+      "https://example.com/a",
+      "https://example.com/b",
+      "https://example.com/c",
+    ]);
+    const firstRiley = sourceUrlEvents[0];
+    if (firstRiley.type !== "source_url") throw new Error("unreachable");
+    expect(firstRiley.title).toBe("Article A");
+    expect(firstRiley.toolName).toBe("web_search");
+
+    // And the existing persistence contract still holds — the workflow run
+    // picked up all three sources on the right specialists (Riley: 2, Morgan: 1).
+    const run = await workflow.getRunById({ userId: TEST_USER_ID, runId: "run-sequential" });
+    expect(run).not.toBeNull();
+    const outputs = run?.specialistOutputs ?? [];
+    const riley = outputs.find((o) => o.agentId === "researcher");
+    const morgan = outputs.find((o) => o.agentId === "writer");
+    expect(riley?.sourceUrls.map((s) => s.url)).toEqual([
+      "https://example.com/a",
+      "https://example.com/b",
+    ]);
+    expect(morgan?.sourceUrls.map((s) => s.url)).toEqual(["https://example.com/c"]);
+  });
 });
 
 describe("orchestrator — workflow_run_id-before-decomposition invariant (commit 6)", () => {

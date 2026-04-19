@@ -1743,9 +1743,7 @@ export function createOrchestrator({
               }));
             }
           } else if (chunk.type === "source_url") {
-            // Note: sequential path wasn't previously yielding source_url events
-            // (they were only in handleSingleAgent and the parallel path). Keeping
-            // parity with existing behavior — just persist to workflow if present.
+            yield { type: "source_url", url: chunk.url, title: chunk.title, toolName: chunk.toolName, runId: runId ?? undefined };
             if (runId) {
               wfSafe(runId, () => workflow?.addSourceUrl({
                 runId, agentId: agent.id,

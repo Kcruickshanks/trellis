@@ -250,6 +250,9 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
       templateId: null,
       triggerSource: "chat",
       triggerMetadata: {},
+      wdkRunId: null,
+      retryOf: null,
+      failureReason: null,
       userMessage: "",
       kickoffMessage: state.kickoffMessage,
       executionMode: "interactive",
@@ -355,6 +358,18 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
     }),
     clearCheckpoint: async () => {},
     setRunStatus: async () => {},
+    // Stage 3: WDK lifecycle mocks — defaults preserve existing test behavior.
+    setWdkRunId: async () => {},
+    setFailureStatus: async () => {
+      state.status = "failed";
+      state.endedAt = new Date();
+    },
+    setInterrupted: async () => {
+      state.status = "interrupted";
+      state.endedAt = new Date();
+    },
+    findRetryableRuns: async () => [],
+    createRetryRun: async () => snapshot(),
   };
 }
 

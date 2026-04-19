@@ -9,8 +9,6 @@ import type {
   ReviewVerdict,
   SpecialistOutput,
   TaskStatusMap,
-  ToolActivity,
-  SourceUrl,
   CheckpointRecord,
   CreateRunInput,
   SetBriefsInput,
@@ -24,6 +22,11 @@ import type {
   FinalizeInput,
   SetCheckpointInput,
   SetRunStatusInput,
+  SetWdkRunIdInput,
+  SetFailureStatusInput,
+  SetInterruptedInput,
+  FindRetryableRunsInput,
+  CreateRetryRunInput,
 } from "./types";
 import { createNormalizedWrites } from "./normalized";
 
@@ -52,6 +55,11 @@ interface WorkflowRunRow {
   review_feedback: string | null;
   checkpoint?: CheckpointRecord | null;
   gap_archetype?: string | null;
+  // Stage 3 WDK columns (migration 202604200000002). Optional because older
+  // rows don't have them; PostgREST omits missing columns from the response.
+  wdk_run_id?: string | null;
+  retry_of?: string | null;
+  failure_reason?: string | null;
   started_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -68,6 +76,9 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
     templateId: row.template_id,
     triggerSource: row.trigger_source as TriggerSource,
     triggerMetadata: row.trigger_metadata ?? {},
+    wdkRunId: row.wdk_run_id ?? null,
+    retryOf: row.retry_of ?? null,
+    failureReason: row.failure_reason ?? null,
     userMessage: row.user_message,
     kickoffMessage: row.kickoff_message,
     executionMode: row.execution_mode as ExecutionMode,
@@ -488,6 +499,125 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         .update({ status: input.status })
         .eq("id", input.runId);
       if (error) throw new Error(`[workflow] setRunStatus failed: ${error.message}`);
+    },
+
+    // ── Stage 3: WDK lifecycle methods ────────────────────────────────────
+
+    async setWdkRunId(input: SetWdkRunIdInput): Promise<void> {
+      const { error } = await db
+        .from("workflow_runs")
+        .update({ wdk_run_id: input.wdkRunId })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setWdkRunId failed: ${error.message}`);
+    },
+
+    async setFailureStatus(input: SetFailureStatusInput): Promise<void> {
+      // CHECK constraint already widened in migration 202604200000002
+      // to accept 'failed' — see CLAUDE.md Database invariants.
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          status: "failed",
+          failure_reason: input.reason.slice(0, 500), // short blurb, column is TEXT
+          ended_at: new Date().toISOString(),
+          checkpoint: null, // clear any pending checkpoint — no longer waitable
+        })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setFailureStatus failed: ${error.message}`);
+    },
+
+    async setInterrupted(input: SetInterruptedInput): Promise<void> {
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          status: "interrupted",
+          ended_at: new Date().toISOString(),
+          checkpoint: null,
+        })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setInterrupted failed: ${error.message}`);
+    },
+
+    async findRetryableRuns({ userId, conversationId }: FindRetryableRunsInput): Promise<WorkflowRun[]> {
+      // A run is "retryable" if:
+      //   - its status is 'failed' (user saw the failure banner), AND
+      //   - no other run references it via retry_of (a retry already exists).
+      // Matches the UX: Retry button disappears once a retry has been kicked
+      // off, so the user can't spawn parallel retries off the same failure.
+      const { data, error } = await db
+        .from("workflow_runs")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("conversation_id", conversationId)
+        .eq("status", "failed")
+        .order("started_at", { ascending: false });
+      if (error) throw new Error(`[workflow] findRetryableRuns failed: ${error.message}`);
+
+      const failedRows = (data ?? []) as WorkflowRunRow[];
+      if (failedRows.length === 0) return [];
+
+      // Check which failed runs have already been retried (any row with
+      // retry_of = that id). One extra query; cheaper than N individual checks.
+      const failedIds = failedRows.map((r) => r.id);
+      const { data: retryData, error: retryErr } = await db
+        .from("workflow_runs")
+        .select("retry_of")
+        .in("retry_of", failedIds);
+      if (retryErr) {
+        throw new Error(`[workflow] findRetryableRuns retry-check failed: ${retryErr.message}`);
+      }
+      const alreadyRetried = new Set(
+        ((retryData ?? []) as Array<{ retry_of: string | null }>)
+          .map((r) => r.retry_of)
+          .filter((id): id is string => id !== null),
+      );
+
+      const retryableRows = failedRows.filter((r) => !alreadyRetried.has(r.id));
+      return await Promise.all(retryableRows.map((r) => hydrateRun(r)));
+    },
+
+    async createRetryRun({ userId, retryOfRunId }: CreateRetryRunInput): Promise<WorkflowRun> {
+      // Load the original run to copy forward the context a retry needs.
+      const { data: originalRow, error: fetchErr } = await db
+        .from("workflow_runs")
+        .select("*")
+        .eq("id", retryOfRunId)
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (fetchErr) {
+        throw new Error(`[workflow] createRetryRun fetch failed: ${fetchErr.message}`);
+      }
+      if (!originalRow) {
+        throw new Error(`[workflow] createRetryRun: original run ${retryOfRunId} not found`);
+      }
+      const original = originalRow as WorkflowRunRow;
+
+      // Insert a fresh run row. retry_of points at the failed run for audit;
+      // briefs + kickoff_message are NOT copied forward because the WDK
+      // orchestrator re-runs loadRunContext + decideRoute fresh (the route
+      // decision may have been what failed — re-deciding is correct).
+      const { data, error } = await db
+        .from("workflow_runs")
+        .insert({
+          user_id: original.user_id,
+          project_id: original.project_id,
+          conversation_id: original.conversation_id,
+          session_id: original.session_id,
+          message_id: original.message_id,
+          user_message: original.user_message,
+          execution_mode: original.execution_mode,
+          trigger_source: original.trigger_source,
+          trigger_metadata: original.trigger_metadata ?? {},
+          template_id: original.template_id ?? null,
+          retry_of: retryOfRunId,
+          // status defaults to 'running' via the table's DEFAULT clause
+        })
+        .select("*")
+        .single();
+      if (error || !data) {
+        throw new Error(`[workflow] createRetryRun failed: ${error?.message ?? "no data"}`);
+      }
+      return rowToRun(data as WorkflowRunRow);
     },
   };
 }

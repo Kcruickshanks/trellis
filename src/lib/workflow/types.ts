@@ -127,6 +127,26 @@ export interface WorkflowRun {
   triggerSource: TriggerSource;
   triggerMetadata: Record<string, unknown>;
 
+  /**
+   * WDK-specific run id (only set when USE_WDK_ORCHESTRATOR is on for the
+   * originating user). Lets the chat route look up the live WDK run for
+   * mid-stream reconnect (/api/chat/stream) and checkpoint resume via
+   * resumeHook. Pre-WDK runs leave this null and fall back to the legacy
+   * poll-based path. Set by setWdkRunId immediately after start() returns.
+   */
+  wdkRunId: string | null;
+
+  /**
+   * Stage 3 retry-from-step: when the user clicks "Retry" on a failed run,
+   * a new workflow_runs row is created with retryOf pointing at the original.
+   * Lets the retry workflow load prior briefs + skip completed specialists
+   * (normalized-table read) instead of re-billing the whole dispatch.
+   */
+  retryOf: string | null;
+
+  /** Short error blurb when status='failed'. Null otherwise. */
+  failureReason: string | null;
+
   userMessage: string;
   kickoffMessage: string | null;
   executionMode: ExecutionMode;
@@ -255,6 +275,37 @@ export interface SetRunStatusInput {
   status: WorkflowRunStatus;
 }
 
+// ─── Stage 3 (WDK migration): lifecycle inputs ──────────────────────────────
+
+/** After start() returns, stamp the WDK run id on the workflow_runs row. */
+export interface SetWdkRunIdInput {
+  runId: string;
+  wdkRunId: string;
+}
+
+/** Fatal failure during the workflow — user sees run_failed + retry UI. */
+export interface SetFailureStatusInput {
+  runId: string;
+  reason: string;
+}
+
+/** User or operator cancelled mid-run (e.g., stop button). */
+export interface SetInterruptedInput {
+  runId: string;
+}
+
+/** Load the caller's retryable runs for a conversation ('failed' status, not already retried). */
+export interface FindRetryableRunsInput {
+  userId: string;
+  conversationId: string;
+}
+
+/** Create a new run as the retry of an existing failed run. */
+export interface CreateRetryRunInput {
+  userId: string;
+  retryOfRunId: string;
+}
+
 /**
  * The Layer 2 workflow module interface. The orchestrator calls these methods
  * fire-and-forget — non-blocking to keep SSE streaming fast.
@@ -280,6 +331,13 @@ export interface WorkflowModule {
   getCheckpoint(input: { runId: string }): Promise<CheckpointRecord | null>;
   clearCheckpoint(input: { runId: string }): Promise<void>;
   setRunStatus(input: SetRunStatusInput): Promise<void>;
+
+  // Stage 3: WDK lifecycle methods
+  setWdkRunId(input: SetWdkRunIdInput): Promise<void>;
+  setFailureStatus(input: SetFailureStatusInput): Promise<void>;
+  setInterrupted(input: SetInterruptedInput): Promise<void>;
+  findRetryableRuns(input: FindRetryableRunsInput): Promise<WorkflowRun[]>;
+  createRetryRun(input: CreateRetryRunInput): Promise<WorkflowRun>;
 
   // Read
   getRunById(input: { userId: string; runId: string }): Promise<WorkflowRun | null>;

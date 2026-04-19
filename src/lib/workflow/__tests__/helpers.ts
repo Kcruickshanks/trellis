@@ -10,6 +10,11 @@ import type { Database } from "../../db";
  *   - .from('workflow_runs').select('*').eq('user_id', uid).eq('conversation_id', cid).order(...).limit(1).maybeSingle()
  *   - .from('workflow_runs').update(patch).eq('id', id)
  *   - .from('workflow_runs').update(patch).eq('status', 'running').lt('updated_at', cutoff).select('id')
+ *
+ * Stage 1 extension: also tracks the three normalized tables that dual-write
+ * lands in (workflow_specialist_outputs, workflow_tool_activities,
+ * workflow_source_urls). Returns normalizedRows so parity tests can assert on
+ * them row-for-row against the legacy JSONB store.
  */
 export interface WorkflowRunRow {
   id: string;
@@ -35,7 +40,50 @@ export interface WorkflowRunRow {
   ended_at: string | null;
 }
 
+/** Row shapes for the three normalized tables introduced in migration 202604200000001. */
+export interface SpecialistOutputRow {
+  id: string;
+  workflow_run_id: string;
+  agent_id: string;
+  agent_name: string;
+  role: string;
+  archetype: string | null;
+  type: string;
+  content: string | null;
+  status: string;
+  revision_index: number;
+  started_at: string;
+  ended_at: string | null;
+  failure_reason: string | null;
+}
+
+export interface ToolActivityRow {
+  id: string;
+  specialist_output_id: string;
+  workflow_run_id: string;
+  tool_name: string;
+  detail: string | null;
+  created_at: string;
+}
+
+export interface SourceUrlRow {
+  id: string;
+  specialist_output_id: string;
+  workflow_run_id: string;
+  url: string;
+  title: string | null;
+  tool_name: string | null;
+  created_at: string;
+}
+
+export interface NormalizedStore {
+  specialistOutputs: SpecialistOutputRow[];
+  toolActivities: ToolActivityRow[];
+  sourceUrls: SourceUrlRow[];
+}
+
 let idCounter = 0;
+let normalizedIdCounter = 0;
 
 export function makeWorkflowRunRow(overrides: Partial<WorkflowRunRow> = {}): WorkflowRunRow {
   return {
@@ -67,13 +115,21 @@ export function makeWorkflowRunRow(overrides: Partial<WorkflowRunRow> = {}): Wor
 export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
   db: Database;
   rows: WorkflowRunRow[];
+  normalized: NormalizedStore;
 } {
   const rows = [...initial];
+  const normalized: NormalizedStore = {
+    specialistOutputs: [],
+    toolActivities: [],
+    sourceUrls: [],
+  };
 
-  // Build a select query chain that supports the various filter/order combos
-  // the workflow module uses. Each terminal method (.single, .maybeSingle, awaited)
-  // returns a Supabase-shaped { data, error } result.
-  function buildSelectChain(filter: (r: WorkflowRunRow) => boolean, order?: { col: keyof WorkflowRunRow; ascending: boolean }) {
+  // ── workflow_runs builders (existing behavior, unchanged) ────────────────
+
+  function buildSelectChain(
+    filter: (r: WorkflowRunRow) => boolean,
+    order?: { col: keyof WorkflowRunRow; ascending: boolean },
+  ) {
     const apply = () => {
       let result = rows.filter(filter);
       if (order) {
@@ -100,14 +156,16 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
         return { data: matches[0], error: null };
       },
       maybeSingle: async () => ({ data: apply()[0] ?? null, error: null }),
-      // Direct await on the chain — used by .order(...).then(...)
       then: (cb: (result: { data: WorkflowRunRow[]; error: null }) => void) =>
         Promise.resolve({ data: apply(), error: null }).then(cb),
     };
     return chain;
   }
 
-  function buildUpdateChain(patch: Partial<WorkflowRunRow>, predicates: Array<(r: WorkflowRunRow) => boolean> = []) {
+  function buildUpdateChain(
+    patch: Partial<WorkflowRunRow>,
+    predicates: Array<(r: WorkflowRunRow) => boolean> = [],
+  ) {
     const apply = (extra: Array<(r: WorkflowRunRow) => boolean> = []) => {
       const allPreds = [...predicates, ...extra];
       const updatedIds: string[] = [];
@@ -132,7 +190,6 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
           const ids = apply();
           return cb({ data: ids.map((id) => ({ id })), error: null });
         },
-        // Direct await support
         [Symbol.toStringTag]: "Promise" as const,
       }),
       then: (cb: (result: { data: null; error: null }) => void) => {
@@ -142,24 +199,226 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
     };
   }
 
+  // ── Generic table helpers (workflow_specialist_outputs and friends) ──────
+  //
+  // The normalized tables have simpler access patterns than workflow_runs:
+  // upsert by natural key, select by (col=val, …), update by id. Keeping them
+  // as small per-table closures rather than shoehorning into the workflow_runs
+  // machinery. Mirrors what the real normalized.ts module calls.
+
+  function buildGenericSelect<T extends object>(
+    store: T[],
+    filter: (r: T) => boolean,
+    order?: { col: keyof T; ascending: boolean },
+    lim?: number,
+  ) {
+    const apply = () => {
+      let result = store.filter(filter);
+      if (order) {
+        result = [...result].sort((a, b) => {
+          const av = a[order.col] as unknown as number | string;
+          const bv = b[order.col] as unknown as number | string;
+          const cmp = av < bv ? -1 : av > bv ? 1 : 0;
+          return order.ascending ? cmp : -cmp;
+        });
+      }
+      if (lim !== undefined) result = result.slice(0, lim);
+      return result;
+    };
+    const chain = {
+      eq: (col: keyof T, val: unknown) =>
+        buildGenericSelect(store, (r: T) => filter(r) && r[col] === val, order, lim),
+      order: (col: keyof T, opts?: { ascending?: boolean }) =>
+        buildGenericSelect(store, filter, { col, ascending: opts?.ascending ?? true }, lim),
+      limit: (n: number) => buildGenericSelect(store, filter, order, n),
+      maybeSingle: async () => ({ data: apply()[0] ?? null, error: null }),
+      single: async () => {
+        const matches = apply();
+        if (matches.length === 0) return { data: null, error: { message: "not found" } };
+        return { data: matches[0], error: null };
+      },
+      then: (cb: (result: { data: T[]; error: null }) => void) =>
+        Promise.resolve({ data: apply(), error: null }).then(cb),
+    };
+    return chain;
+  }
+
+  function buildGenericUpdate<T extends object>(
+    store: T[],
+    patch: Partial<T>,
+    predicates: Array<(r: T) => boolean> = [],
+  ) {
+    const apply = () => {
+      store.forEach((r, i) => {
+        if (predicates.every((p) => p(r))) {
+          store[i] = { ...r, ...patch };
+        }
+      });
+    };
+    return {
+      eq: (col: keyof T, val: unknown) =>
+        buildGenericUpdate(store, patch, [...predicates, (r) => r[col] === val]),
+      then: (cb: (result: { data: null; error: null }) => void) => {
+        apply();
+        return Promise.resolve({ data: null, error: null }).then(cb);
+      },
+    };
+  }
+
   const db = {
     from: (table: string) => {
-      if (table !== "workflow_runs") throw new Error(`Unexpected table: ${table}`);
-      return {
-        select: (_cols?: string) => buildSelectChain(() => true),
-        insert: (data: Partial<WorkflowRunRow>) => ({
-          select: (_cols?: string) => ({
-            single: async () => {
-              const row = makeWorkflowRunRow({ ...data, id: `run-${++idCounter}` });
-              rows.push(row);
-              return { data: row, error: null };
+      if (table === "workflow_runs") {
+        return {
+          select: (_cols?: string) => buildSelectChain(() => true),
+          insert: (data: Partial<WorkflowRunRow>) => ({
+            select: (_cols?: string) => ({
+              single: async () => {
+                const row = makeWorkflowRunRow({ ...data, id: `run-${++idCounter}` });
+                rows.push(row);
+                return { data: row, error: null };
+              },
+            }),
+          }),
+          update: (data: Partial<WorkflowRunRow>) => buildUpdateChain(data),
+        };
+      }
+
+      if (table === "workflow_specialist_outputs") {
+        const store = normalized.specialistOutputs;
+        return {
+          select: (_cols?: string) => buildGenericSelect(store, () => true),
+          insert: (data: Partial<SpecialistOutputRow>) => ({
+            select: (_cols?: string) => ({
+              single: async () => {
+                const row: SpecialistOutputRow = {
+                  id: `wso-${++normalizedIdCounter}`,
+                  workflow_run_id: "",
+                  agent_id: "",
+                  agent_name: "",
+                  role: "specialist",
+                  archetype: null,
+                  type: "text",
+                  content: null,
+                  status: "running",
+                  revision_index: 0,
+                  started_at: new Date().toISOString(),
+                  ended_at: null,
+                  failure_reason: null,
+                  ...data,
+                };
+                store.push(row);
+                return { data: row, error: null };
+              },
+            }),
+          }),
+          upsert: (
+            data: Partial<SpecialistOutputRow>,
+            opts?: { onConflict?: string; ignoreDuplicates?: boolean },
+          ) => ({
+            select: (_cols?: string) => ({
+              single: async () => {
+                // Natural-key upsert: find an existing row matching the conflict
+                // columns. If it exists, return it (ignoreDuplicates) or patch
+                // and return (upsert semantics). Otherwise insert fresh.
+                const conflictCols = (opts?.onConflict ?? "").split(",").map((s) => s.trim());
+                const existing = store.find((r) =>
+                  conflictCols.every(
+                    (col) =>
+                      (r as unknown as Record<string, unknown>)[col] ===
+                      (data as unknown as Record<string, unknown>)[col],
+                  ),
+                );
+                if (existing) {
+                  if (opts?.ignoreDuplicates) return { data: existing, error: null };
+                  Object.assign(existing, data);
+                  return { data: existing, error: null };
+                }
+                const row: SpecialistOutputRow = {
+                  id: `wso-${++normalizedIdCounter}`,
+                  workflow_run_id: "",
+                  agent_id: "",
+                  agent_name: "",
+                  role: "specialist",
+                  archetype: null,
+                  type: "text",
+                  content: null,
+                  status: "running",
+                  revision_index: 0,
+                  started_at: new Date().toISOString(),
+                  ended_at: null,
+                  failure_reason: null,
+                  ...data,
+                };
+                store.push(row);
+                return { data: row, error: null };
+              },
+            }),
+          }),
+          update: (data: Partial<SpecialistOutputRow>) => buildGenericUpdate(store, data),
+        };
+      }
+
+      if (table === "workflow_tool_activities") {
+        const store = normalized.toolActivities;
+        return {
+          insert: (data: Partial<ToolActivityRow>) => ({
+            then: (cb: (result: { data: null; error: null }) => void) => {
+              const row: ToolActivityRow = {
+                id: `wta-${++normalizedIdCounter}`,
+                specialist_output_id: "",
+                workflow_run_id: "",
+                tool_name: "",
+                detail: null,
+                created_at: new Date().toISOString(),
+                ...data,
+              };
+              store.push(row);
+              return Promise.resolve({ data: null, error: null }).then(cb);
             },
           }),
-        }),
-        update: (data: Partial<WorkflowRunRow>) => buildUpdateChain(data),
-      };
+        };
+      }
+
+      if (table === "workflow_source_urls") {
+        const store = normalized.sourceUrls;
+        return {
+          upsert: (
+            data: Partial<SourceUrlRow>,
+            opts?: { onConflict?: string; ignoreDuplicates?: boolean },
+          ) => ({
+            then: (cb: (result: { data: null; error: null }) => void) => {
+              const conflictCols = (opts?.onConflict ?? "").split(",").map((s) => s.trim());
+              const existing = store.find((r) =>
+                conflictCols.every(
+                  (col) =>
+                    (r as unknown as Record<string, unknown>)[col] ===
+                    (data as unknown as Record<string, unknown>)[col],
+                ),
+              );
+              if (existing) {
+                if (!opts?.ignoreDuplicates) Object.assign(existing, data);
+                return Promise.resolve({ data: null, error: null }).then(cb);
+              }
+              const row: SourceUrlRow = {
+                id: `wsu-${++normalizedIdCounter}`,
+                specialist_output_id: "",
+                workflow_run_id: "",
+                url: "",
+                title: null,
+                tool_name: null,
+                created_at: new Date().toISOString(),
+                ...data,
+              };
+              store.push(row);
+              return Promise.resolve({ data: null, error: null }).then(cb);
+            },
+          }),
+        };
+      }
+
+      throw new Error(`Unexpected table: ${table}`);
     },
   } as unknown as Database;
 
-  return { db, rows };
+  return { db, rows, normalized };
 }

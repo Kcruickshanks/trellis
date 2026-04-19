@@ -25,6 +25,7 @@ import type {
   SetCheckpointInput,
   SetRunStatusInput,
 } from "./types";
+import { createNormalizedWrites } from "./normalized";
 
 interface WorkflowRunRow {
   id: string;
@@ -88,8 +89,20 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
 /**
  * Factory for the Layer 2 workflow module. Depends only on `db` — no other
  * Layer 2 modules imported (modular monolith rule).
+ *
+ * Stage 1 of the WDK migration adds a dual-write layer: every JSONB-mutation
+ * method (appendSpecialistOutput, addToolActivity, addSourceUrl,
+ * updateSpecialistContent, markSpecialistDone) fires an equivalent write to
+ * the normalized tables (workflow_specialist_outputs /
+ * workflow_tool_activities / workflow_source_urls). The UI still reads JSONB
+ * until Stage 2; until then the normalized tables are a shadow copy we verify
+ * for parity. Normalized writes are non-blocking — a failure warns but does
+ * not break the primary JSONB write path (CLAUDE.md: no silent catches, but
+ * don't break user-visible behavior on shadow-copy failures).
  */
 export function createWorkflowModule(db: Database): WorkflowModule {
+  const normalized = createNormalizedWrites(db);
+
   // Read-modify-write helper for updating jsonb fields.
   // We can't do atomic partial updates on jsonb without stored procs, so we
   // fetch the current value, mutate in memory, and write the new value back.
@@ -173,9 +186,29 @@ export function createWorkflowModule(db: Database): WorkflowModule {
     },
 
     async appendSpecialistOutput(input: AppendSpecialistOutputInput): Promise<void> {
+      // Primary: existing JSONB write. UI still reads from this until Stage 2.
       await patchRun(input.runId, (row) => ({
         specialist_outputs: [...(row.specialist_outputs ?? []), input.output],
       }));
+      // Shadow: normalized-table dual-write (Stage 1 of WDK migration).
+      // Awaited so subsequent addToolActivity / addSourceUrl calls can look up
+      // the newly-created specialist_output_id. Failures log but don't throw —
+      // the primary JSONB write has already succeeded.
+      await normalized
+        .createSpecialistOutput({
+          runId: input.runId,
+          agentId: input.output.agentId,
+          agentName: input.output.agentName,
+          role: input.output.role,
+          archetype: input.output.archetype,
+          revisionIndex: 0,
+        })
+        .catch((err: unknown) =>
+          console.warn(
+            "[workflow.dualWrite.createSpecialistOutput]",
+            err instanceof Error ? err.message : err,
+          ),
+        );
     },
 
     async updateSpecialistContent(input: UpdateSpecialistContentInput): Promise<void> {
@@ -184,6 +217,18 @@ export function createWorkflowModule(db: Database): WorkflowModule {
           o.agentId === input.agentId ? { ...o, content: input.content } : o,
         ),
       }));
+      await normalized
+        .updateSpecialistContent({
+          runId: input.runId,
+          agentId: input.agentId,
+          content: input.content,
+        })
+        .catch((err: unknown) =>
+          console.warn(
+            "[workflow.dualWrite.updateSpecialistContent]",
+            err instanceof Error ? err.message : err,
+          ),
+        );
     },
 
     async addToolActivity(input: AddToolActivityInput): Promise<void> {
@@ -194,6 +239,19 @@ export function createWorkflowModule(db: Database): WorkflowModule {
             : o,
         ),
       }));
+      await normalized
+        .appendToolActivity({
+          runId: input.runId,
+          agentId: input.agentId,
+          toolName: input.activity.toolName,
+          detail: input.activity.detail,
+        })
+        .catch((err: unknown) =>
+          console.warn(
+            "[workflow.dualWrite.appendToolActivity]",
+            err instanceof Error ? err.message : err,
+          ),
+        );
     },
 
     async addSourceUrl(input: AddSourceUrlInput): Promise<void> {
@@ -205,6 +263,20 @@ export function createWorkflowModule(db: Database): WorkflowModule {
           return { ...o, sourceUrls: [...o.sourceUrls, input.source] };
         }),
       }));
+      await normalized
+        .appendSourceUrl({
+          runId: input.runId,
+          agentId: input.agentId,
+          url: input.source.url,
+          title: input.source.title,
+          toolName: input.source.toolName,
+        })
+        .catch((err: unknown) =>
+          console.warn(
+            "[workflow.dualWrite.appendSourceUrl]",
+            err instanceof Error ? err.message : err,
+          ),
+        );
     },
 
     async markSpecialistDone(input: MarkSpecialistDoneInput): Promise<void> {
@@ -216,6 +288,14 @@ export function createWorkflowModule(db: Database): WorkflowModule {
             : o,
         ),
       }));
+      await normalized
+        .markSpecialistDone({ runId: input.runId, agentId: input.agentId })
+        .catch((err: unknown) =>
+          console.warn(
+            "[workflow.dualWrite.markSpecialistDone]",
+            err instanceof Error ? err.message : err,
+          ),
+        );
     },
 
     async setReview(input: SetReviewInput): Promise<void> {

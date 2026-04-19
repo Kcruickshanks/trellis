@@ -22,7 +22,11 @@ export type WorkflowRunStatus =
   | "awaiting_gap"
   | "done"
   | "cancelled"
-  | "abandoned";
+  | "abandoned"
+  // WDK migration: 'failed' marks a run whose workflow threw a fatal error
+  // (user sees retry-from-step UI); 'interrupted' marks a mid-run cancel.
+  | "failed"
+  | "interrupted";
 
 // ─── Sprint 1: HITL checkpoint types ────────────────────────────────────────
 

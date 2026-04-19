@@ -2,7 +2,7 @@
 
 Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints in its "Recent Changes" section; older entries live here.
 
-**Current: Sprint 1, Sprint 2, and the Voice Block + Auto-Migration ship live in CLAUDE.md. Everything below is archive.**
+**Current: Sprint 2, Voice Block + Auto-Migration, and WDK Stage 1 live in CLAUDE.md. Everything below is archive.**
 
 ## Index
 
@@ -28,6 +28,7 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Phase 10 Sprint 2 — Workflow Persistence + Project UX](#phase-10-sprint-2--workflow-persistence--project-ux)
 - [Chat Fixes + Retry Robustness (57f6b50)](#chat-fixes--retry-robustness-57f6b50)
 - [Phase 11 — Routing Simplification + Skeleton-First Workspace UX](#phase-11--routing-simplification--skeleton-first-workspace-ux)
+- [Sprint 1 — HITL Foundation](#sprint-1--hitl-foundation)
 
 ---
 
@@ -146,3 +147,11 @@ New `workspace_open` SSE event emitted as the FIRST event in `handleMessage`, be
 Haiku validation corpus (10 entries) at `src/lib/orchestrator/__tests__/routing-corpus.json` + gated vitest runner (`ROUTING_CORPUS=true npm test -- routing-corpus`) covers Riley-vs-Morgan canary, trigger-domain mismatch, confirm pattern, gap detection, workspace-pin direct-question cases.
 
 Telemetry: `[orchestrator] team_lead_decision: model=… latencyMs=… route=… briefs=… missingRole=…` on every routing call + boot-time `TEAM_LEAD_DECISION_MODEL=…` log. Tests: 316 → 337 + 11 skipped (corpus gated). ✅
+
+## Sprint 1 — HITL Foundation
+
+`executionMode: "interactive"` now pauses the orchestrator between specialists. Database-backed checkpoint coordination: orchestrator writes checkpoint to `workflow_runs.checkpoint` jsonb column, sets run status to `"held"`, yields `checkpoint` SSE event, then polls DB every 2s until the user's decision arrives via `POST /api/checkpoint/[runId]`.
+
+CheckpointBar component slides up in the workspace panel with Continue / Revise buttons + 3-minute countdown. Revise flow reuses `assembleRevisionHandoff` — specialist re-runs with user feedback, new output replaces old in workspace panel, then checkpoints again (max 2 revisions). Auto mode unchanged (zero behavioral difference).
+
+`ExecutionModeToggle` in workspace panel header (Auto/Review). `maxDuration=300` on chat route for Vercel. Hydration: held runs with pending checkpoints restore CheckpointBar on page refresh. `abandonStaleRunning` extended to clean up stale `held` runs. Tests: 337 → 342 + 11 skipped. ✅

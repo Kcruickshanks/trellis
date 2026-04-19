@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createWorkflowModule } from "../index";
+import { createNormalizedWrites } from "../normalized";
 import { createMockWorkflowDb, makeWorkflowRunRow } from "./helpers";
 import type { TaskBrief } from "../../orchestrator/types";
 
@@ -285,6 +286,158 @@ describe("createWorkflowModule", () => {
       expect(rows.find((r) => r.id === "stale")?.status).toBe("abandoned");
       expect(rows.find((r) => r.id === "fresh")?.status).toBe("running");
       expect(rows.find((r) => r.id === "done")?.status).toBe("done");
+    });
+  });
+
+  // ── Stage 2: read path sources specialistOutputs from normalized tables ───
+  //
+  // The UI contract is unchanged (WorkflowRun.specialistOutputs is a nested
+  // SpecialistOutput[]), but the backend plumbing now reads rows from
+  // workflow_specialist_outputs + friends instead of parsing the legacy JSONB.
+  // Fallback: if the normalized tables return empty for a run that still has
+  // rows in the JSONB column (e.g. Stage 1 dual-write dropped the shadow
+  // write under a transient error), fall back to JSONB and warn so operators
+  // can spot the divergence.
+  describe("Stage 2: normalized read path", () => {
+    it("getRunById returns specialistOutputs sourced from normalized tables when present", async () => {
+      // Row has stale (empty) JSONB but normalized tables are populated — this
+      // is the post-Stage-3 world where the WDK orchestrator stops writing JSONB.
+      const initial = makeWorkflowRunRow({ id: "r-norm", user_id: "user-1", specialist_outputs: [] });
+      const { db } = createMockWorkflowDb([initial]);
+      const n = createNormalizedWrites(db);
+      await n.createSpecialistOutput({
+        runId: "r-norm",
+        agentId: "a1",
+        agentName: "Maya",
+        role: "Researcher",
+        archetype: "researcher",
+      });
+      await n.appendToolActivity({ runId: "r-norm", agentId: "a1", toolName: "web_search" });
+      await n.appendSourceUrl({ runId: "r-norm", agentId: "a1", url: "https://normalized.com" });
+      await n.updateSpecialistContent({ runId: "r-norm", agentId: "a1", content: "from normalized" });
+      await n.markSpecialistDone({ runId: "r-norm", agentId: "a1" });
+
+      const mod = createWorkflowModule(db);
+      const run = await mod.getRunById({ userId: "user-1", runId: "r-norm" });
+
+      expect(run?.specialistOutputs).toHaveLength(1);
+      expect(run?.specialistOutputs[0].agentName).toBe("Maya");
+      expect(run?.specialistOutputs[0].content).toBe("from normalized");
+      expect(run?.specialistOutputs[0].status).toBe("done");
+      expect(run?.specialistOutputs[0].toolActivities).toEqual([{ toolName: "web_search" }]);
+      expect(run?.specialistOutputs[0].sourceUrls).toEqual([{ url: "https://normalized.com" }]);
+    });
+
+    it("getRunById falls back to JSONB and warns when normalized is empty but JSONB has rows", async () => {
+      // Simulates a Stage 1 dual-write that dropped its shadow copy: the JSONB
+      // column has the primary write; the normalized tables do not.
+      const initial = makeWorkflowRunRow({
+        id: "r-legacy",
+        user_id: "user-1",
+        specialist_outputs: [
+          {
+            agentId: "a1",
+            agentName: "LegacyMaya",
+            role: "Researcher",
+            archetype: "researcher",
+            type: "text",
+            content: "from jsonb",
+            toolActivities: [{ toolName: "web_fetch" }],
+            sourceUrls: [{ url: "https://legacy.com" }],
+            status: "done",
+            startedAt: "2026-04-19T00:00:00.000Z",
+          },
+        ],
+      });
+      const { db } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const run = await mod.getRunById({ userId: "user-1", runId: "r-legacy" });
+
+        expect(run?.specialistOutputs).toHaveLength(1);
+        expect(run?.specialistOutputs[0].agentName).toBe("LegacyMaya");
+        expect(run?.specialistOutputs[0].content).toBe("from jsonb");
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("[workflow.readFallback]"),
+        );
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("run=r-legacy"));
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("getRunById returns empty specialistOutputs without warning when both sources are empty", async () => {
+      const initial = makeWorkflowRunRow({
+        id: "r-empty",
+        user_id: "user-1",
+        specialist_outputs: [],
+      });
+      const { db } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const run = await mod.getRunById({ userId: "user-1", runId: "r-empty" });
+
+        expect(run?.specialistOutputs).toEqual([]);
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("getRunsByConversation hydrates specialistOutputs per run from normalized tables", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "r1",
+          user_id: "user-1",
+          conversation_id: "c1",
+          specialist_outputs: [],
+          started_at: "2026-04-19T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "r2",
+          user_id: "user-1",
+          conversation_id: "c1",
+          specialist_outputs: [],
+          started_at: "2026-04-19T11:00:00Z",
+        }),
+      ]);
+      const n = createNormalizedWrites(db);
+      await n.createSpecialistOutput({ runId: "r1", agentId: "a1", agentName: "R1-Maya", role: "Researcher" });
+      await n.createSpecialistOutput({ runId: "r2", agentId: "a2", agentName: "R2-Sam", role: "Writer" });
+
+      const mod = createWorkflowModule(db);
+      const runs = await mod.getRunsByConversation({ userId: "user-1", conversationId: "c1" });
+      // Newest-first: r2, r1
+      expect(runs.map((r) => r.id)).toEqual(["r2", "r1"]);
+      expect(runs[0].specialistOutputs[0].agentName).toBe("R2-Sam");
+      expect(runs[1].specialistOutputs[0].agentName).toBe("R1-Maya");
+    });
+
+    it("getLatestForConversation sources specialistOutputs from normalized tables", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "r-latest",
+          user_id: "user-1",
+          conversation_id: "c1",
+          specialist_outputs: [],
+        }),
+      ]);
+      const n = createNormalizedWrites(db);
+      await n.createSpecialistOutput({
+        runId: "r-latest",
+        agentId: "a1",
+        agentName: "Latest",
+        role: "Researcher",
+      });
+
+      const mod = createWorkflowModule(db);
+      const run = await mod.getLatestForConversation({ userId: "user-1", conversationId: "c1" });
+      expect(run?.specialistOutputs).toHaveLength(1);
+      expect(run?.specialistOutputs[0].agentName).toBe("Latest");
     });
   });
 });

@@ -903,6 +903,38 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               if (currentRunId) {
                 usePanelStore.getState().updateRunSummary(currentRunId, { status: "done" });
               }
+            } else if (json.type === "run_failed") {
+              // Stage 3 WDK: workflow hit a fatal error. handleFailureStep on
+              // the server already emitted a team-lead-voiced chat message
+              // BEFORE this event; attach failureInfo to that last assistant
+              // message so MessageBubble renders the Retry button inline.
+              // Also flag the panel run as failed so SpecialistTabContent
+              // shows its banner on the failed specialist tab.
+              const failureRunId = json.runId as string;
+              const failureStep = json.step as string;
+              const failureReason = json.reason as string;
+              setMessages((prev) => {
+                const lastAssistantIdx = [...prev]
+                  .reverse()
+                  .findIndex((m) => m.role === "assistant" && !m.isMemoryBadge && !m.isMemorySuggestion);
+                if (lastAssistantIdx === -1) return prev;
+                const realIdx = prev.length - 1 - lastAssistantIdx;
+                const updated = [...prev];
+                updated[realIdx] = {
+                  ...updated[realIdx],
+                  failureInfo: {
+                    runId: failureRunId,
+                    step: failureStep,
+                    reason: failureReason,
+                  },
+                };
+                return updated;
+              });
+              usePanelStore.getState().updateRunSummary(failureRunId, {
+                status: "failed",
+                failureStep,
+                failureReason,
+              });
             } else {
               console.warn('[chat] unrecognized SSE event type:', json.type);
             }

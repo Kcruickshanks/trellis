@@ -84,7 +84,7 @@ export interface HydratableRun {
  * full HydratableRun[] the API returns) and updated mid-stream as new runs
  * arrive via workflow_run_id + decomposition SSE events.
  */
-export type RunSummaryStatus = "running" | "done" | "cancelled" | "abandoned";
+export type RunSummaryStatus = "running" | "done" | "cancelled" | "abandoned" | "failed";
 export interface RunSummary {
   id: string;
   startedAt: string; // ISO
@@ -104,6 +104,15 @@ export interface RunSummary {
    * by the user via PATCH /api/workflows/[id]. Same column either way.
    */
   title?: string | null;
+  /**
+   * Stage 3 WDK: populated when status === "failed". SpecialistTabContent
+   * reads these to render the inline failure banner + retry button on the
+   * failed tab. `failureStep` is a coarse phase label (e.g.,
+   * "dispatchSpecialist") and `failureReason` is the short error blurb from
+   * the run_failed SSE event.
+   */
+  failureStep?: string;
+  failureReason?: string;
 }
 
 const PANEL_MIN_WIDTH = 280;

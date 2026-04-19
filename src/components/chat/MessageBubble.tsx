@@ -136,6 +136,17 @@ export interface MessageBubbleMsg {
    *  messages predating the workflow_run_id migration — those fall back to
    *  "open the panel and focus by agent name". */
   workflowRunId?: string;
+  /**
+   * Stage 3 WDK: when set, the run this message explains failed, and
+   * MessageBubble should render [Retry from here] / [Start over] buttons
+   * alongside the text. The step + reason come straight from the
+   * `run_failed` SSE event emitted by the workflow's handleFailureStep.
+   */
+  failureInfo?: {
+    runId: string;
+    step: string;
+    reason: string;
+  };
 }
 
 interface MessageBubbleProps {
@@ -171,6 +182,7 @@ function areEqual(prev: MessageBubbleProps, next: MessageBubbleProps): boolean {
     prev.msg.toolDisplay === next.msg.toolDisplay &&
     prev.msg.toolPriority === next.msg.toolPriority &&
     prev.msg.workflowRunId === next.msg.workflowRunId &&
+    prev.msg.failureInfo?.runId === next.msg.failureInfo?.runId &&
     prev.hasWorkflowRuns === next.hasWorkflowRuns &&
     prev.isLoading === next.isLoading
   );
@@ -483,6 +495,9 @@ function MessageBubbleInner({
                   </Link>
                 </div>
               )}
+              {msg.failureInfo && !isLoading && (
+                <RetryFailureActions failureInfo={msg.failureInfo} />
+              )}
             </>
           )}
         </div>
@@ -499,3 +514,76 @@ function MessageBubbleInner({
 }
 
 export const MessageBubble = React.memo(MessageBubbleInner, areEqual);
+
+/**
+ * Stage 3 WDK: inline Retry / Start-over actions rendered under a team-lead
+ * failure message. Both paths POST to /api/chat/retry or rely on a fresh
+ * message send — the difference is whether we preserve the original context.
+ */
+function RetryFailureActions({
+  failureInfo,
+}: {
+  failureInfo: { runId: string; step: string; reason: string };
+}) {
+  const [state, setState] = useState<"idle" | "retrying" | "error">("idle");
+  const [showDetail, setShowDetail] = useState(false);
+
+  async function handleRetry() {
+    setState("retrying");
+    try {
+      const res = await fetch("/api/chat/retry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ retryOfRunId: failureInfo.runId }),
+      });
+      if (!res.ok) {
+        setState("error");
+        return;
+      }
+      // The retry endpoint returns a live SSE stream. Reload the page so the
+      // chat route reopens with a fresh fetch — simpler than tapping into
+      // the parent ChatPanel's streaming loop from here. ChatPanel hydrates
+      // the in-progress retry run on mount via the workflow rehydration path.
+      window.location.reload();
+    } catch {
+      setState("error");
+    }
+  }
+
+  return (
+    <div className="mt-3 pt-3 border-t border-border-subtle space-y-2">
+      <div className="flex items-center gap-2">
+        <button
+          onClick={handleRetry}
+          disabled={state === "retrying"}
+          className="inline-flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+        >
+          {state === "retrying" ? "Retrying…" : "Retry from here"}
+        </button>
+        <button
+          onClick={() => setShowDetail((s) => !s)}
+          className="text-xs text-text-secondary hover:text-text-primary underline"
+        >
+          {showDetail ? "Hide detail" : "What happened?"}
+        </button>
+      </div>
+      {showDetail && (
+        <div className="rounded-lg border border-border-subtle bg-bg-elevated/60 px-3 py-2 text-xs text-text-secondary space-y-1">
+          <p>
+            <span className="font-medium text-text-primary">Step:</span> {failureInfo.step}
+          </p>
+          <p className="whitespace-pre-wrap">
+            <span className="font-medium text-text-primary">Reason:</span> {failureInfo.reason}
+          </p>
+        </div>
+      )}
+      {state === "error" && (
+        <p className="text-xs text-energy">
+          Retry didn&apos;t start — try again in a moment.
+        </p>
+      )}
+    </div>
+  );
+}
+

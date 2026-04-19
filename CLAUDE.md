@@ -59,12 +59,12 @@ These docs are NOT auto-loaded. Read them when the current task calls for it.
 
 ## Current State (2026-04-19)
 
-- **Active work**: WDK Orchestrator Migration Stage 2 — switch UI + rehydration endpoints to read from the normalized tables. See `C:\Users\Kyle\.claude\plans\its-fine-i-m-kyle-enchanted-valiant.md` for the full 4-stage plan.
-- **Last shipped**: WDK Stage 1 (normalized orchestration tables + dual-write) + brief mirror-framing prompt fix (merged 2026-04-19).
-- **Active gaps**: Tool-call lifecycle columns on `workflow_tool_activities` (flagged as Stage 3 follow-up — `status` / `completed_at` for Execution Theater live stats), PCP chat-time updates (Sprint M, pushed back behind WDK), token budget enforcement (Sprint M.5), conversation summarization (backlog).
+- **Active work**: WDK Orchestrator Migration Stage 3 — rewrite the orchestrator as a Vercel Workflow DevKit workflow behind a feature flag, add `workflow_tool_activities` lifecycle columns for Execution Theater. See `C:\Users\Kyle\.claude\plans\its-fine-i-m-kyle-enchanted-valiant.md` for the full 4-stage plan.
+- **Last shipped**: WDK Stage 2 (UI reads from normalized tables with unique-agent-id JSONB fallback) (merged 2026-04-19).
+- **Active gaps**: Sequential team path doesn't emit `source_url` SSE events — sources only show up after hard refresh. Pre-existing bug surfaced during Stage 2 preview (`src/lib/orchestrator/index.ts:1745-1755`); fix is a one-line `yield` alongside the existing `wfSafe` persist. Tool-call lifecycle columns on `workflow_tool_activities` (status + completed_at for Execution Theater live stats — lands in Stage 3). PCP chat-time updates (Sprint M). Token budget enforcement (Sprint M.5). Conversation summarization (backlog).
 - **Modules**: 12 active Layer 2 modules.
-- **Tests**: 364 + 11 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
-- **Sprint sequence** (WDK pulled ahead of Sprint M): WDK Stage 2 → Stage 3 → Stage 4 → Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`.
+- **Tests**: 380 + 11 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
+- **Sprint sequence** (WDK pulled ahead of Sprint M): WDK Stage 3 → Stage 4 → Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`.
 
 ---
 
@@ -268,6 +268,20 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 
 When the next sprint ships, the oldest entry rolls to `docs/build-history.md`.
 
+### WDK Orchestrator Migration Stage 2 — 2026-04-19
+
+Behavior-preserving read-path migration. The workflow module now sources `WorkflowRun.specialistOutputs` from the Stage 1 normalized tables instead of parsing the legacy `specialist_outputs` JSONB column. Zero user-visible change — every downstream consumer (TaskPanel, SpecialistTabContent, RunHistoryStrip, MessageBubble, ChatPanel hydration) reads the same nested `SpecialistOutput[]` shape. Dual-write from Stage 1 stays unchanged; JSONB is now a read-only safety net until Stage 4 drops it.
+
+**(a) `getSpecialistOutputsForRun` in `src/lib/workflow/normalized.ts`.** Three indexed SELECTs (one per table) then in-memory join keyed on `specialist_output_id`, sorted `started_at`/`created_at` ASC to preserve insertion order. Dedups by `agent_id` picking highest `revision_index` — Stage 1 only writes revision 0 so it's a no-op today, but the logic is future-safe for Stage 3's revise-specialist step. Maps the normalized `failed` status to the UI's `done` state for Stage 2 (failure UI lands in Stage 3); `failure_reason` stays captured server-side for audit. Optional fields (`archetype`, `endedAt`, `title`, `toolName`) are conditionally spread instead of set to `null` so consumers match the JSONB-parse shape exactly.
+
+**(b) Wired read path via `hydrateRun` helper in `src/lib/workflow/index.ts`.** `getRunById` / `getRunsByConversation` / `getLatestForConversation` all flow through it. Fallback guard triggers on **unique-agent-id shortfall** rather than raw length comparison: the HITL revision path (`rerunSpecialist`) calls `appendSpecialistOutput` a second time for the same agent, which appends a duplicate JSONB entry while the normalized table stays at one row per `(run, agent, revision)` via upsert. A raw length check would mis-fire on every revised run — the unique-agent count correctly captures the real invariant: "every agent that has JSONB output has normalized output." Fallback emits `[workflow.readFallback] run=X normalized=N jsonb_agents=M` when normalized is missing an agent JSONB saw (catches any Stage 1 dual-write that silently dropped its shadow copy under `.catch(warn)`).
+
+**(c) Mock helpers extended.** `createMockWorkflowDb` gained `select` chains on `workflow_tool_activities` and `workflow_source_urls` plus monotonic timestamps on insert so `order by started_at` / `order by created_at` sorts deterministically in back-to-back fixtures (real DB won't hit same-millisecond inserts, but fast JS tests do). No production code depends on the mock.
+
+**Known pre-existing bug surfaced during preview (deferred to follow-up):** sequential team pipelines persist `source_url` to the DB via `workflow.addSourceUrl` but never yield the `source_url` SSE event to the client (`src/lib/orchestrator/index.ts:1745-1755`, existing comment says "sequential path wasn't previously yielding source_url events ... Keeping parity with existing behavior"). Result: during live streaming of a sequential Researcher → Writer run, the "Deep Research" pill renders via the non-expandable count-only fallback (`×N` with no arrow) because `specialistTabs[i].sourceUrls` never populates. Hard refresh rehydrates from the DB → pill becomes expandable. Fix is a single `yield { type: "source_url", url, title, toolName, runId, agentId }` alongside the existing persist. Parallel + `handleSingleAgent` paths already do both — sequential is the lone gap. Will ship in a small companion PR before Stage 3.
+
+Tests: 364 → 380 (+12 normalized-read coverage + workflow fallback / revision-dup / partial-drift paths, plus revision-selection pin for Stage 3). Typecheck clean. ✅
+
 ### WDK Orchestrator Migration Stage 1 + Brief Mirror-Framing Fix — 2026-04-19
 
 First stage of the Vercel Workflow DevKit orchestrator migration (full 4-stage plan lives at `C:\Users\Kyle\.claude\plans\its-fine-i-m-kyle-enchanted-valiant.md`). Zero user-visible change — lays the data-model groundwork that Stages 2–4 depend on. Plus an unrelated prompt fix that shipped alongside.
@@ -303,16 +317,6 @@ All 19 migrations renamed to 15-digit unique numeric prefixes (`202604040000001_
 New `.github/workflows/db-migrate.yml` runs `supabase db push` on every push to main that touches `supabase/migrations/` or the workflow itself. Manual trigger available via `workflow_dispatch`. Uses three secrets (`SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, `SUPABASE_PROJECT_ID`). Runs BEFORE Vercel deploys, so schema's ready by the time new code boots.
 
 Tests: 342 → 355 (+13 voice-block tests). Typecheck clean. ✅
-
-### Sprint 2 — Interview Revamp + PCP Enrichment + Bug 7 Auto-Resume
-
-Three tightly-linked shipped pieces.
-
-**(a) Adaptive interview + PCP enrichment.** Rewrote `interview-prompt.ts` with module-based discovery flow: specialist interviews now branch by archetype and probe domain-specific discovery topics (e.g., Researcher asks about sources + verification habits, Writer asks about voice + audience). 7 new PCP sections via migration `20260416_006_pcp_new_sections.sql`: `operating_rhythms`, `dependencies`, `friction_points`, `quality_standards`, `delegation_boundaries`, `mental_models`, `tools_and_systems`. Interview extracts richer user-level context via the `extract_data` tool's `contextSection` field — populates PCP on the fly during conversation. `PcpLearningIndicator` component shows what sections were populated. `interview-modules.ts` holds per-archetype discovery guidance as pure data. Settings page (`/settings`) added with account reset (full data wipe) + guided onboarding replay.
-
-**(b) Bug 7 auto-resume (gap-block → create agent → resume).** Orchestrator persists gap-blocked tasks as `workflow_runs` rows with `status='awaiting_gap'` and `gap_archetype` set to the missing role. Interview finalize emits `resume_available` SSE event when a newly-created agent matches a pending gap run's archetype — chat page receives `?resume=<runId>` URL param, shows `ResumeBanner` with 3-second countdown, and auto-POSTs resume to `/api/chat`. Orchestrator loads the saved `user_message` and dispatches the original task with the complete roster. User never re-types their request. `workflow.findPendingGapRuns({ userId, archetype })` does the lookup; `workflow_runs.gap_archetype` column added via migration `20260416_008_workflow_runs_awaiting_gap.sql`. Falls back to `ResumeBanner` on chat mount via DB check (`findPendingGapRuns` cross-referenced against current team archetypes) if the URL propagation chain broke — structurally robust, not URL-dependent.
-
-**(c) Auto-resume hardening (six compound fixes from 5 rounds of testing).** Archetype case-normalization at every read/write boundary (`finalizeInterview` validates + lowercases before DB insert; `workflow.createRun` + `findPendingGapRuns` both normalize; `handleGapBlock` validates against `ARCHETYPES` enum). `workflow_runs.status` CHECK constraint widened via migration `20260418_001_workflow_runs_status_check_awaiting_gap.sql` to include `'awaiting_gap'` — the original `20260413_001` constraint whitelist didn't include it, so every gap-block create was silently failing for five rounds before the constraint was discovered. `handleDirect` emits `workspace_close` at completion so the skeleton from a prior workspace_open doesn't linger. Server + client both clear stuck skeleton on orchestrator error. `resumeRunId` persisted to `sessionStorage` so refresh during countdown doesn't orphan the pending run. `handleMessage` defers finalize of the resumed gap run to AFTER dispatch success (not before) — preserves original task if Haiku/dispatch throws. `InterviewChat.sendMessage` resets `resumeInfoRef` at stream start, not inside the `finalized` case — defense against future SSE event re-ordering. DB-backed auto-resume detection on chat mount picks up pending gap runs when the URL chain breaks. Full diagnostic telemetry: `[orchestrator] handleGapBlock ENTRY/persisted=true/FAILED`, `[interview] finalized: archetype=X→Y pendingRuns=N resumeEmitted=bool`, `[chat] intro effect: resume=X skipped=bool`, `[chat] mount: DB-backed resume`. Dead `/api/interview/[sessionId]/finalize/route.ts` deleted. Tests: 342 + 11 skipped (unchanged). ✅
 
 ---
 

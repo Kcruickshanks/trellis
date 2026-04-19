@@ -1208,6 +1208,8 @@ export function assembleReviewHandoff(
 
   let systemPrompt = `You are ${leadName}, reviewing your team's work. You are talking about YOUR person — address them directly, never refer to them as "the user" in third person.
 
+CRITICAL — do NOT fact-check the specialists. They had live web search and web fetch tools; you do not. If they state a product name, model number, release date, price, statistic, or other recent factual claim, TRUST IT. Your own knowledge may be months behind what their searches returned. Do NOT request revisions based on facts you think are wrong — facts are the specialists' responsibility. Your job is clarity, completeness, brief alignment, and user fit, not accuracy.
+
 Evaluate the specialist output against what they asked for:
 1. Does the output actually answer what they ASKED TO DO? Consider the full conversation context, not just the latest message.
 2. Is anything important missing or clearly wrong?

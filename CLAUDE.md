@@ -356,6 +356,10 @@ Research agents with loosened limits can cost $0.08-0.12 per deep query. Per-ses
 
 Every LLM call sends the full conversation history. Performance degrades as conversations grow long. Prompt caching is already implemented. Next step: auto-summarize older messages after N turns. The session system's `context` field was designed for this.
 
+### 4. Failure error copy leaks internal language — LOW
+
+Stage 3's `handleFailureStep` produces user-facing messages like "Check your .env.local file and restart the server" in some paths. Fine for Kyle-as-operator; breaks trust for non-developer users (internal plumbing shouldn't surface). Friendly rewrite is polish, not blocking beta. Catch in the next failure-UX pass alongside the broader "internal-plumbing-in-user-surface" pattern captured in `docs/design-decisions.md` under `[prompts]`.
+
 ### Related UX vision — PLANNED via Sprint BM-Core
 
 Kyle's side-by-side editor vision (chat left, live deliverable right, inline edits flowing back to agents) is resolved by **Sprint BM-Core (Brainstorm Mode MVP)** — pre-brief clarifying questions + review-then-edit ownership + inline editing + edit-as-signal memory feedback, inside the existing workspace panel. See `docs/roadmap-post-phase11.md`. Scheduled post-integration-wave (position 8) so pre-brief and inline editing land on real work, not toy drafts. Live Task Web / node graph UI is a separate conditional sprint (BM-Graph).

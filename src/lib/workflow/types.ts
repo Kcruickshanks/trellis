@@ -294,6 +294,18 @@ export interface SetInterruptedInput {
   runId: string;
 }
 
+/**
+ * Transition a running run into the `awaiting_gap` holding state when the team
+ * lead detects a missing specialist archetype mid-decision. Stage 3 creates
+ * runs as `running` up front (WDK starts before the route decision), so the
+ * gap case downgrades the row instead of creating one via createRun's
+ * gapArchetype path. The legacy orchestrator keeps using createRun's path.
+ */
+export interface MarkAwaitingGapInput {
+  runId: string;
+  archetype: string;
+}
+
 /** Load the caller's retryable runs for a conversation ('failed' status, not already retried). */
 export interface FindRetryableRunsInput {
   userId: string;
@@ -336,6 +348,7 @@ export interface WorkflowModule {
   setWdkRunId(input: SetWdkRunIdInput): Promise<void>;
   setFailureStatus(input: SetFailureStatusInput): Promise<void>;
   setInterrupted(input: SetInterruptedInput): Promise<void>;
+  markAwaitingGap(input: MarkAwaitingGapInput): Promise<void>;
   findRetryableRuns(input: FindRetryableRunsInput): Promise<WorkflowRun[]>;
   createRetryRun(input: CreateRetryRunInput): Promise<WorkflowRun>;
 

@@ -368,6 +368,9 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
       state.status = "interrupted";
       state.endedAt = new Date();
     },
+    markAwaitingGap: async () => {
+      state.status = "awaiting_gap";
+    },
     findRetryableRuns: async () => [],
     createRetryRun: async () => snapshot(),
   };

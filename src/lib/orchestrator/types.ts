@@ -240,6 +240,21 @@ export type OrchestratorEvent =
       type: "checkpoint_resolved";
       runId: string;
       resolution: "continue" | "revise" | "timeout";
+    }
+  /**
+   * Stage 3 WDK migration: terminal failure event. Emitted when the workflow
+   * catches a fatal error and ends the run with status='failed'. The client
+   * renders a team-lead-voiced chat message + banner on the failed
+   * specialist's workspace tab with [Retry from here] / [Start over] buttons
+   * (see ChatPanel + SpecialistTabContent). `step` is a coarse phase label
+   * (e.g., "dispatchSpecialist") so the client can surface a friendly blurb;
+   * `reason` is a sanitized short error string.
+   */
+  | {
+      type: "run_failed";
+      runId: string;
+      step: string;
+      reason: string;
     };
 
 /**

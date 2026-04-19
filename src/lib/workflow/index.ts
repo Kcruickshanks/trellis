@@ -25,6 +25,7 @@ import type {
   SetWdkRunIdInput,
   SetFailureStatusInput,
   SetInterruptedInput,
+  MarkAwaitingGapInput,
   FindRetryableRunsInput,
   CreateRetryRunInput,
 } from "./types";
@@ -536,6 +537,19 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         })
         .eq("id", input.runId);
       if (error) throw new Error(`[workflow] setInterrupted failed: ${error.message}`);
+    },
+
+    async markAwaitingGap(input: MarkAwaitingGapInput): Promise<void> {
+      // Normalize at write boundary to match createRun + findPendingGapRuns.
+      const archetype = input.archetype.trim().toLowerCase();
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          status: "awaiting_gap",
+          gap_archetype: archetype,
+        })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] markAwaitingGap failed: ${error.message}`);
     },
 
     async findRetryableRuns({ userId, conversationId }: FindRetryableRunsInput): Promise<WorkflowRun[]> {

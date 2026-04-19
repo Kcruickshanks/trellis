@@ -1360,6 +1360,12 @@ Do NOT flag a specialist as unresearched just because the output doesn't list UR
 
 /**
  * Build the revision handoff: specialist receives team lead feedback and revises.
+ *
+ * `workspaceBlock` (preferred) or `priorWork` (fallback) carries the user's
+ * prior completed work into the revision. Added 2026-04-21 after a Kyle
+ * preview trace showed Maya re-hallucinating older MacBook generation specs
+ * on revise because her revision handoff had no access to Turn 1's research.
+ * Mirrors the workspace-block threading in `assembleAgentHandoff`.
  */
 export function assembleRevisionHandoff(
   agent: AgentTemplate,
@@ -1367,11 +1373,26 @@ export function assembleRevisionHandoff(
   originalOutput: string,
   feedback: string,
   contextSections?: ContextSection[],
+  workspaceBlock?: string | null,
+  priorWork?: PriorAgentWork,
 ): HandoffEnvelope {
   let systemPrompt = compileSystemPrompt(agent, contextSections);
   if (!agent.isTeamLead) systemPrompt += SPECIALIST_GUARDRAIL;
 
+  // Prefer the full workspace block (user's pinned / auto-derived prior run).
+  // Fall back to the per-agent priorWork (the specialist's own last output)
+  // when no full workspace is available. Skip entirely when neither is set.
+  let priorContextSection = "";
+  if (workspaceBlock) {
+    // buildWorkspaceContextBlock returns with leading "\n\n"; strip so the
+    // section joins cleanly as the first entry in `sections`.
+    priorContextSection = workspaceBlock.replace(/^\n+/, "");
+  } else if (priorWork) {
+    priorContextSection = `## Your Most Recent Work in This Conversation\n[From a run started ${formatRelativeAge(priorWork.runStartedAt)}]\n\n${truncateForPriorWork(priorWork.content)}\n\n---\nThis is your most recent output from earlier in this conversation. Reference it if the feedback asks you to build on or reuse that prior material.`;
+  }
+
   const sections = [
+    ...(priorContextSection ? [priorContextSection] : []),
     `## Original Request\n${userMessage}`,
     `## Your Previous Output\n${originalOutput}`,
     `## Internal Feedback from the Team Lead (NOT from the user)
@@ -1383,6 +1404,8 @@ Revise your output based on the feedback.
 - If the feedback asks you to ADD or EXTEND (e.g., "also dig into X", "can you include Y", "add a section on Z"), preserve the existing content EXACTLY as-is and add the requested material. Do not restructure, reorder, or summarize what was already there.
 - If the feedback asks you to FIX a specific issue, change ONLY the affected parts. Leave everything else untouched.
 - Only rewrite from scratch if the feedback explicitly says "start over", "redo this", "do it again", or similar.
+
+If a "## Content in the User's Workspace Panel" section is present above, that is the user's prior completed work from an earlier turn in this conversation. When the feedback asks you to reference, incorporate, or fold in prior material, USE THAT PRIOR CONTENT as your source of truth — do NOT re-research facts it already established. The prior content is authoritative for specs, dates, models, and named entities the user established in earlier turns.
 
 Your output is ONLY the revised deliverable. Do NOT acknowledge the feedback conversationally. Do NOT start with "You're absolutely right", "I made an error", "Let me fix that", "Thanks for the feedback", or any other meta-commentary. Produce the revised content directly — same shape as a fresh dispatch.`,
   ];

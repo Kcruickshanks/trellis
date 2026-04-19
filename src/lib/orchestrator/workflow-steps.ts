@@ -952,12 +952,19 @@ export async function rerunSpecialistStep(
     runId: input.trellisRunId,
   });
 
+  // Thread the workspace block + per-agent priorWork so revisions referencing
+  // prior-turn material ground on that content instead of re-researching
+  // from scratch. Fixes the M4-hallucination-on-revise bug from the 2026-04-21
+  // preview trace.
+  const priorWork = toPriorWorkMap(context.priorWorkByAgent).get(agent.id);
   const handoff = assembleRevisionHandoff(
     agent,
     briefToUserMessage(brief),
     priorContent,
     feedback,
     context.baseSections,
+    context.workspaceHandoffBlock,
+    priorWork,
   );
 
   await workflowModule

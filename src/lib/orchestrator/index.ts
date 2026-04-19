@@ -376,13 +376,18 @@ export function createOrchestrator({
       }));
     }
 
-    // Build revision envelope using the existing assembleRevisionHandoff
+    // Build revision envelope using the existing assembleRevisionHandoff.
+    // Thread the workspace block + per-agent priorWork so "User feedback"
+    // revisions referencing earlier-turn material can ground on that prior
+    // content instead of re-researching from scratch.
     const revisionEnvelope = assembleRevisionHandoff(
       agent,
       ctx.message,
       originalContent,
       `User feedback: ${feedback}`,
       ctx.baseSections,
+      ctx.workspaceHandoffBlock,
+      ctx.priorWorkByAgent.get(agent.id),
     );
 
     // Resolve tools for the agent
@@ -908,6 +913,12 @@ export function createOrchestrator({
     toolUsage?: Map<string, ToolCounts>,
     runId?: string,
     displayName?: string | null,
+    // Workspace continuity — threaded through so the revise path inside this
+    // function can hand the prior-run content to the specialist's revision
+    // handoff. Prevents re-hallucination when the feedback asks to "bring
+    // back" material the user established in an earlier turn.
+    workspaceHandoffBlock?: string | null,
+    priorWorkByAgent?: Map<string, PriorAgentWork>,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
@@ -1090,6 +1101,8 @@ export function createOrchestrator({
             lastOutput.content,
             reviewResult.feedback,
             baseSections,
+            workspaceHandoffBlock ?? null,
+            priorWorkByAgent?.get(lastAgent.id),
           );
 
           const revisionDebouncer = createContentDebouncer();
@@ -1547,6 +1560,7 @@ export function createOrchestrator({
       ctx.message, ctx.history, outputs, ctx.conversationId,
       ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
       decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
+      ctx.workspaceHandoffBlock, ctx.priorWorkByAgent,
     );
 
     // Finalize + drain the write queue before the generator returns. Vercel
@@ -1812,6 +1826,7 @@ export function createOrchestrator({
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
         decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
+        ctx.workspaceHandoffBlock, ctx.priorWorkByAgent,
       );
       if (runId) {
         wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
@@ -1961,6 +1976,7 @@ export function createOrchestrator({
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
         decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
+        ctx.workspaceHandoffBlock, ctx.priorWorkByAgent,
       );
       if (runId) {
         wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));

@@ -839,6 +839,53 @@ describe("assembleRevisionHandoff", () => {
     // Specialist guardrail must be present
     expect(envelope.systemPrompt).toContain("Specialist Rules");
   });
+
+  it("injects the workspace block as a section so the specialist sees prior-turn content before revising", () => {
+    const workspaceBlock = `\n\n## Content in the User's Workspace Panel\nThe user is currently looking at a workflow run from 5 minutes ago. Their original request for that run was:\n> Research the current MacBook lineup\n\n### Maya's Researcher Output\nThe current MacBook lineup features M5 chips across Air, Pro 14, Pro 16, and Max configurations...`;
+    const envelope = assembleRevisionHandoff(
+      riley,
+      "Revise to include MacBook specs",
+      "Initial Windows-only research",
+      "Please fold in the MacBook stats from the prior research",
+      undefined,
+      workspaceBlock,
+    );
+    // Workspace block content should be in the user message.
+    expect(envelope.messages[0].content).toContain("Content in the User's Workspace Panel");
+    expect(envelope.messages[0].content).toContain("M5 chips across Air, Pro 14");
+    // Source-of-truth rule is the revise-path anti-hallucination guard.
+    expect(envelope.messages[0].content).toContain("USE THAT PRIOR CONTENT as your source of truth");
+  });
+
+  it("falls back to priorWork when no workspaceBlock is provided", () => {
+    const priorWork = {
+      agentName: "Riley",
+      role: "Researcher",
+      content: "Previous standalone research output from Riley",
+      runStartedAt: new Date(Date.now() - 60 * 60 * 1000), // 1 hour ago
+    };
+    const envelope = assembleRevisionHandoff(
+      riley,
+      "Revise",
+      "Initial output",
+      "Add more depth",
+      undefined,
+      undefined,
+      priorWork,
+    );
+    expect(envelope.messages[0].content).toContain("Your Most Recent Work in This Conversation");
+    expect(envelope.messages[0].content).toContain("Previous standalone research output from Riley");
+  });
+
+  it("omits prior-content section entirely when neither workspaceBlock nor priorWork is provided", () => {
+    const envelope = assembleRevisionHandoff(riley, "Explain AI", "Initial output", "Add more examples");
+    // The source-of-truth RULE mentions the workspace heading as conditional
+    // guidance — "if a ## Content... section is present above". What we
+    // actually want to assert is the HEADER itself (as a leading section)
+    // isn't injected, and the "currently looking at" body isn't present.
+    expect(envelope.messages[0].content).not.toContain("The user is currently looking at a workflow run");
+    expect(envelope.messages[0].content).not.toContain("Your Most Recent Work in This Conversation");
+  });
 });
 
 describe("assembleSynthesisHandoff", () => {

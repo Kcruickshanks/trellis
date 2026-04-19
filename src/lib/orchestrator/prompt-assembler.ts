@@ -1301,8 +1301,17 @@ export function assembleRevisionHandoff(
   const sections = [
     `## Original Request\n${userMessage}`,
     `## Your Previous Output\n${originalOutput}`,
-    `## Team Lead Feedback\n${feedback}`,
-    `## Your Task\nRevise your output based on the feedback above. Address the specific issues raised.`,
+    `## Internal Feedback from the Team Lead (NOT from the user)
+The team lead reviewed your output before it goes to the user. The user has NOT seen your previous output yet. This feedback is internal team guidance — treat it like a fresh brief, not a user correction.
+
+${feedback}`,
+    `## Your Task
+Revise your output based on the feedback.
+- If the feedback asks you to ADD or EXTEND (e.g., "also dig into X", "can you include Y", "add a section on Z"), preserve the existing content EXACTLY as-is and add the requested material. Do not restructure, reorder, or summarize what was already there.
+- If the feedback asks you to FIX a specific issue, change ONLY the affected parts. Leave everything else untouched.
+- Only rewrite from scratch if the feedback explicitly says "start over", "redo this", "do it again", or similar.
+
+Your output is ONLY the revised deliverable. Do NOT acknowledge the feedback conversationally. Do NOT start with "You're absolutely right", "I made an error", "Let me fix that", "Thanks for the feedback", or any other meta-commentary. Produce the revised content directly — same shape as a fresh dispatch.`,
   ];
 
   return {

@@ -301,7 +301,7 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
                   content: null,
                   status: "running",
                   revision_index: 0,
-                  started_at: new Date().toISOString(),
+                  started_at: new Date(Date.now() + normalizedIdCounter).toISOString(),
                   ended_at: null,
                   failure_reason: null,
                   ...data,
@@ -344,7 +344,9 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
                   content: null,
                   status: "running",
                   revision_index: 0,
-                  started_at: new Date().toISOString(),
+                  // Monotonic so order-by-started_at is deterministic in
+                  // fast back-to-back inserts.
+                  started_at: new Date(Date.now() + normalizedIdCounter).toISOString(),
                   ended_at: null,
                   failure_reason: null,
                   ...data,
@@ -361,6 +363,8 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
       if (table === "workflow_tool_activities") {
         const store = normalized.toolActivities;
         return {
+          // Stage 2 adds select so getSpecialistOutputsForRun can join.
+          select: (_cols?: string) => buildGenericSelect(store, () => true),
           insert: (data: Partial<ToolActivityRow>) => ({
             then: (cb: (result: { data: null; error: null }) => void) => {
               const row: ToolActivityRow = {
@@ -369,7 +373,9 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
                 workflow_run_id: "",
                 tool_name: "",
                 detail: null,
-                created_at: new Date().toISOString(),
+                // Monotonic timestamp so sort-by-created_at is stable even when
+                // inserts happen inside the same millisecond (fast JS tests).
+                created_at: new Date(Date.now() + normalizedIdCounter).toISOString(),
                 ...data,
               };
               store.push(row);
@@ -382,6 +388,8 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
       if (table === "workflow_source_urls") {
         const store = normalized.sourceUrls;
         return {
+          // Stage 2 adds select so getSpecialistOutputsForRun can join.
+          select: (_cols?: string) => buildGenericSelect(store, () => true),
           upsert: (
             data: Partial<SourceUrlRow>,
             opts?: { onConflict?: string; ignoreDuplicates?: boolean },
@@ -406,7 +414,7 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
                 url: "",
                 title: null,
                 tool_name: null,
-                created_at: new Date().toISOString(),
+                created_at: new Date(Date.now() + normalizedIdCounter).toISOString(),
                 ...data,
               };
               store.push(row);

@@ -103,6 +103,42 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
 export function createWorkflowModule(db: Database): WorkflowModule {
   const normalized = createNormalizedWrites(db);
 
+  // Stage 2 read path. Produces a WorkflowRun whose specialistOutputs come from
+  // the normalized tables (workflow_specialist_outputs + friends), matching the
+  // JSONB shape the UI has always consumed. If the normalized read is missing
+  // agents that the legacy JSONB column has, fall back to JSONB and warn. This
+  // catches runs where the Stage 1 dual-write dropped its shadow copy under a
+  // transient error (the .catch(warn) in the write path means it CAN fail
+  // silently — the fallback guards the read side).
+  //
+  // The comparison is "unique agent_ids in JSONB > normalized count" rather
+  // than "raw lengths differ" because the HITL revision path (rerunSpecialist)
+  // calls appendSpecialistOutput a second time for the same agent, appending a
+  // duplicate JSONB entry while the normalized table stays at one row per
+  // (run, agent, revision). A raw length comparison would mis-fire on every
+  // revised run; the unique-agent count correctly captures the invariant we
+  // care about: "every agent that has JSONB output has normalized output."
+  async function hydrateRun(row: WorkflowRunRow): Promise<WorkflowRun> {
+    const run = rowToRun(row);
+    const normalizedOutputs = await normalized.getSpecialistOutputsForRun(row.id);
+    const jsonbOutputs = row.specialist_outputs ?? [];
+    const jsonbAgentCount = new Set(jsonbOutputs.map((o) => o.agentId)).size;
+
+    if (normalizedOutputs.length >= jsonbAgentCount) {
+      // Normalized covers every agent JSONB knew about (or more — post-Stage-3
+      // writes will only land in normalized). Use it.
+      run.specialistOutputs = normalizedOutputs;
+      return run;
+    }
+
+    // Normalized is missing one or more agents the JSONB saw. Fall back.
+    console.warn(
+      `[workflow.readFallback] run=${row.id} normalized=${normalizedOutputs.length} jsonb_agents=${jsonbAgentCount}; falling back to legacy JSONB`,
+    );
+    run.specialistOutputs = jsonbOutputs;
+    return run;
+  }
+
   // Read-modify-write helper for updating jsonb fields.
   // We can't do atomic partial updates on jsonb without stored procs, so we
   // fetch the current value, mutate in memory, and write the new value back.
@@ -351,7 +387,7 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         .maybeSingle();
       if (error) throw new Error(`[workflow] getRunById failed: ${error.message}`);
       if (!data) return null;
-      return rowToRun(data as WorkflowRunRow);
+      return await hydrateRun(data as WorkflowRunRow);
     },
 
     async getRunsByConversation({ userId, conversationId }) {
@@ -362,7 +398,10 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         .eq("conversation_id", conversationId)
         .order("started_at", { ascending: false });
       if (error) throw new Error(`[workflow] getRunsByConversation failed: ${error.message}`);
-      return ((data ?? []) as WorkflowRunRow[]).map(rowToRun);
+      const runRows = (data ?? []) as WorkflowRunRow[];
+      // Hydrate in parallel. N is small in practice (typical conversation has
+      // a handful of runs), but Promise.all keeps the worst case flat.
+      return await Promise.all(runRows.map((r) => hydrateRun(r)));
     },
 
     async getLatestForConversation({ userId, conversationId }) {
@@ -376,7 +415,7 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         .maybeSingle();
       if (error) throw new Error(`[workflow] getLatestForConversation failed: ${error.message}`);
       if (!data) return null;
-      return rowToRun(data as WorkflowRunRow);
+      return await hydrateRun(data as WorkflowRunRow);
     },
 
     async abandonStaleRunning({ olderThanMinutes }) {

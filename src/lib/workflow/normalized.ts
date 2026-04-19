@@ -1,5 +1,5 @@
 /**
- * Normalized-table writer for the workflow module.
+ * Normalized-table reader/writer for the workflow module.
  *
  * Replaces the read-modify-write JSONB pattern (patchRun on
  * workflow_runs.specialist_outputs) with O(1) row inserts across three tables
@@ -9,13 +9,15 @@
  *   workflow_tool_activities       append-only, one row per tool invocation
  *   workflow_source_urls           UNIQUE(specialist_output_id, url) dedup
  *
- * Stage 1 usage: called alongside the existing JSONB writes in
- * src/lib/workflow/index.ts (dual-write). Stage 3's WDK orchestrator will
- * write to these tables exclusively; the JSONB column stays as a read-only
- * safety net for one release cycle.
+ * Stage 1 usage: write methods called alongside the existing JSONB writes in
+ * src/lib/workflow/index.ts (dual-write). Stage 2 adds getSpecialistOutputsForRun
+ * so the UI rehydration path can source SpecialistOutput[] from the normalized
+ * tables instead of JSONB parsing. Stage 3's WDK orchestrator will write to
+ * these tables exclusively; the JSONB column stays as a read-only safety net
+ * for one release cycle.
  *
  * Design notes:
- * - Every method keys off (runId, agentId) because the caller (orchestrator
+ * - Every write method keys off (runId, agentId) because the caller (orchestrator
  *   dispatch) already tracks those. The specialist_output_id is an internal
  *   detail looked up on demand. Future revisions (Stage 3+) will pass
  *   revisionIndex explicitly; Stage 1 always writes/reads revisionIndex=0.
@@ -24,6 +26,7 @@
  */
 
 import type { Database } from "../db";
+import type { SpecialistOutput, ToolActivity, SourceUrl } from "./types";
 
 export interface CreateSpecialistOutputInput {
   runId: string;
@@ -84,6 +87,18 @@ export interface NormalizedWrites {
 
   /** Mark the latest specialist output for this agent as failed. */
   markSpecialistFailed(input: MarkSpecialistFailedInput): Promise<void>;
+
+  /**
+   * Stage 2 read path: return the specialist outputs for a run in the same
+   * shape the legacy JSONB column exposed — one entry per agent, with nested
+   * toolActivities + sourceUrls in insertion order. The UI contract (SpecialistTab
+   * rehydration in panel-store) depends on this shape staying identical.
+   *
+   * When multiple revisions exist for the same agent (Stage 3+), the highest
+   * revision_index wins. Stage 1 always writes revisionIndex=0, so the Stage 2
+   * behavior reduces to "return all rows, ordered by started_at ASC."
+   */
+  getSpecialistOutputsForRun(runId: string): Promise<SpecialistOutput[]>;
 }
 
 export function createNormalizedWrites(db: Database): NormalizedWrites {
@@ -227,6 +242,132 @@ export function createNormalizedWrites(db: Database): NormalizedWrites {
       if (error) {
         throw new Error(`[workflow.normalized] markSpecialistFailed failed: ${error.message}`);
       }
+    },
+
+    async getSpecialistOutputsForRun(runId): Promise<SpecialistOutput[]> {
+      // Three independent SELECTs (one per table) then in-memory join.
+      // Supabase REST doesn't expose a SQL JOIN; the alternative would be the
+      // nested-embeds syntax (foreignTable(…)), but that requires FK constraints
+      // to be introspected by PostgREST and makes sort-order control awkward.
+      // N queries × 3 is fine at panel-rehydration scale (one run per click).
+
+      const { data: rawOutputs, error: outputsErr } = await db
+        .from("workflow_specialist_outputs")
+        .select("*")
+        .eq("workflow_run_id", runId)
+        .order("started_at", { ascending: true });
+      if (outputsErr) {
+        throw new Error(
+          `[workflow.normalized] getSpecialistOutputsForRun: outputs query failed for ${runId}: ${outputsErr.message}`,
+        );
+      }
+
+      const outputRows = (rawOutputs ?? []) as Array<{
+        id: string;
+        agent_id: string;
+        agent_name: string;
+        role: string;
+        archetype: string | null;
+        content: string | null;
+        status: string;
+        revision_index: number;
+        started_at: string;
+        ended_at: string | null;
+      }>;
+
+      if (outputRows.length === 0) return [];
+
+      // Dedup by agent_id — if Stage 3 writes multiple revisions, pick highest
+      // revision_index. Stage 1 only writes revision 0, so this is a no-op today.
+      const byAgent = new Map<string, (typeof outputRows)[number]>();
+      for (const row of outputRows) {
+        const existing = byAgent.get(row.agent_id);
+        if (!existing || row.revision_index > existing.revision_index) {
+          byAgent.set(row.agent_id, row);
+        }
+      }
+      const winners = Array.from(byAgent.values()).sort((a, b) =>
+        a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : 0,
+      );
+      const winnerIds = new Set(winners.map((r) => r.id));
+
+      const { data: rawTools, error: toolsErr } = await db
+        .from("workflow_tool_activities")
+        .select("*")
+        .eq("workflow_run_id", runId)
+        .order("created_at", { ascending: true });
+      if (toolsErr) {
+        throw new Error(
+          `[workflow.normalized] getSpecialistOutputsForRun: tools query failed for ${runId}: ${toolsErr.message}`,
+        );
+      }
+
+      const { data: rawSources, error: sourcesErr } = await db
+        .from("workflow_source_urls")
+        .select("*")
+        .eq("workflow_run_id", runId)
+        .order("created_at", { ascending: true });
+      if (sourcesErr) {
+        throw new Error(
+          `[workflow.normalized] getSpecialistOutputsForRun: sources query failed for ${runId}: ${sourcesErr.message}`,
+        );
+      }
+
+      const toolsByOutput = new Map<string, ToolActivity[]>();
+      for (const t of (rawTools ?? []) as Array<{
+        specialist_output_id: string;
+        tool_name: string;
+        detail: string | null;
+      }>) {
+        if (!winnerIds.has(t.specialist_output_id)) continue;
+        const arr = toolsByOutput.get(t.specialist_output_id) ?? [];
+        // Match the legacy JSONB ToolActivity shape: detail omitted when null.
+        const activity: ToolActivity = t.detail === null
+          ? { toolName: t.tool_name }
+          : { toolName: t.tool_name, detail: t.detail };
+        arr.push(activity);
+        toolsByOutput.set(t.specialist_output_id, arr);
+      }
+
+      const sourcesByOutput = new Map<string, SourceUrl[]>();
+      for (const s of (rawSources ?? []) as Array<{
+        specialist_output_id: string;
+        url: string;
+        title: string | null;
+        tool_name: string | null;
+      }>) {
+        if (!winnerIds.has(s.specialist_output_id)) continue;
+        const arr = sourcesByOutput.get(s.specialist_output_id) ?? [];
+        const source: SourceUrl = { url: s.url };
+        if (s.title !== null) source.title = s.title;
+        if (s.tool_name !== null) source.toolName = s.tool_name;
+        arr.push(source);
+        sourcesByOutput.set(s.specialist_output_id, arr);
+      }
+
+      return winners.map((row) => {
+        // Map normalized lifecycle statuses to the UI's two-state enum.
+        // "running" stays "running"; anything else (done | failed) surfaces as
+        // "done" so TaskPanel/SpecialistTabContent render the tab as terminal.
+        // Stage 3 will extend the UI contract with a 'failed' state; until then
+        // the failure_reason column is still captured server-side for audit.
+        const uiStatus: "running" | "done" = row.status === "running" ? "running" : "done";
+        const output: SpecialistOutput = {
+          agentId: row.agent_id,
+          agentName: row.agent_name,
+          role: row.role,
+          type: "text",
+          content: row.content ?? "",
+          toolActivities: toolsByOutput.get(row.id) ?? [],
+          sourceUrls: sourcesByOutput.get(row.id) ?? [],
+          status: uiStatus,
+          startedAt: row.started_at,
+        };
+        // Optional fields: match JSONB parse behavior (undefined, not null).
+        if (row.archetype !== null) output.archetype = row.archetype;
+        if (row.ended_at !== null) output.endedAt = row.ended_at;
+        return output;
+      });
     },
   };
 }

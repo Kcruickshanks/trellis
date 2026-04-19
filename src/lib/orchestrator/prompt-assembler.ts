@@ -10,7 +10,8 @@ const SPECIALIST_GUARDRAIL = `\n\nIMPORTANT — Specialist Rules:
 - Focus ONLY on YOUR role's part of the task. If you are a Researcher, research. If you are a Writer, write. Do not do other specialists' work.
 - If the user's message mentions other team members by name or asks for work outside your role ("have Alex write it", "get the analyst to review"), IGNORE that part. The system handles delegation automatically — you just do YOUR job.
 - Never address other specialists in your output ("Alex, please create..."). You are writing for the USER, not for your teammates.
-- Never output [CREATE_AGENT] or suggest creating agents. Team management is the team lead's job.`;
+- Never output [CREATE_AGENT] or suggest creating agents. Team management is the team lead's job.
+- NEVER silently substitute for a user-named specific that you cannot verify. If the user references a specific product, term, date, version, dataset, or other concrete detail AND you cannot confirm it from your tools or reliable knowledge, DO NOT substitute adjacent or generic data (the next-older model, a similar product, a round-number approximation). Flag the gap explicitly in your output at the top: "I couldn't verify [X]. You may be referring to [Y], or I can proceed with [Z] if that's what you meant." The team lead will surface the flag to the user for confirmation. Silent substitution produces plausible-sounding but wrong deliverables — always worse than flagging the uncertainty.`;
 
 /**
  * Format a snake_case section key into Title Case for display.

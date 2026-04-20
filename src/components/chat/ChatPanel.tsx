@@ -11,6 +11,7 @@ import { uuid } from "@/lib/uuid";
 import { usePanelStore } from "@/stores/panel-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { createSseProcessor } from "./sse-processor";
+import { saveWdkCursor, restoreWdkCursor } from "./wdk-cursor-store";
 
 interface ApiMessage {
   id: string;
@@ -189,7 +190,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                   processor.processEvent(json);
                   const idx = processor.getLastWdkIdx();
                   if (idx !== undefined) {
-                    lastWdkIdxByRunRef.current.set(runId, idx);
+                    saveWdkCursor(runId, idx, lastWdkIdxByRunRef.current);
                   }
                 } catch {
                   // Non-fatal — skip malformed event, keep reading.
@@ -453,12 +454,24 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               !latestRun.checkpoint &&
               latestRun.wdkRunId
             ) {
-              console.log(
-                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream`,
+              // Stage 3.5a-3: prefer the sessionStorage cursor over a full
+              // replay from index 0 — survives hard refresh within the tab
+              // and skips past the events we already processed before the
+              // refresh. Full replay is still safe (processor dedups) but
+              // wastes bandwidth.
+              const restored = restoreWdkCursor(
+                latestRun.id,
+                lastWdkIdxByRunRef.current,
               );
-              reconnectCleanup = openReconnectStream(latestRun.id, 0, {
-                label: "mount-reconnect",
-              });
+              const resumeIdx = restored !== undefined ? restored + 1 : 0;
+              console.log(
+                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream startIndex=${resumeIdx}`,
+              );
+              reconnectCleanup = openReconnectStream(
+                latestRun.id,
+                resumeIdx,
+                { label: "mount-reconnect" },
+              );
             }
 
             // Round-5 fix: DB-backed auto-resume fallback. If the URL-based
@@ -733,7 +746,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           `[chat.handleSend] stream ended — runId=${streamRunId ?? "null"} lastIdx=${lastIdx ?? "undefined"} sawTerminal=${sawTerminal} saved=${Boolean(streamRunId && lastIdx !== undefined)}`,
         );
         if (streamRunId && lastIdx !== undefined) {
-          lastWdkIdxByRunRef.current.set(streamRunId, lastIdx);
+          saveWdkCursor(streamRunId, lastIdx, lastWdkIdxByRunRef.current);
         }
 
         // Stage 3.5a-3: if the stream closed without ANY terminal sentinel
@@ -971,7 +984,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     if (!conversationId) return;
 
     const runId = prev.runId;
-    const lastIdx = lastWdkIdxByRunRef.current.get(runId);
+    // Prefer ref (fast, always in sync with live stream). Fall back to
+    // sessionStorage (survives hard refresh within the same tab, so the
+    // post-checkpoint reconnect doesn't replay from index 0 and re-hit
+    // the stale `checkpoint` event).
+    const lastIdx = restoreWdkCursor(runId, lastWdkIdxByRunRef.current);
     const startIndex = lastIdx !== undefined ? lastIdx + 1 : 0;
     console.warn(
       `[chat.reconnect] opening stream runId=${runId} lastIdx=${lastIdx ?? "undefined"} startIndex=${startIndex}`,

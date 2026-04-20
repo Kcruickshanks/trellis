@@ -1036,6 +1036,26 @@ export async function rerunSpecialistStep(
       status: "running",
       runId: input.trellisRunId,
     });
+    // Mirror dispatchSpecialistStep's "task_status:running → status → agent_start"
+    // sequence so the Stage 3.5a SSE processor knows a specialist is actively
+    // streaming. Without agent_start, the processor never sets
+    // currentSpecialistAgentId / starts the 80ms flush timer — text chunks
+    // accumulate server-side into a local buffer but never land in the tab,
+    // leaving the UI on "Working..." until a hard refresh hydrates from DB.
+    // Pre-Stage-3.5a polling didn't surface this because it re-fetched the
+    // finished run from the DB instead of consuming live events.
+    await emitToStream({
+      type: "status",
+      content: `${agent.name} is revising...`,
+      agent: agent.name,
+    });
+    await emitToStream({
+      type: "agent_start",
+      agent: agent.name,
+      role: agent.role,
+      agentId: agent.id,
+      runId: input.trellisRunId,
+    });
 
     // Thread the workspace block + per-agent priorWork so revisions referencing
     // prior-turn material ground on that content instead of re-researching

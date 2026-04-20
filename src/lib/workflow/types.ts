@@ -270,6 +270,12 @@ export interface SetCheckpointInput {
   checkpoint: CheckpointRecord;
 }
 
+export interface SetCheckpointAndStatusInput {
+  runId: string;
+  checkpoint: CheckpointRecord;
+  status: WorkflowRunStatus;
+}
+
 export interface SetRunStatusInput {
   runId: string;
   status: WorkflowRunStatus;
@@ -340,6 +346,13 @@ export interface WorkflowModule {
 
   // Sprint 1: HITL checkpoint methods
   setCheckpoint(input: SetCheckpointInput): Promise<void>;
+  /**
+   * Stage 3 hardening: write checkpoint JSONB + run status atomically. Prevents
+   * the partial-state window where checkpoint is written but status is still
+   * 'running' — which makes the /api/checkpoint/[runId] endpoint's "run is not
+   * held" guard (409) reject the user's Revise submission.
+   */
+  setCheckpointAndStatus(input: SetCheckpointAndStatusInput): Promise<void>;
   getCheckpoint(input: { runId: string }): Promise<CheckpointRecord | null>;
   clearCheckpoint(input: { runId: string }): Promise<void>;
   setRunStatus(input: SetRunStatusInput): Promise<void>;

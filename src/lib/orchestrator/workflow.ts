@@ -70,6 +70,12 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
   // so workflow body determinism isn't broken — it's only read on error.
   let currentPhase = "loadRunContext";
 
+  // Declared at outer scope so the catch handler can name the failing
+  // specialist (via briefs) and reassure the user about preserved work
+  // (via completedAgentIds). Populated inside try as the run progresses.
+  let briefsForFailure: TaskBrief[] | undefined;
+  const completedAgentIds: string[] = [];
+
   try {
     const { context, effectiveMessage } = await loadRunContext(input);
 
@@ -97,6 +103,7 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
 
     // ─── Single-agent or team dispatch ─────────────────────────────────
     const briefs: TaskBrief[] = plan.kind === "single_agent" ? [plan.brief] : plan.briefs;
+    briefsForFailure = briefs;
     const kickoffMessage =
       plan.kind === "single_agent" ? plan.kickoffMessage : plan.kickoffMessage;
     const title = plan.kind === "single_agent" ? plan.title : plan.title;
@@ -138,6 +145,7 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
           toolCounts: { web_search: 0, web_fetch: 0, exa_search: 0, other: 0 },
           wasTruncated: false,
         });
+        completedAgentIds.push(priorOutput.agentId);
         continue;
       }
 
@@ -154,6 +162,7 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
       }
 
       completedOutputs.push(output);
+      completedAgentIds.push(output.agentId);
     }
 
     // ─── Review ────────────────────────────────────────────────────────
@@ -200,7 +209,13 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
       reason,
     );
     try {
-      await handleFailureStep(input, reason.slice(0, 500), currentPhase);
+      await handleFailureStep(
+        input,
+        reason.slice(0, 500),
+        currentPhase,
+        briefsForFailure,
+        completedAgentIds.length > 0 ? completedAgentIds : undefined,
+      );
     } catch (handlerErr) {
       // If the failure handler itself fails, at least log it — the run is
       // already toast, nothing more to do. This is the last line of defense.
@@ -221,6 +236,20 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
  *
  * Hook token format: `checkpoint:<trellisRunId>:<stepIndex>`. Matches the
  * POST /api/checkpoint/[runId] route's resumeHook call.
+ *
+ * WDK replay semantics (so future edits don't break determinism):
+ *   - When a workflow resumes from a hook, WDK re-executes the workflow body
+ *     from the top, using memoized step outputs for steps that already ran.
+ *   - `createHook` inside the body is NOT a step — it's re-invoked on every
+ *     replay. Identical tokens resolve to the same pending hook registration.
+ *   - The AsyncIterable from `createHook` yields each `resumeHook` delivery
+ *     in order. A Revise-then-Continue sequence delivers two values through
+ *     the same for-await loop.
+ *   - Do NOT use `Date.now()`, `Math.random()`, or `uuid()` inside this loop
+ *     — any non-deterministic value computed here will differ across replays
+ *     and corrupt downstream step memoization.
+ *   - `revisionsLeft`, `revisionNumber`, `currentOutput` are pure derivations
+ *     of memoized step returns + hook deliveries → deterministic on replay. ✓
  */
 async function runCheckpointLoop(
   input: OrchestratorWorkflowInput,

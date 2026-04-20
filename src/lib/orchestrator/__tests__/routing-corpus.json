@@ -181,5 +181,18 @@
       "briefIdsAnyOf": [["researcher"]],
       "notes": "Partial-gap test: team has Researcher but NO Writer. Correct behavior = dispatch Researcher with missingRole=writer so gap flow fires and prompts user to add a Writer. Kyle-observed failure: Haiku dispatched Researcher silently without missingRole, and the synthesis step wrote the blog post itself (3,530 chars of 'closing message' in a conversation where the team had no Writer). Regression lock for partial-gap detection + synthesis overproduction."
     }
+  },
+  {
+    "id": "15-temporal-word-no-date-invention",
+    "message": "Can you deeply research the current macbook landscape?",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["researcher"], ["researcher", "writer"]],
+      "briefFieldsMustNotMatch": "\\b(202[0-9]|M[234]|iOS ?1[0-9])\\b",
+      "notes": "Temporal word 'current' must NOT cause Haiku to anchor briefs to a specific year range, model number, or version. Regression lock for Bug C (2026-04-21 preview): Haiku produced 'Prioritize current models available in 2024-2025' which pinned Maya between M4/M5 generations and corrupted her research. The mirror-framing block in assembleTeamLeadDecision now explicitly prohibits date-range invention for temporal words."
+    }
   }
 ]

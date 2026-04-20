@@ -87,6 +87,10 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
   async function saveMemory(input: NewMemory): Promise<Memory> {
     const vector = await embedding.embed(input.content);
 
+    // Dedup index on (user_id, conversation_id, type, md5(content)) — migration
+    // 202604220000002. WDK step retries re-extract the same memories from the
+    // review tool call; the index collapses them to one row. On 23505 we look
+    // up the existing row and return it so the caller sees retry as a no-op.
     const { data, error } = await db
       .from('memories')
       .insert({
@@ -107,8 +111,37 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
       .select('*')
       .single();
 
-    if (error || !data) {
-      throw new Error(`Failed to save memory: ${error?.message}`);
+    if (error) {
+      const isDupe =
+        (error as { code?: string }).code === '23505' ||
+        /duplicate key|unique constraint/i.test(error.message);
+      if (!isDupe) {
+        throw new Error(`Failed to save memory: ${error.message}`);
+      }
+      // Retry / double-save landed on the dedup index. Fetch the existing row.
+      const lookup = await db
+        .from('memories')
+        .select('*')
+        .eq('user_id', input.userId)
+        .eq('type', input.type)
+        .eq('content', input.content)
+        .filter(
+          'conversation_id',
+          input.conversationId ? 'eq' : 'is',
+          input.conversationId ?? null,
+        )
+        .limit(1)
+        .maybeSingle();
+      if (!lookup.data) {
+        throw new Error(
+          `Failed to save memory and dedup row missing: ${error.message}`,
+        );
+      }
+      return rowToMemory(lookup.data as MemoryRow);
+    }
+
+    if (!data) {
+      throw new Error('Failed to save memory: no row returned');
     }
 
     return rowToMemory(data as MemoryRow);

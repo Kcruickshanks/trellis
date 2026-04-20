@@ -44,6 +44,13 @@ interface CorpusEntry {
     missingRoleAnyOf?: string[];
     briefIds?: string[];
     briefIdsAnyOf?: string[][];
+    /**
+     * Regex string. Fails if ANY text field across ALL briefs (task, focus,
+     * avoidance, relevantContext, downstreamNote) matches. Used to lock down
+     * mirror-framing violations — e.g. date-range invention on "current"
+     * queries. Matched case-insensitively.
+     */
+    briefFieldsMustNotMatch?: string;
     notes: string;
   };
 }
@@ -123,6 +130,28 @@ describeIfCorpus("orchestrator — Haiku validation corpus (commit 7)", () => {
             );
           });
           expect(matched).toBe(true);
+        }
+
+        // Mirror-framing regression lock: scan every text field in every
+        // brief against the prohibited-pattern regex. Any match = fail.
+        if (entry.expected.briefFieldsMustNotMatch) {
+          const pattern = new RegExp(entry.expected.briefFieldsMustNotMatch, "i");
+          for (const brief of decision.briefs) {
+            const fieldsToScan: Array<[string, string | undefined]> = [
+              ["task", brief.task],
+              ["focus", brief.focus],
+              ["avoidance", brief.avoidance],
+              ["relevantContext", brief.relevantContext],
+              ["downstreamNote", brief.downstreamNote],
+            ];
+            for (const [fieldName, value] of fieldsToScan) {
+              if (value && pattern.test(value)) {
+                throw new Error(
+                  `brief.${fieldName} for agent ${brief.agentId} contains prohibited pattern ${entry.expected.briefFieldsMustNotMatch}: ${value.slice(0, 200)}`,
+                );
+              }
+            }
+          }
         }
 
         results.push({ id: entry.id, passed: true });

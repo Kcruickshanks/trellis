@@ -79,11 +79,17 @@ export async function POST(req: NextRequest) {
 
   // Team, session, and display name are independent of each other — run in parallel.
   // displayName feeds the voice block injected into every user-facing prompt surface.
+  // When displayName fetch fails, the voice block falls back to un-personalized
+  // phrasing — not broken, just less warm. Log so operators can spot systemic
+  // issues (e.g. DB schema drift on users.display_name).
   const [team, activeSession, displayName] = await Promise.all([
     teamModule.ensureDefaultTeam(user.id),
     sessionModule.getOrCreateSession(user.id),
     userModule.getDisplayName(user.id).catch((err) => {
-      console.warn("[chat] getDisplayName failed (non-fatal):", err?.message ?? err);
+      console.warn(
+        "[chat] getDisplayName failed — voice block will degrade to un-personalized:",
+        err instanceof Error ? err.message : err,
+      );
       return null;
     }),
   ]);

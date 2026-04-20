@@ -58,6 +58,30 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Original run has no conversation" }, { status: 409 });
   }
 
+  // Stage 3 hardening: concurrency guard. If a retry for THIS source run is
+  // already in flight (status = 'running' or 'held'), reject this POST so we
+  // don't spawn parallel workflows writing to the same conversation. Small
+  // TOCTOU race window is acceptable at Stage 3 — the panel UI hides the
+  // Retry button once a retry starts, so double-click is the realistic case.
+  const existingRetries = await workflowModule.getRunsByConversation({
+    userId: user.id,
+    conversationId: originalRun.conversationId,
+  });
+  const activeRetry = existingRetries.find(
+    (r) =>
+      r.retryOf === retryOfRunId &&
+      (r.status === "running" || r.status === "held"),
+  );
+  if (activeRetry) {
+    return NextResponse.json(
+      {
+        error: "A retry for this run is already in progress",
+        activeRetryId: activeRetry.id,
+      },
+      { status: 409 },
+    );
+  }
+
   // Look up the conversation's team + session + display name — matches the
   // chat route's top-of-handler shape so the retry workflow gets the same
   // context a fresh dispatch would.

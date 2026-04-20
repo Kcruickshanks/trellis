@@ -21,6 +21,7 @@ import type {
   SetReviewInput,
   FinalizeInput,
   SetCheckpointInput,
+  SetCheckpointAndStatusInput,
   SetRunStatusInput,
   SetWdkRunIdInput,
   SetFailureStatusInput,
@@ -493,6 +494,22 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         .update({ checkpoint: input.checkpoint as unknown as Record<string, unknown> })
         .eq("id", input.runId);
       if (error) throw new Error(`[workflow] setCheckpoint failed: ${error.message}`);
+    },
+
+    async setCheckpointAndStatus(input: SetCheckpointAndStatusInput): Promise<void> {
+      // Single UPDATE writing both columns — no partial-state window where
+      // checkpoint is set but status is still 'running' (which would make the
+      // /api/checkpoint/[runId] endpoint reject a Revise with 409 "not held").
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          checkpoint: input.checkpoint as unknown as Record<string, unknown>,
+          status: input.status,
+        })
+        .eq("id", input.runId);
+      if (error) {
+        throw new Error(`[workflow] setCheckpointAndStatus failed: ${error.message}`);
+      }
     },
 
     async getCheckpoint({ runId }): Promise<CheckpointRecord | null> {

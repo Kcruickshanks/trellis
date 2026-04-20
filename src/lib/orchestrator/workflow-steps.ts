@@ -78,15 +78,29 @@ const ROLE_VERBS: Record<string, string> = {
  * Write a single orchestrator event to the run's default stream. Every step
  * that emits user-visible events calls this. `getWritable()` must only be
  * touched inside step functions — never in the workflow body (determinism).
+ *
+ * Best-effort by design: SSE is ephemeral (client may have disconnected, the
+ * writable may have errored). The DB is the source of truth — panel rehydration
+ * reconstructs state on refresh. A stream-write failure here must NEVER fail
+ * the step, because any non-FatalError throw triggers WDK step retry, which
+ * re-runs the entire Anthropic call and produces duplicate user-visible content.
+ * This was the root cause of the Stage 3 double-dispatch bug.
  */
 async function emitToStream(event: OrchestratorEvent): Promise<void> {
-  const writer = getWritable<OrchestratorEvent>().getWriter();
   try {
-    await writer.write(event);
-  } finally {
-    // Releasing the lock is required — otherwise the step's HTTP request
-    // can't terminate even after return. WDK streaming docs warn about this.
-    writer.releaseLock();
+    const writer = getWritable<OrchestratorEvent>().getWriter();
+    try {
+      await writer.write(event);
+    } finally {
+      // Releasing the lock is required — otherwise the step's HTTP request
+      // can't terminate even after return. WDK streaming docs warn about this.
+      writer.releaseLock();
+    }
+  } catch (err) {
+    console.warn(
+      "[wdk.emitToStream] stream write failed (non-fatal):",
+      err instanceof Error ? err.message : err,
+    );
   }
 }
 
@@ -597,6 +611,9 @@ export async function handleGapBlockStep(
 /**
  * Direct-answer path: team lead streams a reply without invoking specialists.
  * All streaming + persistence fits inside this one step.
+ *
+ * Stage 3 hardening: throw-after-text guard + accumulated token logging. See
+ * `dispatchSpecialistStep` for the rationale.
  */
 export async function streamDirectAnswerStep(
   input: OrchestratorWorkflowInput,
@@ -628,59 +645,85 @@ export async function streamDirectAnswerStep(
     input.displayName,
   );
 
-  await emitToStream({ type: "workspace_close" });
-  await emitToStream({
-    type: "agent_start",
-    agent: teamLead.name,
-    role: "Team Lead",
-    runId: input.trellisRunId,
-  });
-
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
   let fullContent = "";
   let wasTruncated = false;
 
-  for await (const chunk of agentExecution.streamAgent(
-    {
-      systemPrompt: handoff.systemPrompt,
-      model: teamLead.model,
-    },
-    handoff.messages,
-  )) {
-    if (chunk.type === "text") {
-      fullContent += chunk.content;
-      await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
-    } else if (chunk.type === "truncated") {
-      wasTruncated = true;
-    } else if (chunk.type === "usage") {
+  try {
+    await emitToStream({ type: "workspace_close" });
+    await emitToStream({
+      type: "agent_start",
+      agent: teamLead.name,
+      role: "Team Lead",
+      runId: input.trellisRunId,
+    });
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: teamLead.model,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish.]";
+    }
+
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        content: fullContent,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.streamDirectAnswer] addMessage failed:", err instanceof Error ? err.message : err),
+      );
+
+    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId });
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
       sessionModule
-        .logTokens(input.sessionId, chunk.inputTokens, chunk.outputTokens)
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
         .catch((err) =>
-          console.warn("[wdk.streamDirectAnswer]", err instanceof Error ? err.message : err),
+          console.warn("[wdk.streamDirectAnswer] logTokens:", err instanceof Error ? err.message : err),
         );
     }
+  } catch (err) {
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.streamDirectAnswer] step failed after text committed: ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
   }
-
-  if (wasTruncated) {
-    fullContent += "\n\n[Note: This response was cut off before it could finish.]";
-  }
-
-  await conversationModule
-    .addMessage(input.conversationId, {
-      role: "assistant",
-      content: fullContent,
-      workflowRunId: input.trellisRunId,
-    })
-    .catch((err) =>
-      console.warn("[wdk.streamDirectAnswer] addMessage failed:", err instanceof Error ? err.message : err),
-    );
-
-  await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId });
 }
 
 /**
  * Dispatch one specialist. Streams the LLM response, persists via the
  * normalized tables, returns the final content for downstream specialists /
  * review / synthesis.
+ *
+ * Retry safety (Stage 3 hardening): the body is wrapped in a try/catch that
+ * converts throw-after-text to FatalError. WDK retries non-fatal errors by
+ * re-running the whole step; once we've streamed any text to the user, a retry
+ * would either corrupt the visible stream or silently duplicate work. Mirrors
+ * `streamAgent`'s own `yieldedText` guard at the step boundary. Token logging
+ * accumulates locally and fires once on success so retries never double-bill.
  */
 export async function dispatchSpecialistStep(
   input: OrchestratorWorkflowInput,
@@ -730,194 +773,232 @@ export async function dispatchSpecialistStep(
     context.workspaceHandoffBlock,
   );
 
-  const role = agent.role;
-  const verb = ROLE_VERBS[role] ?? "working";
-  await emitToStream({
-    type: "task_status",
-    agentId: agent.id,
-    agentName: agent.name,
-    status: "running",
-    runId: input.trellisRunId,
-  });
-  await emitToStream({
-    type: "status",
-    content: `${agent.name} is ${verb}...`,
-    agent: agent.name,
-  });
-  await emitToStream({
-    type: "agent_start",
-    agent: agent.name,
-    role: agent.role,
-    agentId: agent.id,
-    runId: input.trellisRunId,
-  });
-
-  await workflowModule
-    .appendSpecialistOutput({
-      runId: input.trellisRunId,
-      output: {
-        agentId: agent.id,
-        agentName: agent.name,
-        role: agent.role,
-        archetype: agent.archetype ?? undefined,
-        type: "text",
-        content: "",
-        toolActivities: [],
-        sourceUrls: [],
-        status: "running",
-        startedAt: new Date().toISOString(),
-      },
-    })
-    .catch((err) =>
-      console.warn("[wdk.dispatchSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
-    );
-  await workflowModule
-    .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "running" })
-    .catch((err) =>
-      console.warn("[wdk.dispatchSpecialist] setTaskStatus:", err instanceof Error ? err.message : err),
-    );
-
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
   let fullContent = "";
   let wasTruncated = false;
   const toolCounts = createToolCounts();
 
-  for await (const chunk of agentExecution.streamAgent(
-    {
-      systemPrompt: handoff.systemPrompt,
-      model: agent.model,
-      tools: effectiveTools.length > 0 ? effectiveTools : undefined,
-      toolExecutor: resolvedTools.executor,
-    },
-    handoff.messages,
-  )) {
-    if (chunk.type === "text") {
-      fullContent += chunk.content;
-      await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
-    } else if (chunk.type === "truncated") {
-      wasTruncated = true;
-    } else if (chunk.type === "usage") {
+  try {
+    const role = agent.role;
+    const verb = ROLE_VERBS[role] ?? "working";
+    await emitToStream({
+      type: "task_status",
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "running",
+      runId: input.trellisRunId,
+    });
+    await emitToStream({
+      type: "status",
+      content: `${agent.name} is ${verb}...`,
+      agent: agent.name,
+    });
+    await emitToStream({
+      type: "agent_start",
+      agent: agent.name,
+      role: agent.role,
+      agentId: agent.id,
+      runId: input.trellisRunId,
+    });
+
+    await workflowModule
+      .appendSpecialistOutput({
+        runId: input.trellisRunId,
+        output: {
+          agentId: agent.id,
+          agentName: agent.name,
+          role: agent.role,
+          archetype: agent.archetype ?? undefined,
+          type: "text",
+          content: "",
+          toolActivities: [],
+          sourceUrls: [],
+          status: "running",
+          startedAt: new Date().toISOString(),
+        },
+      })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
+      );
+    await workflowModule
+      .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "running" })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] setTaskStatus:", err instanceof Error ? err.message : err),
+      );
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: agent.model,
+        tools: effectiveTools.length > 0 ? effectiveTools : undefined,
+        toolExecutor: resolvedTools.executor,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        // Accumulate locally; logTokens fires once at step-end so retry never double-bills.
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      } else if (chunk.type === "server_tool_start") {
+        recordToolUse(toolCounts, chunk.toolName);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.toolName,
+          detail: "searching...",
+          runId: input.trellisRunId,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.toolName, detail: "searching..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "tool_call") {
+        recordToolUse(toolCounts, chunk.name);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.name,
+          detail: "executing...",
+          runId: input.trellisRunId,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.name, detail: "executing..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "source_url") {
+        await emitToStream({
+          type: "source_url",
+          url: chunk.url,
+          title: chunk.title,
+          toolName: chunk.toolName,
+          runId: input.trellisRunId,
+        });
+        await workflowModule
+          .addSourceUrl({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+          })
+          .catch((err) =>
+            console.warn("[wdk.dispatchSpecialist] addSourceUrl:", err instanceof Error ? err.message : err),
+          );
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
+    }
+
+    await workflowModule
+      .updateSpecialistContent({
+        runId: input.trellisRunId,
+        agentId: agent.id,
+        content: fullContent,
+      })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
+      );
+    await workflowModule
+      .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
+      );
+
+    // addMessage dedups at the DB layer via the partial UNIQUE index on
+    // (conversation_id, workflow_run_id, agent_id, role) — see migration
+    // 202604220000001. Retry-safe: second call returns the existing row's id.
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        agentId: agent.id,
+        content: fullContent,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] addMessage:", err instanceof Error ? err.message : err),
+      );
+    await conversationModule
+      .updateLastAgent(input.conversationId, agent.id)
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] updateLastAgent:", err instanceof Error ? err.message : err),
+      );
+
+    await emitToStream({ type: "agent_done", agent: agent.name, runId: input.trellisRunId });
+    await emitToStream({
+      type: "task_status",
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "done",
+      runId: input.trellisRunId,
+    });
+    await workflowModule
+      .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "done" })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] setTaskStatus done:", err instanceof Error ? err.message : err),
+      );
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
       sessionModule
-        .logTokens(input.sessionId, chunk.inputTokens, chunk.outputTokens)
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
         .catch((err) =>
-          console.warn("[wdk.dispatchSpecialist]", err instanceof Error ? err.message : err),
-        );
-    } else if (chunk.type === "server_tool_start") {
-      recordToolUse(toolCounts, chunk.toolName);
-      await emitToStream({
-        type: "tool_activity",
-        toolName: chunk.toolName,
-        detail: "searching...",
-        runId: input.trellisRunId,
-      });
-      await workflowModule
-        .addToolActivity({
-          runId: input.trellisRunId,
-          agentId: agent.id,
-          activity: { toolName: chunk.toolName, detail: "searching..." },
-        })
-        .catch((err) =>
-          console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
-        );
-    } else if (chunk.type === "tool_call") {
-      recordToolUse(toolCounts, chunk.name);
-      await emitToStream({
-        type: "tool_activity",
-        toolName: chunk.name,
-        detail: "executing...",
-        runId: input.trellisRunId,
-      });
-      await workflowModule
-        .addToolActivity({
-          runId: input.trellisRunId,
-          agentId: agent.id,
-          activity: { toolName: chunk.name, detail: "executing..." },
-        })
-        .catch((err) =>
-          console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
-        );
-    } else if (chunk.type === "source_url") {
-      await emitToStream({
-        type: "source_url",
-        url: chunk.url,
-        title: chunk.title,
-        toolName: chunk.toolName,
-        runId: input.trellisRunId,
-      });
-      await workflowModule
-        .addSourceUrl({
-          runId: input.trellisRunId,
-          agentId: agent.id,
-          source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
-        })
-        .catch((err) =>
-          console.warn("[wdk.dispatchSpecialist] addSourceUrl:", err instanceof Error ? err.message : err),
+          console.warn("[wdk.dispatchSpecialist] logTokens:", err instanceof Error ? err.message : err),
         );
     }
-  }
 
-  if (wasTruncated) {
-    fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
-  }
-
-  await workflowModule
-    .updateSpecialistContent({
-      runId: input.trellisRunId,
+    return {
       agentId: agent.id,
-      content: fullContent,
-    })
-    .catch((err) =>
-      console.warn("[wdk.dispatchSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
-    );
-  await workflowModule
-    .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
-    .catch((err) =>
-      console.warn("[wdk.dispatchSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
-    );
-
-  await conversationModule
-    .addMessage(input.conversationId, {
-      role: "assistant",
-      agentId: agent.id,
-      content: fullContent,
-      workflowRunId: input.trellisRunId,
-    })
-    .catch((err) =>
-      console.warn("[wdk.dispatchSpecialist] addMessage:", err instanceof Error ? err.message : err),
-    );
-  await conversationModule
-    .updateLastAgent(input.conversationId, agent.id)
-    .catch((err) =>
-      console.warn("[wdk.dispatchSpecialist] updateLastAgent:", err instanceof Error ? err.message : err),
-    );
-
-  await emitToStream({ type: "agent_done", agent: agent.name, runId: input.trellisRunId });
-  await emitToStream({
-    type: "task_status",
-    agentId: agent.id,
-    agentName: agent.name,
-    status: "done",
-    runId: input.trellisRunId,
-  });
-  await workflowModule
-    .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "done" })
-    .catch((err) =>
-      console.warn("[wdk.dispatchSpecialist] setTaskStatus done:", err instanceof Error ? err.message : err),
-    );
-
-  return {
-    agentId: agent.id,
-    agentName: agent.name,
-    role: agent.role,
-    archetype: agent.archetype ?? null,
-    fullContent,
-    toolCounts,
-    wasTruncated,
-  };
+      agentName: agent.name,
+      role: agent.role,
+      archetype: agent.archetype ?? null,
+      fullContent,
+      toolCounts,
+      wasTruncated,
+    };
+  } catch (err) {
+    // Throw-after-text: WDK would retry this step and re-run the Anthropic
+    // call, double-billing and producing visible stream corruption. Converting
+    // to FatalError signals WDK not to retry; the workflow's top-level catch
+    // surfaces a user-facing failure, and the user can choose "Retry from here".
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.dispatchSpecialist] step failed after text committed (agent=${agent.name}): ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
+  }
 }
 
 /**
  * Revise a specialist's previous output. Takes the prior content + feedback;
  * streams the revision, persists via normalized tables, returns the result.
+ *
+ * Stage 3 hardening:
+ *   - Same throw-after-text FatalError guard as dispatchSpecialistStep (retries
+ *     would re-bill + double-stream).
+ *   - Persists tool activities + source URLs to the normalized tables (previous
+ *     version emitted SSE events but never persisted — silent data loss on
+ *     panel rehydration).
+ *   - Does NOT write a chat message. Revisions live in the workspace panel;
+ *     the chat bubble stays as the original dispatch. Matches the product
+ *     decision recorded in the 2026-04-22 hardening plan.
+ *   - logTokens accumulated and fired once on success to avoid retry double-bill.
  */
 export async function rerunSpecialistStep(
   input: OrchestratorWorkflowInput,
@@ -935,158 +1016,199 @@ export async function rerunSpecialistStep(
     throw new FatalError(`[wdk.rerunSpecialist] agent ${brief.agentId} not found in team`);
   }
 
-  await emitToStream({
-    type: "revision_feedback",
-    runId: input.trellisRunId,
-    agentId: agent.id,
-    agentName: agent.name,
-    feedback,
-    source: feedbackSource,
-    revisionNumber,
-  });
-  await emitToStream({
-    type: "task_status",
-    agentId: agent.id,
-    agentName: agent.name,
-    status: "running",
-    runId: input.trellisRunId,
-  });
-
-  // Thread the workspace block + per-agent priorWork so revisions referencing
-  // prior-turn material ground on that content instead of re-researching
-  // from scratch. Fixes the M4-hallucination-on-revise bug from the 2026-04-21
-  // preview trace.
-  const priorWork = toPriorWorkMap(context.priorWorkByAgent).get(agent.id);
-  const handoff = assembleRevisionHandoff(
-    agent,
-    briefToUserMessage(brief),
-    priorContent,
-    feedback,
-    context.baseSections,
-    context.workspaceHandoffBlock,
-    priorWork,
-  );
-
-  await workflowModule
-    .appendSpecialistOutput({
-      runId: input.trellisRunId,
-      output: {
-        agentId: agent.id,
-        agentName: agent.name,
-        role: agent.role,
-        archetype: agent.archetype ?? undefined,
-        type: "text",
-        content: "",
-        toolActivities: [],
-        sourceUrls: [],
-        status: "running",
-        startedAt: new Date().toISOString(),
-      },
-    })
-    .catch((err) =>
-      console.warn("[wdk.rerunSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
-    );
-
-  const resolvedTools = toolsModule.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
-
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
   let fullContent = "";
   let wasTruncated = false;
   const toolCounts = createToolCounts();
 
-  for await (const chunk of agentExecution.streamAgent(
-    {
-      systemPrompt: handoff.systemPrompt,
-      model: agent.model,
-      tools: resolvedTools.tools.length > 0 ? resolvedTools.tools : undefined,
-      toolExecutor: resolvedTools.executor,
-    },
-    handoff.messages,
-  )) {
-    if (chunk.type === "text") {
-      fullContent += chunk.content;
-      await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
-    } else if (chunk.type === "truncated") {
-      wasTruncated = true;
-    } else if (chunk.type === "usage") {
-      sessionModule
-        .logTokens(input.sessionId, chunk.inputTokens, chunk.outputTokens)
-        .catch((err) =>
-          console.warn("[wdk.rerunSpecialist]", err instanceof Error ? err.message : err),
-        );
-    } else if (chunk.type === "server_tool_start") {
-      recordToolUse(toolCounts, chunk.toolName);
-      await emitToStream({
-        type: "tool_activity",
-        toolName: chunk.toolName,
-        detail: "searching...",
-        runId: input.trellisRunId,
-      });
-    } else if (chunk.type === "tool_call") {
-      recordToolUse(toolCounts, chunk.name);
-      await emitToStream({
-        type: "tool_activity",
-        toolName: chunk.name,
-        detail: "executing...",
-        runId: input.trellisRunId,
-      });
-    } else if (chunk.type === "source_url") {
-      await emitToStream({
-        type: "source_url",
-        url: chunk.url,
-        title: chunk.title,
-        toolName: chunk.toolName,
-        runId: input.trellisRunId,
-      });
-    }
-  }
-
-  if (wasTruncated) {
-    fullContent += "\n\n[Note: This response was cut off before it could finish.]";
-  }
-
-  await workflowModule
-    .updateSpecialistContent({
+  try {
+    await emitToStream({
+      type: "revision_feedback",
       runId: input.trellisRunId,
       agentId: agent.id,
-      content: fullContent,
-    })
-    .catch((err) =>
-      console.warn("[wdk.rerunSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
-    );
-  await workflowModule
-    .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
-    .catch((err) =>
-      console.warn("[wdk.rerunSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
-    );
-  await conversationModule
-    .addMessage(input.conversationId, {
-      role: "assistant",
+      agentName: agent.name,
+      feedback,
+      source: feedbackSource,
+      revisionNumber,
+    });
+    await emitToStream({
+      type: "task_status",
       agentId: agent.id,
-      content: fullContent,
-      workflowRunId: input.trellisRunId,
-    })
-    .catch((err) =>
-      console.warn("[wdk.rerunSpecialist] addMessage:", err instanceof Error ? err.message : err),
+      agentName: agent.name,
+      status: "running",
+      runId: input.trellisRunId,
+    });
+
+    // Thread the workspace block + per-agent priorWork so revisions referencing
+    // prior-turn material ground on that content instead of re-researching
+    // from scratch. Fixes the M4-hallucination-on-revise bug from the 2026-04-21
+    // preview trace.
+    const priorWork = toPriorWorkMap(context.priorWorkByAgent).get(agent.id);
+    const handoff = assembleRevisionHandoff(
+      agent,
+      briefToUserMessage(brief),
+      priorContent,
+      feedback,
+      context.baseSections,
+      context.workspaceHandoffBlock,
+      priorWork,
     );
 
-  await emitToStream({ type: "agent_done", agent: agent.name, runId: input.trellisRunId });
-  await emitToStream({
-    type: "task_status",
-    agentId: agent.id,
-    agentName: agent.name,
-    status: "done",
-    runId: input.trellisRunId,
-  });
+    await workflowModule
+      .appendSpecialistOutput({
+        runId: input.trellisRunId,
+        output: {
+          agentId: agent.id,
+          agentName: agent.name,
+          role: agent.role,
+          archetype: agent.archetype ?? undefined,
+          type: "text",
+          content: "",
+          toolActivities: [],
+          sourceUrls: [],
+          status: "running",
+          startedAt: new Date().toISOString(),
+        },
+      })
+      .catch((err) =>
+        console.warn("[wdk.rerunSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
+      );
 
-  return {
-    agentId: agent.id,
-    agentName: agent.name,
-    role: agent.role,
-    archetype: agent.archetype ?? null,
-    fullContent,
-    toolCounts,
-    wasTruncated,
-  };
+    const resolvedTools = toolsModule.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: agent.model,
+        tools: resolvedTools.tools.length > 0 ? resolvedTools.tools : undefined,
+        toolExecutor: resolvedTools.executor,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      } else if (chunk.type === "server_tool_start") {
+        recordToolUse(toolCounts, chunk.toolName);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.toolName,
+          detail: "searching...",
+          runId: input.trellisRunId,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.toolName, detail: "searching..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.rerunSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "tool_call") {
+        recordToolUse(toolCounts, chunk.name);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.name,
+          detail: "executing...",
+          runId: input.trellisRunId,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.name, detail: "executing..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.rerunSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "source_url") {
+        await emitToStream({
+          type: "source_url",
+          url: chunk.url,
+          title: chunk.title,
+          toolName: chunk.toolName,
+          runId: input.trellisRunId,
+        });
+        await workflowModule
+          .addSourceUrl({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+          })
+          .catch((err) =>
+            console.warn("[wdk.rerunSpecialist] addSourceUrl:", err instanceof Error ? err.message : err),
+          );
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish.]";
+    }
+
+    await workflowModule
+      .updateSpecialistContent({
+        runId: input.trellisRunId,
+        agentId: agent.id,
+        content: fullContent,
+      })
+      .catch((err) =>
+        console.warn("[wdk.rerunSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
+      );
+    await workflowModule
+      .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
+      .catch((err) =>
+        console.warn("[wdk.rerunSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
+      );
+
+    // Intentionally NOT writing a new chat message. Revisions update the
+    // workspace panel only; the chat keeps one assistant bubble per original
+    // dispatch. Also avoids colliding with the partial UNIQUE index on
+    // (conversation_id, workflow_run_id, agent_id, role).
+
+    await emitToStream({ type: "agent_done", agent: agent.name, runId: input.trellisRunId });
+    await emitToStream({
+      type: "task_status",
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "done",
+      runId: input.trellisRunId,
+    });
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
+      sessionModule
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
+        .catch((err) =>
+          console.warn("[wdk.rerunSpecialist] logTokens:", err instanceof Error ? err.message : err),
+        );
+    }
+
+    return {
+      agentId: agent.id,
+      agentName: agent.name,
+      role: agent.role,
+      archetype: agent.archetype ?? null,
+      fullContent,
+      toolCounts,
+      wasTruncated,
+    };
+  } catch (err) {
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.rerunSpecialist] step failed after text committed (agent=${agent.name}): ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
+  }
 }
 
 /** Small step: persist + emit a checkpoint bar for the workflow body's hook. */
@@ -1109,8 +1231,17 @@ export async function emitCheckpointPrepStep(
     createdAt: new Date().toISOString(),
     decision: null,
   };
-  await workflowModule.setCheckpoint({ runId: trellisRunId, checkpoint: checkpointRecord });
-  await workflowModule.setRunStatus({ runId: trellisRunId, status: "held" });
+  // Atomic: one UPDATE writes both columns. Previously this was two separate
+  // calls (setCheckpoint, then setRunStatus) — if the second failed, the row
+  // had a non-null checkpoint but status='running', which made the
+  // /api/checkpoint/[runId] endpoint reject the user's Revise with 409
+  // ("run is not held"). Suspected root cause of the Stage 3 "Revise hangs"
+  // bug Kyle observed on 2026-04-21.
+  await workflowModule.setCheckpointAndStatus({
+    runId: trellisRunId,
+    checkpoint: checkpointRecord,
+    status: "held",
+  });
   await emitToStream({
     type: "checkpoint",
     runId: trellisRunId,
@@ -1284,12 +1415,34 @@ export async function reviewOutputsStep(
     }
   }
 
+  // Stage 3 hardening: `ask_user` is an architectural gap (Sprint V adds a
+  // mid-run HITL checkpoint + an `ask_user` surface). Until that ships, Haiku
+  // returning `ask_user` would silently fall through to synthesis — the
+  // question never reaches the user and the synthesis step degrades to a
+  // best-guess deliverable. Degrade to `approve` explicitly so the behavior
+  // is visible in logs and matches the existing approve-path semantics.
+  if (parsed.verdict === "ask_user") {
+    console.warn(
+      `[wdk.review] ask_user verdict received — degrading to approve until HITL ask_user lands (Sprint V). question="${(parsed.question ?? "").slice(0, 120)}"`,
+    );
+    return { ...parsed, verdict: "approve" };
+  }
+
+  // Note: the `target` agent for targeted revision is not currently emitted by
+  // the submit_review tool — the workflow body's "revise + target" branch is
+  // dead code today, surfaced to workflow.ts's conditional which always falls
+  // through to synthesis. Sprint V will wire target into the tool schema and
+  // the revision branch will activate. Until then, `revise` verdicts log and
+  // fall through (handled by workflow.ts).
+
   return parsed;
 }
 
 /**
  * Synthesis step: team lead closes the run. Briefly presents specialist work.
  * Streams to the client as final assistant text.
+ *
+ * Stage 3 hardening: throw-after-text guard + accumulated token logging.
  */
 export async function synthesizeStep(
   input: OrchestratorWorkflowInput,
@@ -1328,49 +1481,71 @@ export async function synthesizeStep(
     input.displayName,
   );
 
-  await emitToStream({
-    type: "agent_start",
-    agent: teamLead.name,
-    role: "Team Lead",
-    runId: input.trellisRunId,
-  });
-
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
   let fullContent = "";
   let wasTruncated = false;
-  for await (const chunk of agentExecution.streamAgent(
-    {
-      systemPrompt: handoff.systemPrompt,
-      model: teamLead.model,
-    },
-    handoff.messages,
-  )) {
-    if (chunk.type === "text") {
-      fullContent += chunk.content;
-      await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
-    } else if (chunk.type === "truncated") {
-      wasTruncated = true;
-    } else if (chunk.type === "usage") {
-      sessionModule
-        .logTokens(input.sessionId, chunk.inputTokens, chunk.outputTokens)
-        .catch((err) => console.warn("[wdk.synthesize]", err instanceof Error ? err.message : err));
+
+  try {
+    await emitToStream({
+      type: "agent_start",
+      agent: teamLead.name,
+      role: "Team Lead",
+      runId: input.trellisRunId,
+    });
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: teamLead.model,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      }
     }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish.]";
+    }
+
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        content: fullContent,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.synthesize] addMessage:", err instanceof Error ? err.message : err),
+      );
+
+    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId });
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
+      sessionModule
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
+        .catch((err) =>
+          console.warn("[wdk.synthesize] logTokens:", err instanceof Error ? err.message : err),
+        );
+    }
+  } catch (err) {
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.synthesize] step failed after text committed: ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
   }
-
-  if (wasTruncated) {
-    fullContent += "\n\n[Note: This response was cut off before it could finish.]";
-  }
-
-  await conversationModule
-    .addMessage(input.conversationId, {
-      role: "assistant",
-      content: fullContent,
-      workflowRunId: input.trellisRunId,
-    })
-    .catch((err) =>
-      console.warn("[wdk.synthesize] addMessage:", err instanceof Error ? err.message : err),
-    );
-
-  await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId });
 }
 
 /** Finalize: mark run done + emit final SSE event. */
@@ -1386,11 +1561,17 @@ export async function finalizeRunStep(
 /**
  * Failure step: stamp failure_reason + status='failed' and emit run_failed
  * SSE event. Called from the workflow's top-level catch.
+ *
+ * The optional `briefs` + `completedAgentIds` arguments let the message name
+ * WHICH specialist failed and reassure the user that prior specialists' work
+ * is preserved. Without them, the message falls back to a generic blurb.
  */
 export async function handleFailureStep(
   input: OrchestratorWorkflowInput,
   reason: string,
   failedAtStep: string,
+  briefs?: TaskBrief[],
+  completedAgentIds?: string[],
 ): Promise<void> {
   "use step";
 
@@ -1403,8 +1584,15 @@ export async function handleFailureStep(
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   const leadName = teamLead?.name ?? "Team lead";
 
-  const phaseBlurb = friendlyPhaseBlurb(failedAtStep);
-  const body = `Something went wrong ${phaseBlurb}. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`;
+  const { phaseBlurb, preservedBlurb } = buildFailureBlurbs(
+    failedAtStep,
+    briefs,
+    completedAgentIds,
+    input.team,
+  );
+  const body = preservedBlurb
+    ? `Something went wrong ${phaseBlurb}. ${preservedBlurb} I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`
+    : `Something went wrong ${phaseBlurb}. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`;
 
   await emitToStream({
     type: "agent_start",
@@ -1434,14 +1622,75 @@ export async function handleFailureStep(
   await emitToStream({ type: "done" });
 }
 
-function friendlyPhaseBlurb(step: string): string {
-  if (step.includes("decideRoute")) return "while planning your task";
-  if (step.includes("dispatchSpecialist")) return "while one of the specialists was working";
-  if (step.includes("rerunSpecialist")) return "during a revision";
-  if (step.includes("reviewOutputs")) return "while reviewing the specialists' work";
-  if (step.includes("synthesize")) return "while wrapping up";
-  if (step.includes("loadRunContext")) return "while setting up the task";
-  return "with the task";
+/**
+ * Build the phase + preserved-work blurbs for the failure chat message.
+ * Parses failedAtStep into a structured agent name when possible:
+ *   "dispatchSpecialist[0]" → brief 0's agent
+ *   "rerunSpecialist[<agentId>]" → that agent
+ *   "awaitCheckpoint[1]" → brief 1's agent (failure during a checkpoint hook)
+ *
+ * Exported for unit testing — pure function of inputs.
+ */
+export function buildFailureBlurbs(
+  step: string,
+  briefs: TaskBrief[] | undefined,
+  completedAgentIds: string[] | undefined,
+  team: TeamTemplate,
+): { phaseBlurb: string; preservedBlurb: string | null } {
+  // Try to extract the specialist name from structured step tags.
+  const dispatchMatch = /^dispatchSpecialist\[(\d+)\]$/.exec(step);
+  const rerunMatch = /^rerunSpecialist\[([^\]]+)\]$/.exec(step);
+  const checkpointMatch = /^awaitCheckpoint\[(\d+)\]$/.exec(step);
+
+  let failingAgentName: string | null = null;
+  if (dispatchMatch && briefs) {
+    const idx = Number(dispatchMatch[1]);
+    const brief = briefs[idx];
+    if (brief) {
+      const agent = team.agents.find((a) => a.id === brief.agentId);
+      failingAgentName = agent?.name ?? null;
+    }
+  } else if (rerunMatch) {
+    const agentId = rerunMatch[1];
+    const agent = team.agents.find((a) => a.id === agentId);
+    failingAgentName = agent?.name ?? null;
+  } else if (checkpointMatch && briefs) {
+    const idx = Number(checkpointMatch[1]);
+    const brief = briefs[idx];
+    if (brief) {
+      const agent = team.agents.find((a) => a.id === brief.agentId);
+      failingAgentName = agent?.name ?? null;
+    }
+  }
+
+  // Phase blurb.
+  let phaseBlurb: string;
+  if (step.includes("decideRoute")) phaseBlurb = "while planning your task";
+  else if (failingAgentName && step.includes("dispatchSpecialist")) phaseBlurb = `while ${failingAgentName} was working`;
+  else if (failingAgentName && step.includes("rerunSpecialist")) phaseBlurb = `during ${failingAgentName}'s revision`;
+  else if (failingAgentName && step.includes("awaitCheckpoint")) phaseBlurb = `at the checkpoint after ${failingAgentName}'s step`;
+  else if (step.includes("dispatchSpecialist")) phaseBlurb = "while one of the specialists was working";
+  else if (step.includes("rerunSpecialist")) phaseBlurb = "during a revision";
+  else if (step.includes("reviewOutputs")) phaseBlurb = "while reviewing the specialists' work";
+  else if (step.includes("synthesize")) phaseBlurb = "while wrapping up";
+  else if (step.includes("loadRunContext")) phaseBlurb = "while setting up the task";
+  else phaseBlurb = "with the task";
+
+  // Preserved-work blurb: name the specialists whose output is saved so the
+  // user knows retry-from-step won't waste their completed work.
+  let preservedBlurb: string | null = null;
+  if (completedAgentIds && completedAgentIds.length > 0) {
+    const names = completedAgentIds
+      .map((id) => team.agents.find((a) => a.id === id)?.name)
+      .filter((n): n is string => Boolean(n));
+    if (names.length === 1) {
+      preservedBlurb = `${names[0]}'s work is saved.`;
+    } else if (names.length > 1) {
+      preservedBlurb = `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}'s work is saved.`;
+    }
+  }
+
+  return { phaseBlurb, preservedBlurb };
 }
 
 export const MAX_REVISIONS = MAX_REVISIONS_PER_CHECKPOINT;

@@ -360,6 +360,7 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
     // Sprint 1: HITL checkpoint mocks — auto-continue so existing tests don't
     // block on the poll loop. Tests for checkpoint behavior override these.
     setCheckpoint: async () => {},
+    setCheckpointAndStatus: async () => {},
     getCheckpoint: async () => ({
       agentId: "",
       agentName: "",

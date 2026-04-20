@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import { toast } from "sonner";
 import { usePanelStore } from "@/stores/panel-store";
 
 /**
@@ -24,6 +25,16 @@ export function CheckpointBar() {
   const [secondsLeft, setSecondsLeft] = useState(COUNTDOWN_SECONDS);
   const [isSending, setIsSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Ref to the active countdown interval so `handleDecision` can cancel it
+  // when the user submits — prevents the timer from double-firing after the
+  // user has already POSTed a decision.
+  const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Ref to `isSending` so the countdown's setInterval callback always reads
+  // the latest value instead of the initial-closure version (stale).
+  const isSendingRef = useRef(false);
+  useEffect(() => {
+    isSendingRef.current = isSending;
+  }, [isSending]);
 
   // Reset state when checkpoint changes
   useEffect(() => {
@@ -35,34 +46,17 @@ export function CheckpointBar() {
     }
   }, [checkpoint?.agentId, checkpoint?.stepIndex]);
 
-  // Countdown timer
-  useEffect(() => {
-    if (!checkpoint) return;
-    const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          // Auto-continue when countdown expires
-          handleDecision("continue");
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [checkpoint?.agentId, checkpoint?.stepIndex]);
-
-  // Focus textarea when revise mode opens
-  useEffect(() => {
-    if (isRevising && textareaRef.current) {
-      textareaRef.current.focus();
-    }
-  }, [isRevising]);
-
   const handleDecision = useCallback(
     async (action: "continue" | "revise", revisionFeedback?: string) => {
-      if (!checkpoint || isSending) return;
+      if (!checkpoint || isSendingRef.current) return;
+      isSendingRef.current = true;
       setIsSending(true);
+      // Cancel the auto-continue countdown so it doesn't fire a second POST
+      // while our user-initiated one is in flight.
+      if (countdownIntervalRef.current) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
       try {
         const resp = await fetch(`/api/checkpoint/${checkpoint.runId}`, {
           method: "POST",
@@ -75,24 +69,74 @@ export function CheckpointBar() {
         if (!resp.ok) {
           const body = await resp.json().catch(() => ({}));
           console.error("[CheckpointBar] POST failed:", resp.status, body);
-          // 409 means the run already moved on (server timed out or another
-          // decision landed first). The bar is stale — clear it so the user
-          // isn't stuck with a dead button. Other statuses leave it up for retry.
+          // 409 means the run already moved on (server timed out, auto-continue
+          // fired, or a duplicate POST). The bar is stale — clear it so the
+          // user isn't stuck with a dead button.
           if (resp.status === 409) {
             clearCheckpoint();
             return;
           }
+          // Non-ok non-409: surface the error instead of silently leaving the
+          // bar up with a confused user. Part of the Bug B instrumentation —
+          // prior version swallowed the failure to console only.
+          const detail =
+            typeof body === "object" && body !== null && "error" in body
+              ? String((body as { error: unknown }).error)
+              : `Request failed (${resp.status})`;
+          toast.error(`Checkpoint update failed: ${detail}`, { duration: 5000 });
+          isSendingRef.current = false;
           setIsSending(false);
           return;
         }
         clearCheckpoint();
       } catch (err) {
         console.error("[CheckpointBar] decision POST failed:", err);
+        toast.error(
+          err instanceof Error && /fetch|network/i.test(err.message)
+            ? "Couldn't reach the server. Try again."
+            : "Something went wrong sending your decision. Try again.",
+          { duration: 5000 },
+        );
+        isSendingRef.current = false;
         setIsSending(false);
       }
     },
-    [checkpoint, clearCheckpoint, isSending],
+    [checkpoint, clearCheckpoint],
   );
+
+  // Countdown timer. Uses the ref above so the interval callback sees live
+  // `isSending` / `handleDecision` values instead of stale-closure copies.
+  useEffect(() => {
+    if (!checkpoint) return;
+    const timer = setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          clearInterval(timer);
+          countdownIntervalRef.current = null;
+          // Auto-continue on expiration — but only if the user hasn't already
+          // submitted something (in which case isSendingRef is true and the
+          // handleDecision early-return will bail).
+          if (!isSendingRef.current) {
+            handleDecision("continue");
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    countdownIntervalRef.current = timer;
+    return () => {
+      clearInterval(timer);
+      countdownIntervalRef.current = null;
+    };
+  }, [checkpoint?.agentId, checkpoint?.stepIndex, handleDecision]);
+
+  // Focus textarea when revise mode opens
+  useEffect(() => {
+    if (isRevising && textareaRef.current) {
+      textareaRef.current.focus();
+    }
+  }, [isRevising]);
 
   const handleReviseSubmit = useCallback(() => {
     const trimmed = feedback.trim();

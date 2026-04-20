@@ -63,6 +63,14 @@ export async function GET(req: NextRequest) {
     startIndex === undefined ? {} : { startIndex },
   );
 
+  // Tag each event with its absolute WDK index so the client stays in sync
+  // with the stream position even across reconnects. When startIndex is
+  // provided, the first event we read is at that index (WDK's replay starts
+  // from there). When it's undefined, we treat the first event as index 0
+  // — matches wdk-runner's fresh-stream indexing so the client sees
+  // identical semantics on a page-refresh reconnect that pulls from index 0.
+  let wdkIdx = startIndex ?? 0;
+
   const sseStream = new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
@@ -72,7 +80,18 @@ export async function GET(req: NextRequest) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value !== undefined && value !== null) {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+              const taggedEvent = { ...value, _wdkIdx: wdkIdx } as OrchestratorEvent & {
+                _wdkIdx: number;
+              };
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(taggedEvent)}\n\n`));
+              wdkIdx++;
+              // Break on terminal done event — matches wdk-runner behavior so
+              // the client's fetch reader completes cleanly instead of waiting
+              // for WDK's readable to signal done=true (which is sometimes
+              // delayed past function maxDuration).
+              if ((value as { type?: string }).type === "done") {
+                break;
+              }
             }
           }
         } finally {

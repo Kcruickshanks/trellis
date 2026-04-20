@@ -1,0 +1,534 @@
+"use client";
+
+/**
+ * Shared SSE event processor for ChatPanel.
+ *
+ * Both the initial POST /api/chat stream and the post-checkpoint reconnect
+ * GET /api/chat/stream pipe events through this processor. It holds the
+ * sequential state the event handlers close over (current agent bubble,
+ * accumulated text buffer, flush timer, specialist tab routing) and exposes
+ * a single `processEvent` method callers invoke for each parsed SSE payload.
+ *
+ * Why this exists: originally the switch lived inline inside `handleSend`,
+ * closed over dozens of local variables. That was fine for a single-POST
+ * model but Stage 3.5a (mid-run reconnect) needs two streams per run: the
+ * initial one that closes when the workflow suspends at a checkpoint hook,
+ * and a reconnect one opened after the hook resumes. Extracting the handler
+ * into a factory lets both streams share the same event-parsing semantics
+ * without duplicating ~500 lines of switch logic.
+ *
+ * Each stream instantiates its own processor. State is per-processor — two
+ * streams running concurrently (unusual but possible if a user sends a new
+ * message while a reconnect is mid-flight) would have independent state.
+ */
+
+import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+import type { MessageBubbleMsg } from "./MessageBubble";
+import { usePanelStore } from "@/stores/panel-store";
+import { uuid } from "@/lib/uuid";
+
+type Message = MessageBubbleMsg;
+
+interface SseProcessorDeps {
+  setMessages: Dispatch<SetStateAction<Message[]>>;
+  setHasStartedResponse: Dispatch<SetStateAction<boolean>>;
+  setActiveSessionId: Dispatch<SetStateAction<string | null>>;
+  setHasWorkflowRuns: Dispatch<SetStateAction<boolean>>;
+  onConversationCreated: (id: string) => void;
+  justCreatedConvRef: MutableRefObject<string | null>;
+  /** The user message that triggered this stream — used for skeleton +
+   *  pill fallback labels. On reconnect, pass the empty string: skeleton
+   *  is already closed and pill userMessage is already populated. */
+  userMessageForContext: string;
+  /** Pre-seed the current run id (reconnect case — we already know it). */
+  initialRunId?: string | null;
+}
+
+export interface SseProcessor {
+  processEvent: (json: unknown) => void;
+  cleanupAtStreamEnd: () => void;
+  /** The absolute WDK event index of the most recent WDK event processed,
+   *  or undefined if no WDK events have flowed through yet. Pre-stream
+   *  envelope events (conversation_id, session_id, workflow_run_id) are
+   *  NOT WDK events and don't update this value. */
+  getLastWdkIdx: () => number | undefined;
+  getCurrentRunId: () => string | null;
+}
+
+/** Friendly-error mapping extracted from the original ChatPanel helper. */
+function friendlyError(message: string): string {
+  if (message.includes("401") || message.includes("authentication"))
+    return "I couldn't connect — the API key may be invalid. Check your .env.local file and restart the server.";
+  if (message.includes("402") || message.includes("billing") || message.includes("credit"))
+    return "It looks like the API account needs credits. Add billing at console.anthropic.com and try again.";
+  if (message.includes("429") || message.includes("rate"))
+    return "We're sending too many messages too fast. Wait a moment and try again.";
+  if (message.includes("500") || message.includes("529"))
+    return "Claude's servers are having a moment. Try again in a few seconds.";
+  if (message.includes("Failed to fetch") || message.includes("NetworkError"))
+    return "Couldn't reach the server. Make sure the dev server is running (npm run dev).";
+  return "Something went wrong. Try sending your message again.";
+}
+
+export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
+  let currentAgentId: string | null = null;
+  let accumulated = "";
+  let flushTimer: ReturnType<typeof setInterval> | null = null;
+  const parallelAccumulated = new Map<string, string>();
+  let currentSpecialistAgentId: string | null = null;
+  let currentRunId: string | null = deps.initialRunId ?? null;
+  let lastWdkIdx: number | undefined = undefined;
+
+  const startFlushing = () => {
+    if (flushTimer) return;
+    flushTimer = setInterval(() => {
+      if (currentAgentId) {
+        const snapshot = accumulated;
+        const id = currentAgentId;
+        deps.setMessages((prev) =>
+          prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: true } : m)),
+        );
+      }
+      if (currentSpecialistAgentId && currentRunId) {
+        usePanelStore.getState().updateSpecialistTabContent(
+          currentRunId,
+          currentSpecialistAgentId,
+          accumulated,
+        );
+      }
+      if (parallelAccumulated.size > 0 && currentRunId) {
+        const store = usePanelStore.getState();
+        for (const [name, content] of parallelAccumulated) {
+          const tab = store.specialistTabs.find(
+            (t) => t.agentName === name && t.runId === currentRunId,
+          );
+          if (tab) store.updateSpecialistTabContent(currentRunId, tab.agentId, content);
+        }
+      }
+    }, 80);
+  };
+
+  const stopFlushing = (id: string) => {
+    if (flushTimer) {
+      clearInterval(flushTimer);
+      flushTimer = null;
+    }
+    if (id) {
+      const snapshot = accumulated;
+      deps.setMessages((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: false } : m)),
+      );
+      accumulated = "";
+    }
+  };
+
+  return {
+    getLastWdkIdx() {
+      return lastWdkIdx;
+    },
+    getCurrentRunId() {
+      return currentRunId;
+    },
+
+    processEvent(rawJson: unknown): void {
+      if (typeof rawJson !== "object" || rawJson === null) return;
+      const json = rawJson as Record<string, unknown>;
+
+      // Stage 3.5a: track the WDK stream position. `_wdkIdx` is stamped by
+      // wdk-runner.ts + /api/chat/stream/route.ts on every WDK event; the
+      // client uses `lastWdkIdx + 1` as `startIndex` on reconnect so the
+      // replayed stream picks up exactly where we left off.
+      if (typeof json._wdkIdx === "number") {
+        lastWdkIdx = json._wdkIdx;
+      }
+
+      if (json.type === "conversation_id") {
+        deps.justCreatedConvRef.current = json.id as string;
+        deps.onConversationCreated(json.id as string);
+      } else if (json.type === "session_id") {
+        deps.setActiveSessionId(json.id as string);
+      } else if (json.type === "workspace_open") {
+        usePanelStore.getState().openSkeletonRun({ userMessage: deps.userMessageForContext });
+      } else if (json.type === "workspace_close") {
+        const store = usePanelStore.getState();
+        store.closeSkeletonGracefully();
+        if (store.runHistory.length === 0) {
+          store.closePanel();
+        }
+      } else if (json.type === "workflow_run_id") {
+        currentRunId = json.runId as string;
+        usePanelStore.getState().appendToRunHistory({
+          id: json.runId as string,
+          startedAt: new Date().toISOString(),
+          status: "running",
+          agentNames: [],
+          archetypes: [],
+          briefCount: 0,
+          userMessage: deps.userMessageForContext,
+          title: null,
+        });
+        deps.setHasWorkflowRuns(true);
+      } else if (json.type === "memory_saved") {
+        deps.setMessages((prev) => [
+          ...prev,
+          {
+            id: uuid(),
+            role: "status",
+            content: json.content as string,
+            isMemoryBadge: true,
+            memoryType: json.memoryType as string,
+          },
+        ]);
+      } else if (json.type === "memory_suggestion") {
+        deps.setMessages((prev) => [
+          ...prev,
+          {
+            id: uuid(),
+            role: "status",
+            content: json.content as string,
+            isMemorySuggestion: true,
+            memoryType: json.memoryType as string,
+            memoryId: json.memoryId as string,
+          },
+        ]);
+      } else if (json.type === "tool_activity") {
+        const toolName = json.toolName as string;
+        const TOOL_DISPLAY: Record<string, { icon: string; label: string }> = {
+          exa_search: { icon: "🧬", label: "Deep Research" },
+          web_search: { icon: "🔍", label: "Web Search" },
+          web_fetch: { icon: "📄", label: "Reading page" },
+        };
+        const TOOL_PRIORITY: Record<string, number> = {
+          exa_search: 3,
+          web_fetch: 2,
+          web_search: 1,
+        };
+        const display = TOOL_DISPLAY[toolName] ?? { icon: "🔍", label: toolName };
+        const priority = TOOL_PRIORITY[toolName] ?? 0;
+        deps.setMessages((prev) => {
+          const filtered = prev.filter((m) => !m.isToolActivity);
+          let activeIdx = -1;
+          for (let i = filtered.length - 1; i >= 0; i--) {
+            if (filtered[i].isWorkingActive) {
+              activeIdx = i;
+              break;
+            }
+          }
+          if (activeIdx >= 0) {
+            const original = filtered[activeIdx];
+            if (priority >= (original.toolPriority ?? 0)) {
+              const updated = [...filtered];
+              updated[activeIdx] = {
+                ...original,
+                toolDisplay: `${display.icon} ${display.label}`,
+                toolPriority: priority,
+              };
+              return updated;
+            }
+            return filtered;
+          }
+          return [
+            ...filtered,
+            {
+              id: uuid(),
+              role: "status" as const,
+              content: `${display.icon} ${display.label}`,
+              isToolActivity: true,
+            },
+          ];
+        });
+        const toolRunId = (json.runId as string | undefined) ?? currentRunId;
+        if (currentSpecialistAgentId && toolRunId) {
+          usePanelStore.getState().addToolActivity(toolRunId, currentSpecialistAgentId, {
+            toolName: json.toolName as string,
+            detail: json.detail as string | undefined,
+          });
+        }
+      } else if (json.type === "gap_suggestion") {
+        const archetype = json.archetype as string;
+        const userTask = (json.userTask as string | undefined) ?? "";
+        const pendingRunId = json.pendingRunId as string | undefined;
+        deps.setMessages((prev) => [
+          ...prev,
+          {
+            id: uuid(),
+            role: "status" as const,
+            content: userTask,
+            isGapSuggestion: true,
+            gapArchetype: archetype,
+            pendingRunId,
+          },
+        ]);
+      } else if (json.type === "status") {
+        deps.setHasStartedResponse(true);
+        deps.setMessages((prev) => [
+          ...prev.map((m) => (m.isWorkingActive ? { ...m, isWorkingActive: false } : m)),
+          { id: uuid(), role: "status", content: json.content as string, isWorkingActive: true },
+        ]);
+      } else if (json.type === "agent_start") {
+        if (currentAgentId) {
+          stopFlushing(currentAgentId);
+        }
+        if (currentSpecialistAgentId && currentRunId) {
+          if (flushTimer) {
+            clearInterval(flushTimer);
+            flushTimer = null;
+          }
+          usePanelStore
+            .getState()
+            .updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);
+          currentSpecialistAgentId = null;
+          accumulated = "";
+        }
+        deps.setHasStartedResponse(true);
+        const isSpecialist = json.role !== "Team Lead" && json.role !== "Assistant";
+        const startRunId = (json.runId as string | undefined) ?? currentRunId;
+
+        if (isSpecialist && json.agentId && startRunId) {
+          currentAgentId = null;
+          currentSpecialistAgentId = json.agentId as string;
+          accumulated = "";
+          const store = usePanelStore.getState();
+          const briefInfo = store.briefs.find((b) => b.agentId === json.agentId);
+          store.addSpecialistTab({
+            runId: startRunId,
+            agentId: json.agentId as string,
+            agentName: json.agent as string,
+            role: json.role as string,
+            archetype: briefInfo?.archetype,
+          });
+          store.setActiveSpecialistTab(json.agentId as string);
+          store.setPanelTab("specialist");
+          startFlushing();
+        } else {
+          currentSpecialistAgentId = null;
+          const newId = uuid();
+          currentAgentId = newId;
+          accumulated = "";
+          deps.setMessages((prev) => [
+            ...prev,
+            {
+              id: newId,
+              role: "assistant",
+              content: "",
+              agent: json.agent as string,
+              agentRole: json.role as string,
+              collapsed: false,
+              isStreaming: true,
+            },
+          ]);
+          startFlushing();
+        }
+      } else if (json.type === "agent_done") {
+        if (currentAgentId) {
+          stopFlushing(currentAgentId);
+          currentAgentId = null;
+        }
+        const doneRunId = (json.runId as string | undefined) ?? currentRunId;
+        if (currentSpecialistAgentId && doneRunId) {
+          if (flushTimer) {
+            clearInterval(flushTimer);
+            flushTimer = null;
+          }
+          const store = usePanelStore.getState();
+          store.updateSpecialistTabContent(doneRunId, currentSpecialistAgentId, accumulated);
+          store.setSpecialistTabDone(doneRunId, currentSpecialistAgentId);
+          currentSpecialistAgentId = null;
+          accumulated = "";
+        }
+        deps.setMessages((prev) =>
+          prev.map((m) =>
+            m.isWorkingActive
+              ? { ...m, isWorkingActive: false, toolDisplay: undefined, toolPriority: undefined }
+              : m,
+          ),
+        );
+        const agentName = json.agent as string;
+        const agentBuffer = parallelAccumulated.get(agentName);
+        if (agentBuffer !== undefined && doneRunId) {
+          parallelAccumulated.delete(agentName);
+          const store = usePanelStore.getState();
+          const tab = store.specialistTabs.find(
+            (t) => t.agentName === agentName && t.runId === doneRunId,
+          );
+          if (tab) {
+            store.updateSpecialistTabContent(doneRunId, tab.agentId, agentBuffer);
+            store.setSpecialistTabDone(doneRunId, tab.agentId);
+          }
+        }
+      } else if (json.type === "agent_text") {
+        const agentName = json.agent as string;
+        const chunkContent = json.content as string;
+        const current = parallelAccumulated.get(agentName) ?? "";
+        parallelAccumulated.set(agentName, current + chunkContent);
+      } else if (json.type === "text") {
+        accumulated += json.content as string;
+      } else if (json.type === "error") {
+        if (currentAgentId) {
+          stopFlushing(currentAgentId);
+        }
+        const errorId = currentAgentId ?? uuid();
+        if (!currentAgentId) {
+          deps.setMessages((prev) => [
+            ...prev,
+            {
+              id: errorId,
+              role: "assistant",
+              content: friendlyError(String(json.content ?? "")),
+              agent: "System",
+            },
+          ]);
+        } else {
+          const errorMsg = friendlyError(String(json.content ?? ""));
+          deps.setMessages((prev) =>
+            prev.map((m) =>
+              m.id === errorId
+                ? {
+                    ...m,
+                    content: m.content ? `${m.content}\n\n_${errorMsg}_` : errorMsg,
+                    agent: m.content ? m.agent : "System",
+                    isStreaming: false,
+                  }
+                : m,
+            ),
+          );
+        }
+        currentAgentId = null;
+      } else if (json.type === "decomposition") {
+        const meta = (json.agentMeta ?? {}) as Record<
+          string,
+          { archetype?: string; role?: string }
+        >;
+        const briefsRaw = json.briefs as Array<{
+          agentId: string;
+          agentName: string;
+          task: string;
+          focus: string;
+        }>;
+        const briefs = briefsRaw.map((b) => ({
+          agentId: b.agentId,
+          agentName: b.agentName,
+          task: b.task,
+          focus: b.focus,
+          archetype: meta[b.agentId]?.archetype,
+          role: meta[b.agentId]?.role,
+        }));
+        const store = usePanelStore.getState();
+        const tailRunId = store.runHistory.at(-1)?.id;
+        if (tailRunId) {
+          store.exitSkeletonIntoRealRun(tailRunId);
+        }
+        store.setBriefs(briefs);
+        const aiTitle =
+          typeof json.title === "string" && (json.title as string).trim().length > 0
+            ? (json.title as string).trim()
+            : undefined;
+        store.patchCurrentRunSummary({
+          agentNames: briefs.map((b) => b.agentName),
+          archetypes: briefs.map((b) => b.archetype).filter((a): a is string => Boolean(a)),
+          briefCount: briefs.length,
+          ...(aiTitle ? { title: aiTitle } : {}),
+        });
+        store.openPanel();
+        store.setPanelTab("tasks");
+      } else if (json.type === "task_status") {
+        const statusAgentId = json.agentId as string;
+        const statusVal = json.status as
+          | "pending"
+          | "running"
+          | "done"
+          | "skipped"
+          | "cancelled"
+          | "reviewing"
+          | "approved";
+        usePanelStore.getState().setTaskStatus(statusAgentId, statusVal);
+        if (statusVal === "running" && currentRunId) {
+          const tabs = usePanelStore.getState().specialistTabs;
+          if (tabs.some((t) => t.runId === currentRunId && t.agentId === statusAgentId)) {
+            usePanelStore.getState().resetSpecialistTabForRevision(currentRunId, statusAgentId);
+          }
+          usePanelStore.getState().clearCheckpoint();
+        }
+      } else if (json.type === "source_url") {
+        const targetId = (json.agentId as string | undefined) ?? currentSpecialistAgentId;
+        const sourceRunId = (json.runId as string | undefined) ?? currentRunId;
+        if (targetId && sourceRunId) {
+          usePanelStore.getState().addSourceUrl(sourceRunId, targetId, {
+            url: json.url as string,
+            title: json.title as string | undefined,
+            toolName: json.toolName as string | undefined,
+          });
+        }
+      } else if (json.type === "revision_feedback") {
+        const feedbackRunId = (json.runId as string | undefined) ?? currentRunId;
+        if (feedbackRunId) {
+          usePanelStore.getState().setRevisionInfo(feedbackRunId, json.agentId as string, {
+            feedback: json.feedback as string,
+            source: json.source as "team_lead" | "user",
+            revisionNumber: json.revisionNumber as number,
+          });
+        }
+      } else if (json.type === "checkpoint") {
+        usePanelStore.getState().setCheckpoint({
+          runId: json.runId as string,
+          agentId: json.agentId as string,
+          agentName: json.agentName as string,
+          phase: json.phase as "post_specialist" | "pre_review",
+          stepIndex: json.stepIndex as number,
+          totalSteps: json.totalSteps as number,
+        });
+      } else if (json.type === "checkpoint_resolved") {
+        usePanelStore.getState().clearCheckpoint();
+      } else if (json.type === "done") {
+        if (currentRunId) {
+          usePanelStore.getState().updateRunSummary(currentRunId, { status: "done" });
+        }
+      } else if (json.type === "run_failed") {
+        const failureRunId = json.runId as string;
+        const failureStep = json.step as string;
+        const failureReason = json.reason as string;
+        deps.setMessages((prev) => {
+          const lastAssistantIdx = [...prev]
+            .reverse()
+            .findIndex((m) => m.role === "assistant" && !m.isMemoryBadge && !m.isMemorySuggestion);
+          if (lastAssistantIdx === -1) return prev;
+          const realIdx = prev.length - 1 - lastAssistantIdx;
+          const updated = [...prev];
+          updated[realIdx] = {
+            ...updated[realIdx],
+            failureInfo: {
+              runId: failureRunId,
+              step: failureStep,
+              reason: failureReason,
+            },
+          };
+          return updated;
+        });
+        usePanelStore.getState().updateRunSummary(failureRunId, {
+          status: "failed",
+          failureStep,
+          failureReason,
+        });
+      } else {
+        console.warn("[chat] unrecognized SSE event type:", json.type);
+      }
+    },
+
+    cleanupAtStreamEnd(): void {
+      if (currentAgentId) {
+        stopFlushing(currentAgentId);
+        currentAgentId = null;
+      }
+      if (currentSpecialistAgentId && currentRunId) {
+        if (flushTimer) {
+          clearInterval(flushTimer);
+          flushTimer = null;
+        }
+        usePanelStore
+          .getState()
+          .updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);
+        currentSpecialistAgentId = null;
+      }
+    },
+  };
+}

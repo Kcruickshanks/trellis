@@ -125,6 +125,14 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
         // completion cleanly — when the workflow ends (or closes the writable)
         // the loop exits.
         //
+        // Stage 3.5a: tag each WDK event with `_wdkIdx` — its position in
+        // the WDK event stream. The client tracks the last-seen index per
+        // run; on checkpoint-resolution reconnect it passes `startIndex` to
+        // /api/chat/stream so WDK replays events from exactly where we left
+        // off. Pre-stream envelope events (conversation_id, session_id,
+        // workflow_run_id) are NOT tagged because they're not part of the
+        // WDK stream — they're adapter-level metadata prepended here.
+        //
         // Defensive break on `type: "done"`: WDK's readable doesn't always
         // signal `done=true` to this reader immediately when the workflow
         // function returns (some runs leave the reader blocked until the
@@ -135,12 +143,17 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
         // terminal path — so seeing `done` is a safe signal to close the
         // HTTP stream on our side.
         const reader = wdkReadable.getReader();
+        let wdkIdx = 0;
         try {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value !== undefined && value !== null) {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+              const taggedEvent = { ...value, _wdkIdx: wdkIdx } as OrchestratorEvent & {
+                _wdkIdx: number;
+              };
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(taggedEvent)}\n\n`));
+              wdkIdx++;
               if ((value as { type?: string }).type === "done") {
                 // Workflow signaled terminal completion. Stop reading so the
                 // controller's finally closes the HTTP stream promptly. The

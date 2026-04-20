@@ -93,6 +93,125 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     }
   }, []);
 
+  /**
+   * Stage 3.5a: shared SSE reconnect helper. Opens `GET /api/chat/stream`
+   * for a given runId + startIndex, pipes the WDK replay through the
+   * shared sse-processor, and returns a cancel function. Used by:
+   *   1. The checkpoint-resolve reconnect effect (fires on `checkpoint`
+   *      state transition non-null → null when the user clicks
+   *      Continue / Revise).
+   *   2. The post-hydration mount trigger inside
+   *      loadMessagesAndHydrateWorkflow that auto-reconnects to any
+   *      `status='running'` run when the page loads fresh (covers hard
+   *      refresh during long research tasks; otherwise the client would
+   *      hydrate DB state and sit idle while the server kept working).
+   *
+   * Returns a cancel function; caller should invoke it in their effect
+   * cleanup. Safe to call cancel after the stream naturally ended.
+   */
+  const openReconnectStream = useCallback(
+    (
+      runId: string,
+      startIndex: number,
+      opts: { waitingMessage?: string; label?: string } = {},
+    ): (() => void) => {
+      let cancelled = false;
+      const waitingMessage = opts.waitingMessage;
+      const waitingMsgId = waitingMessage ? uuid() : null;
+      const logLabel = opts.label ?? "reconnect";
+
+      const processor = createSseProcessor({
+        setMessages,
+        setHasStartedResponse,
+        setActiveSessionId,
+        setHasWorkflowRuns,
+        onConversationCreated,
+        justCreatedConvRef,
+        // Skeleton is already closed + userMessage / kickoff already in chat
+        // from DB hydration (or from the prior in-run stream for checkpoint
+        // reconnects). This isn't a fresh dispatch.
+        userMessageForContext: "",
+        initialRunId: runId,
+      });
+
+      if (waitingMsgId && waitingMessage) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: waitingMsgId,
+            role: "status" as const,
+            content: waitingMessage,
+            isWorkingActive: true,
+          },
+        ]);
+      }
+      setIsLoading(true);
+
+      (async () => {
+        try {
+          const res = await fetch(
+            `/api/chat/stream?runId=${runId}&startIndex=${startIndex}`,
+          );
+          if (!res.ok || !res.body) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+
+          while (!cancelled) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const events = buffer.split("\n\n");
+            buffer = events.pop() ?? "";
+            for (const event of events) {
+              const line = event.trim();
+              if (!line.startsWith("data: ")) continue;
+              try {
+                const json = JSON.parse(line.slice(6));
+                processor.processEvent(json);
+                const idx = processor.getLastWdkIdx();
+                if (idx !== undefined) {
+                  lastWdkIdxByRunRef.current.set(runId, idx);
+                }
+              } catch {
+                // Non-fatal — skip malformed event, keep reading.
+              }
+            }
+          }
+
+          processor.cleanupAtStreamEnd();
+        } catch (err) {
+          if (!cancelled) {
+            console.warn(
+              `[chat.${logLabel}] stream failed:`,
+              err instanceof Error ? err.message : err,
+            );
+            toast.error(
+              "Lost connection to the workflow. Refresh to see the latest.",
+            );
+          }
+        } finally {
+          if (!cancelled) {
+            if (waitingMsgId) {
+              setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
+            }
+            setIsLoading(false);
+          }
+        }
+      })();
+
+      return () => {
+        cancelled = true;
+        if (waitingMsgId) {
+          setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
+        }
+      };
+    },
+    [onConversationCreated],
+  );
+
   useEffect(() => {
     if (!isLoading) {
       scrollToBottom(false);
@@ -133,6 +252,10 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       justCreatedConvRef.current = null;
       return;
     }
+
+    // Tracks the Stage 3.5a-2 auto-reconnect so the cleanup fires if the
+    // user navigates away mid-stream (conversationId changes).
+    let reconnectCleanup: (() => void) | undefined;
 
     async function loadMessagesAndHydrateWorkflow() {
       // Fetch messages, workflow runs, and team in parallel.
@@ -248,6 +371,37 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               store.openPanel();
             }
 
+            // Stage 3.5a-2: auto-reconnect for runs still `running` on the
+            // server when the user lands on / refreshes the page. DB hydrate
+            // shows whatever was persisted at the last step boundary; live
+            // events resume as the workflow keeps executing. Without this,
+            // hard-refreshing during a long research phase leaves the UI
+            // silent until the run finishes and the next page load shows
+            // the final state. Only reconnect if:
+            //   - status is exactly 'running' (not held, not done, not
+            //     failed, not awaiting_gap)
+            //   - no checkpoint is pending (held runs need a user decision
+            //     first; the existing checkpoint-reconnect effect handles
+            //     the post-decision stream)
+            //   - wdkRunId exists (pre-Stage-3 runs don't have a WDK
+            //     counterpart to replay)
+            // Replay from startIndex=0 — sse-processor dedups by
+            // (runId, agentId) so repeats are absorbed safely. Bandwidth
+            // cost is ~proportional to run event count (~30KB for a 5-min
+            // research run). Can optimize later via sessionStorage.
+            if (
+              latestRun.status === "running" &&
+              !latestRun.checkpoint &&
+              latestRun.wdkRunId
+            ) {
+              console.log(
+                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream`,
+              );
+              reconnectCleanup = openReconnectStream(latestRun.id, 0, {
+                label: "mount-reconnect",
+              });
+            }
+
             // Round-5 fix: DB-backed auto-resume fallback. If the URL-based
             // resume chain broke (SSE event miss, sessionStorage wiped by
             // refresh, mount race with intro effect, etc.), we still want
@@ -318,7 +472,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     }
 
     loadMessagesAndHydrateWorkflow();
-  }, [conversationId]);
+
+    return () => {
+      reconnectCleanup?.();
+    };
+  }, [conversationId, openReconnectStream]);
 
   // Stable callback handlers for MessageBubble — defined once, never change
   const toggleCollapse = useCallback((id: string) => {
@@ -726,91 +884,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       `[chat.reconnect] opening stream runId=${runId} lastIdx=${lastIdx ?? "undefined"} startIndex=${startIndex}`,
     );
 
-    let cancelled = false;
-    const waitingMsgId = uuid();
-
-    const processor = createSseProcessor({
-      setMessages,
-      setHasStartedResponse,
-      setActiveSessionId,
-      setHasWorkflowRuns,
-      onConversationCreated,
-      justCreatedConvRef,
-      // Skeleton is already closed + pill userMessage already populated —
-      // reconnect is a post-checkpoint replay, not a fresh dispatch.
-      userMessageForContext: "",
-      initialRunId: runId,
+    return openReconnectStream(runId, startIndex, {
+      waitingMessage: "Continuing...",
+      label: "reconnect",
     });
-
-    setMessages((prevMsgs) => [
-      ...prevMsgs,
-      {
-        id: waitingMsgId,
-        role: "status" as const,
-        content: "Continuing...",
-        isWorkingActive: true,
-      },
-    ]);
-    setIsLoading(true);
-
-    (async () => {
-      try {
-        const res = await fetch(
-          `/api/chat/stream?runId=${runId}&startIndex=${startIndex}`,
-        );
-        if (!res.ok || !res.body) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (!cancelled) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const events = buffer.split("\n\n");
-          buffer = events.pop() ?? "";
-          for (const event of events) {
-            const line = event.trim();
-            if (!line.startsWith("data: ")) continue;
-            try {
-              const json = JSON.parse(line.slice(6));
-              processor.processEvent(json);
-              const idx = processor.getLastWdkIdx();
-              if (idx !== undefined) {
-                lastWdkIdxByRunRef.current.set(runId, idx);
-              }
-            } catch {
-              // Non-fatal — skip malformed event, keep reading.
-            }
-          }
-        }
-
-        processor.cleanupAtStreamEnd();
-      } catch (err) {
-        if (!cancelled) {
-          console.warn(
-            "[chat.reconnect] stream failed:",
-            err instanceof Error ? err.message : err,
-          );
-          toast.error(
-            "Lost connection to the workflow. Refresh to see the latest.",
-          );
-        }
-      } finally {
-        if (!cancelled) {
-          setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
-          setIsLoading(false);
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
-    };
-  }, [checkpoint, conversationId, onConversationCreated]);
+  }, [checkpoint, conversationId, openReconnectStream]);
 
   const handleAddTeammate = useCallback(() => {
     dismissOnboarding();

@@ -29,7 +29,7 @@ import { uuid } from "@/lib/uuid";
 
 type Message = MessageBubbleMsg;
 
-interface SseProcessorDeps {
+export interface SseProcessorDeps {
   setMessages: Dispatch<SetStateAction<Message[]>>;
   setHasStartedResponse: Dispatch<SetStateAction<boolean>>;
   setActiveSessionId: Dispatch<SetStateAction<string | null>>;
@@ -53,6 +53,13 @@ export interface SseProcessor {
    *  NOT WDK events and don't update this value. */
   getLastWdkIdx: () => number | undefined;
   getCurrentRunId: () => string | null;
+  /** True once this processor has observed a terminal sentinel event
+   *  (`done`, `checkpoint`, or `run_failed`) — meaning the server closed
+   *  its stream for a documented reason. False if the stream ended any
+   *  other way (e.g., Vercel's ~120s streaming cap cutting off a still-
+   *  running workflow). Callers use this to decide whether to chain-
+   *  reconnect via /api/chat/stream to keep watching the event log. */
+  getSawTerminal: () => boolean;
 }
 
 /** Friendly-error mapping extracted from the original ChatPanel helper. */
@@ -78,6 +85,9 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
   let currentSpecialistAgentId: string | null = null;
   let currentRunId: string | null = deps.initialRunId ?? null;
   let lastWdkIdx: number | undefined = undefined;
+  // Sticky: flipped on the first terminal sentinel we observe. Never resets
+  // within a single processor lifetime (each stream gets a fresh processor).
+  let sawTerminal = false;
 
   const startFlushing = () => {
     if (flushTimer) return;
@@ -128,6 +138,9 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
     },
     getCurrentRunId() {
       return currentRunId;
+    },
+    getSawTerminal() {
+      return sawTerminal;
     },
 
     processEvent(rawJson: unknown): void {
@@ -469,6 +482,7 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           });
         }
       } else if (json.type === "checkpoint") {
+        sawTerminal = true;
         usePanelStore.getState().setCheckpoint({
           runId: json.runId as string,
           agentId: json.agentId as string,
@@ -480,10 +494,12 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
       } else if (json.type === "checkpoint_resolved") {
         usePanelStore.getState().clearCheckpoint();
       } else if (json.type === "done") {
+        sawTerminal = true;
         if (currentRunId) {
           usePanelStore.getState().updateRunSummary(currentRunId, { status: "done" });
         }
       } else if (json.type === "run_failed") {
+        sawTerminal = true;
         const failureRunId = json.runId as string;
         const failureStep = json.step as string;
         const failureReason = json.reason as string;

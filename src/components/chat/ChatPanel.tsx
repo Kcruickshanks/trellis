@@ -105,6 +105,16 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
    *      `status='running'` run when the page loads fresh (covers hard
    *      refresh during long research tasks; otherwise the client would
    *      hydrate DB state and sit idle while the server kept working).
+   *   3. handleSend's post-POST chain-reconnect, when Vercel's ~120s
+   *      streaming cap cuts off the initial POST /api/chat stream mid-
+   *      run without a terminal event (Stage 3.5a-3).
+   *
+   * Chain-reconnect semantics: each stream chunk may also be cut off by
+   * the infrastructure cap. When that happens (fetch reader returns
+   * done=true but the processor did NOT observe a terminal sentinel —
+   * done/checkpoint/run_failed), we open the next chunk at
+   * startIndex=lastSeenIdx+1. Cap at MAX_CHAIN_RECONNECTS to avoid
+   * runaway loops on a genuinely broken run.
    *
    * Returns a cancel function; caller should invoke it in their effect
    * cleanup. Safe to call cancel after the stream naturally ended.
@@ -119,20 +129,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       const waitingMessage = opts.waitingMessage;
       const waitingMsgId = waitingMessage ? uuid() : null;
       const logLabel = opts.label ?? "reconnect";
-
-      const processor = createSseProcessor({
-        setMessages,
-        setHasStartedResponse,
-        setActiveSessionId,
-        setHasWorkflowRuns,
-        onConversationCreated,
-        justCreatedConvRef,
-        // Skeleton is already closed + userMessage / kickoff already in chat
-        // from DB hydration (or from the prior in-run stream for checkpoint
-        // reconnects). This isn't a fresh dispatch.
-        userMessageForContext: "",
-        initialRunId: runId,
-      });
+      const MAX_CHAIN_RECONNECTS = 5;
 
       if (waitingMsgId && waitingMessage) {
         setMessages((prev) => [
@@ -148,52 +145,106 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       setIsLoading(true);
 
       (async () => {
-        try {
-          const res = await fetch(
-            `/api/chat/stream?runId=${runId}&startIndex=${startIndex}`,
-          );
-          if (!res.ok || !res.body) {
-            throw new Error(`HTTP ${res.status}`);
-          }
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
+        let currentStartIndex = startIndex;
+        let chainAttempts = 0;
+        let fatalError: unknown = null;
 
-          while (!cancelled) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const events = buffer.split("\n\n");
-            buffer = events.pop() ?? "";
-            for (const event of events) {
-              const line = event.trim();
-              if (!line.startsWith("data: ")) continue;
-              try {
-                const json = JSON.parse(line.slice(6));
-                processor.processEvent(json);
-                const idx = processor.getLastWdkIdx();
-                if (idx !== undefined) {
-                  lastWdkIdxByRunRef.current.set(runId, idx);
+        try {
+          while (!cancelled && chainAttempts < MAX_CHAIN_RECONNECTS) {
+            const processor = createSseProcessor({
+              setMessages,
+              setHasStartedResponse,
+              setActiveSessionId,
+              setHasWorkflowRuns,
+              onConversationCreated,
+              justCreatedConvRef,
+              // Skeleton is already closed + userMessage / kickoff already in
+              // chat from DB hydration (or from the prior in-run stream for
+              // checkpoint reconnects). This isn't a fresh dispatch.
+              userMessageForContext: "",
+              initialRunId: runId,
+            });
+
+            const res = await fetch(
+              `/api/chat/stream?runId=${runId}&startIndex=${currentStartIndex}`,
+            );
+            if (!res.ok || !res.body) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+
+            while (!cancelled) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const events = buffer.split("\n\n");
+              buffer = events.pop() ?? "";
+              for (const event of events) {
+                const line = event.trim();
+                if (!line.startsWith("data: ")) continue;
+                try {
+                  const json = JSON.parse(line.slice(6));
+                  processor.processEvent(json);
+                  const idx = processor.getLastWdkIdx();
+                  if (idx !== undefined) {
+                    lastWdkIdxByRunRef.current.set(runId, idx);
+                  }
+                } catch {
+                  // Non-fatal — skip malformed event, keep reading.
                 }
-              } catch {
-                // Non-fatal — skip malformed event, keep reading.
               }
             }
+
+            processor.cleanupAtStreamEnd();
+
+            if (cancelled || processor.getSawTerminal()) {
+              // Either the user navigated away or we hit a sentinel — stop
+              // chaining.
+              break;
+            }
+
+            // Stream ended without a terminal event: Vercel infrastructure
+            // cut us off mid-run. The WDK run is still executing on its own
+            // invocations. Advance the cursor and reconnect.
+            const lastIdx = processor.getLastWdkIdx();
+            if (lastIdx === undefined) {
+              // No events at all on this chunk — probably a real error.
+              // Don't burn retries on empty responses.
+              console.warn(
+                `[chat.${logLabel}] chunk yielded no events at startIndex=${currentStartIndex} — stopping chain`,
+              );
+              break;
+            }
+            currentStartIndex = lastIdx + 1;
+            chainAttempts++;
+            console.warn(
+              `[chat.${logLabel}] chunk closed without terminal — reconnecting chain #${chainAttempts}/${MAX_CHAIN_RECONNECTS} at startIndex=${currentStartIndex}`,
+            );
           }
 
-          processor.cleanupAtStreamEnd();
-        } catch (err) {
-          if (!cancelled) {
+          if (chainAttempts >= MAX_CHAIN_RECONNECTS && !cancelled) {
             console.warn(
-              `[chat.${logLabel}] stream failed:`,
-              err instanceof Error ? err.message : err,
+              `[chat.${logLabel}] exceeded MAX_CHAIN_RECONNECTS=${MAX_CHAIN_RECONNECTS} — giving up`,
             );
             toast.error(
-              "Lost connection to the workflow. Refresh to see the latest.",
+              "The task is taking longer than expected. Refresh to see the latest.",
             );
           }
+        } catch (err) {
+          fatalError = err;
         } finally {
           if (!cancelled) {
+            if (fatalError) {
+              console.warn(
+                `[chat.${logLabel}] stream failed:`,
+                fatalError instanceof Error ? fatalError.message : fatalError,
+              );
+              toast.error(
+                "Lost connection to the workflow. Refresh to see the latest.",
+              );
+            }
             if (waitingMsgId) {
               setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
             }
@@ -211,6 +262,14 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     },
     [onConversationCreated],
   );
+
+  /**
+   * Stage 3.5a-3: tracks a chain-reconnect kicked off from handleSend so
+   * cleanup fires if the user navigates away (conversationId change) or
+   * the component unmounts during the reconnect. Written by handleSend's
+   * finally block; read by the conversation-change effect below.
+   */
+  const activeChainReconnectCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!isLoading) {
@@ -475,6 +534,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
 
     return () => {
       reconnectCleanup?.();
+      // Stage 3.5a-3: also cancel any chain-reconnect kicked off by
+      // handleSend from a previous conversation so it doesn't keep
+      // running after we navigate away.
+      activeChainReconnectCleanupRef.current?.();
+      activeChainReconnectCleanupRef.current = null;
     };
   }, [conversationId, openReconnectStream]);
 
@@ -655,7 +719,6 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           },
         ]);
       } finally {
-        setIsLoading(false);
         setHasStartedResponse(false);
         // Remove transient tool_activity status messages now that the stream is done
         setMessages((prev) => prev.filter((m) => !m.isToolActivity));
@@ -665,21 +728,51 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         // events did land are tracked so a follow-up reconnect stays in sync.
         const streamRunId = processor.getCurrentRunId();
         const lastIdx = processor.getLastWdkIdx();
+        const sawTerminal = processor.getSawTerminal();
         console.warn(
-          `[chat.handleSend] stream ended — runId=${streamRunId ?? "null"} lastIdx=${lastIdx ?? "undefined"} saved=${Boolean(streamRunId && lastIdx !== undefined)}`,
+          `[chat.handleSend] stream ended — runId=${streamRunId ?? "null"} lastIdx=${lastIdx ?? "undefined"} sawTerminal=${sawTerminal} saved=${Boolean(streamRunId && lastIdx !== undefined)}`,
         );
         if (streamRunId && lastIdx !== undefined) {
           lastWdkIdxByRunRef.current.set(streamRunId, lastIdx);
         }
-        // Safety net: if the stream ended without emitting `done` (transient
-        // disconnect, aborted request), stop the pill from pulsing forever.
-        if (streamRunId) {
-          const store = usePanelStore.getState();
-          const run = store.runHistory.find((r) => r.id === streamRunId);
-          if (run?.status === "running") {
-            store.updateRunSummary(streamRunId, { status: "done" });
+
+        // Stage 3.5a-3: if the stream closed without ANY terminal sentinel
+        // (done/checkpoint/run_failed), Vercel's infrastructure cut us off
+        // mid-run — the WDK workflow is still executing in its own step
+        // invocations. Chain-reconnect transparently so the user sees the
+        // rest of the stream arrive without any hang. Only fires when we
+        // have a real runId + cursor; falls through to the normal cleanup
+        // otherwise.
+        const needsContinuityReconnect =
+          !sawTerminal && streamRunId !== null && lastIdx !== undefined;
+        if (needsContinuityReconnect) {
+          console.warn(
+            `[chat.handleSend] non-terminal close — chain-reconnecting runId=${streamRunId} startIndex=${lastIdx + 1}`,
+          );
+          // Cancel any prior chain-reconnect this conversation had in flight
+          // (shouldn't happen in practice — handleSend gates on isLoading —
+          // but defensive).
+          activeChainReconnectCleanupRef.current?.();
+          activeChainReconnectCleanupRef.current = openReconnectStream(
+            streamRunId as string,
+            (lastIdx as number) + 1,
+            { label: "continuity" },
+          );
+          // Do NOT setIsLoading(false) here — openReconnectStream owns the
+          // isLoading lifecycle for the continuation chunks.
+        } else {
+          setIsLoading(false);
+          // Safety net: if the stream ended without emitting `done` (transient
+          // disconnect, aborted request), stop the pill from pulsing forever.
+          if (streamRunId) {
+            const store = usePanelStore.getState();
+            const run = store.runHistory.find((r) => r.id === streamRunId);
+            if (run?.status === "running") {
+              store.updateRunSummary(streamRunId, { status: "done" });
+            }
           }
         }
+
         // Last-resort skeleton cleanup. If every exit path somehow missed
         // closing the skeleton (e.g., early return above, unhandled event
         // path), clear it here so the user never sees a stuck panel.

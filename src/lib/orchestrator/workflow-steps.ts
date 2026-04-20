@@ -407,6 +407,27 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
     priorRunOutputs,
   };
 
+  // Set the conversation title on the first message. Mirrors the legacy
+  // orchestrator's behavior (`orchestrator/index.ts:628`) which this
+  // workflow replaces — without this the WDK-path conversations show the
+  // "New conversation" fallback in the sidebar forever. Gated on
+  // storedMessages being empty so we don't overwrite a previously-set
+  // title when the user follows up in an existing conversation. Resume
+  // runs skip it (fromResume branch reuses an earlier conversation).
+  // Fire-and-forget — a failure here shouldn't block routing.
+  if (!fromResume && storedMessages.length === 0 && effectiveMessage.trim().length > 0) {
+    const title =
+      effectiveMessage.length > 50 ? effectiveMessage.slice(0, 47) + "..." : effectiveMessage;
+    conversationModule
+      .updateTitle(input.conversationId, title)
+      .catch((err) =>
+        console.warn(
+          "[wdk.loadRunContext] updateTitle failed:",
+          err instanceof Error ? err.message : err,
+        ),
+      );
+  }
+
   return { context, effectiveMessage, fromResume };
 }
 

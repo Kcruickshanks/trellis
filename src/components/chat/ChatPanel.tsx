@@ -1148,110 +1148,133 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
 
   // ─── Stage 3 reconnect-via-poll ─────────────────────────────────────────
   // Stage 3.5 will add proper mid-run SSE reconnect via /api/chat/stream so
-  // the synthesis phase streams live. Until then, a light poll closes the
-  // UX gap: when the user resolves a checkpoint (Continue or Revise), the
-  // workflow resumes in a fresh Vercel invocation and emits review +
-  // synthesis events — but our original SSE connection already closed when
-  // the workflow suspended on the hook. Poll the conversation's latest run
-  // every 1.5s; when it flips to 'done' or 'failed', re-fetch messages and
-  // re-hydrate the panel so the synthesis bubble appears without a manual
-  // refresh.
-  const prevCheckpointRunIdRef = useRef<string | null>(null);
+  // every post-hook event (kickoff, specialist dispatch, checkpoint, review,
+  // synthesis) streams live. Until then, a light poll closes the UX gap: when
+  // the user resolves a checkpoint, poll the conversation's latest run every
+  // 1.5s and re-hydrate as state changes. Three termination conditions:
+  //   1. status → 'done' | 'failed' | 'abandoned' — final state, hydrate + stop
+  //   2. A NEW pending checkpoint appears (different stepIndex from the one
+  //      that was just resolved) — hydrate + set panel-store checkpoint so the
+  //      CheckpointBar reappears; user's click will retrigger this effect for
+  //      the next leg of the pipeline.
+  //   3. Timeout (~120s) — give up; user sees "Working..." disappear, can
+  //      manually refresh.
+  const prevCheckpointRef = useRef<{ runId: string; stepIndex: number } | null>(null);
   useEffect(() => {
-    const currentRunId = checkpoint?.runId ?? null;
-    const prevRunId = prevCheckpointRunIdRef.current;
-    prevCheckpointRunIdRef.current = currentRunId;
+    const currentCheckpoint = checkpoint
+      ? { runId: checkpoint.runId, stepIndex: checkpoint.stepIndex }
+      : null;
+    const prev = prevCheckpointRef.current;
+    prevCheckpointRef.current = currentCheckpoint;
 
-    // We only fire when a non-null checkpoint just transitioned to null AND
-    // no new checkpoint took its place. That's the "user resolved it + the
-    // run is progressing post-hook" signal.
-    if (!prevRunId || currentRunId) return;
+    // Fire only on a just-resolved checkpoint (was non-null, now null).
+    if (!prev || currentCheckpoint) return;
     if (!conversationId) return;
 
-    const runId = prevRunId;
+    const runId = prev.runId;
+    const resolvedStepIndex = prev.stepIndex;
     let cancelled = false;
     const waitingMsgId = uuid();
 
-    // Friendly "working" status so the chat doesn't look frozen during the
-    // ~10-25s review + synthesis phase. Removed on poll completion.
-    setMessages((prev) => [
-      ...prev,
+    setMessages((prevMsgs) => [
+      ...prevMsgs,
       {
         id: waitingMsgId,
         role: "status" as const,
-        content: "Wrapping up...",
+        content: "Continuing...",
         isWorkingActive: true,
       },
     ]);
     setIsLoading(true);
 
     (async () => {
-      // Poll for up to ~60s total. Synthesis+review typically completes in
-      // <25s; the upper bound covers long Sonnet streams / overloaded retries.
-      const MAX_ATTEMPTS = 40;
+      const MAX_ATTEMPTS = 80; // 80 × 1.5s = 120s
       const POLL_INTERVAL_MS = 1500;
-      let status: string | null = null;
+
+      // API runs come back with a richer shape than HydratableRun — extend
+      // locally so we can read the checkpoint JSONB for new-checkpoint detection.
+      interface ApiRun extends HydratableRun {
+        status: "running" | "held" | "done" | "cancelled" | "abandoned" | "failed" | "awaiting_gap";
+        checkpoint?: {
+          agentId: string;
+          agentName: string;
+          phase: "post_specialist" | "pre_review";
+          stepIndex: number;
+          totalSteps: number;
+          decision: unknown;
+        } | null;
+      }
+
       for (let i = 0; i < MAX_ATTEMPTS && !cancelled; i++) {
         await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
         if (cancelled) break;
+
         try {
-          const res = await fetch(`/api/workflows/conversation/${conversationId}`);
-          if (!res.ok) continue;
-          const data = (await res.json()) as { runs?: Array<{ id: string; status: string }> };
-          const run = (data.runs ?? []).find((r) => r.id === runId);
+          const wfRes = await fetch(`/api/workflows/conversation/${conversationId}`);
+          if (!wfRes.ok) continue;
+          const { runs } = (await wfRes.json()) as { runs: ApiRun[] };
+          const run = (runs ?? []).find((r) => r.id === runId);
           if (!run) continue;
-          status = run.status;
-          // Terminal states (anything not still in-flight) — stop polling.
-          if (status !== "held" && status !== "running") break;
+
+          const status = run.status;
+          const pendingCp =
+            status === "held" &&
+            run.checkpoint &&
+            run.checkpoint.decision === null
+              ? run.checkpoint
+              : null;
+
+          // Treat a checkpoint with the SAME stepIndex as stale (DB write
+          // order race — the resolution may not have propagated yet on the
+          // first poll tick). Only a different stepIndex = "next leg" signal.
+          const isNewCheckpoint = pendingCp && pendingCp.stepIndex !== resolvedStepIndex;
+          const isTerminal = status === "done" || status === "failed" || status === "abandoned";
+
+          if (!isTerminal && !isNewCheckpoint) continue;
+
+          // Re-fetch messages so team-lead kickoff / synthesis bubbles land
+          // in chat. Specialist tabs come from hydrateFromRun below.
+          const msgRes = await fetch(`/api/conversations/${conversationId}/messages`);
+          if (!cancelled && msgRes.ok) {
+            const data = (await msgRes.json()) as { messages: ApiMessage[] };
+            setMessages(
+              data.messages
+                .filter((m) => !(m.role === "user" && m.content.startsWith("[SYSTEM:")))
+                .map((m) => ({
+                  id: m.id,
+                  role: m.role as "user" | "assistant",
+                  content: m.content,
+                  agent: m.agentName ?? undefined,
+                  agentRole: m.agentRole ?? undefined,
+                  workflowRunId: m.workflowRunId ?? undefined,
+                })),
+            );
+          }
+
+          if (cancelled) break;
+          usePanelStore.getState().hydrateFromRun(run);
+
+          if (isNewCheckpoint && pendingCp) {
+            // Intermediate checkpoint — restore the bar so the user can
+            // Continue/Revise the next leg of the pipeline.
+            usePanelStore.getState().setCheckpoint({
+              runId: run.id,
+              agentId: pendingCp.agentId,
+              agentName: pendingCp.agentName,
+              phase: pendingCp.phase,
+              stepIndex: pendingCp.stepIndex,
+              totalSteps: pendingCp.totalSteps,
+            });
+          }
+          break;
         } catch {
           // Non-fatal — retry on next tick.
         }
       }
 
-      if (cancelled) return;
-
-      // Re-hydrate from DB the same way loadMessagesAndHydrateWorkflow does.
-      try {
-        const [msgRes, wfRes] = await Promise.all([
-          fetch(`/api/conversations/${conversationId}/messages`),
-          fetch(`/api/workflows/conversation/${conversationId}`),
-        ]);
-
-        if (!cancelled && msgRes.ok) {
-          const data = (await msgRes.json()) as { messages: ApiMessage[] };
-          setMessages(
-            data.messages
-              .filter((m) => !(m.role === "user" && m.content.startsWith("[SYSTEM:")))
-              .map((m) => ({
-                id: m.id,
-                role: m.role as "user" | "assistant",
-                content: m.content,
-                agent: m.agentName ?? undefined,
-                agentRole: m.agentRole ?? undefined,
-                workflowRunId: m.workflowRunId ?? undefined,
-              })),
-          );
-        }
-
-        if (!cancelled && wfRes.ok) {
-          const { runs } = (await wfRes.json()) as { runs: HydratableRun[] };
-          // Re-hydrate the most-recent-matching run (usually runs[0] since the
-          // API orders newest-first). If the completed run isn't found, fall
-          // back to newest so the panel at least reflects current state.
-          const target =
-            (Array.isArray(runs) ? runs.find((r) => r.id === runId) : undefined) ??
-            (Array.isArray(runs) ? runs[0] : undefined);
-          if (target) {
-            usePanelStore.getState().hydrateFromRun(target);
-          }
-        }
-      } catch {
-        // Reload failure is non-fatal — user can refresh manually.
-      } finally {
-        if (!cancelled) {
-          setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
-          setIsLoading(false);
-        }
+      if (!cancelled) {
+        setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
+        setIsLoading(false);
       }
     })();
 

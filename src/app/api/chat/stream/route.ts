@@ -85,11 +85,18 @@ export async function GET(req: NextRequest) {
               };
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(taggedEvent)}\n\n`));
               wdkIdx++;
-              // Break on terminal done event — matches wdk-runner behavior so
-              // the client's fetch reader completes cleanly instead of waiting
-              // for WDK's readable to signal done=true (which is sometimes
-              // delayed past function maxDuration).
-              if ((value as { type?: string }).type === "done") {
+              // Break on sentinel events — matches wdk-runner behavior so
+              // the client's fetch reader completes cleanly instead of
+              // waiting for WDK's readable to signal done=true (which is
+              // delayed past function maxDuration or never arrives when the
+              // workflow suspends on a hook):
+              //   - `done` — terminal completion.
+              //   - `checkpoint` — workflow about to suspend on createHook
+              //     (e.g., B2's pre_review after the first Continue). The
+              //     client's reconnect-on-resolve effect will open a fresh
+              //     stream once the next checkpoint decision is made.
+              const evtType = (value as { type?: string }).type;
+              if (evtType === "done" || evtType === "checkpoint") {
                 break;
               }
             }

@@ -133,15 +133,21 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
         // workflow_run_id) are NOT tagged because they're not part of the
         // WDK stream — they're adapter-level metadata prepended here.
         //
-        // Defensive break on `type: "done"`: WDK's readable doesn't always
+        // Defensive break on sentinel events: WDK's readable doesn't always
         // signal `done=true` to this reader immediately when the workflow
-        // function returns (some runs leave the reader blocked until the
-        // function's maxDuration elapses). That leaves the client's fetch
-        // stream open and `isLoading` stuck true until Vercel kills the
-        // function 300s later. The workflow itself emits a `done` event via
-        // finalizeRunStep / handleFailureStep / handleGapBlockStep at every
-        // terminal path — so seeing `done` is a safe signal to close the
-        // HTTP stream on our side.
+        // function returns OR suspends at a hook. That leaves the client's
+        // fetch stream open and `isLoading` stuck true until Vercel kills
+        // the function 300s later. Two sentinel event types mark points
+        // where the current HTTP stream should close deterministically:
+        //   - `done` — terminal completion (finalizeRunStep /
+        //     handleFailureStep / handleGapBlockStep).
+        //   - `checkpoint` — the workflow is about to suspend on
+        //     `createHook` (emitCheckpointPrepStep). WDK has no flush/drain
+        //     primitive, so without this break the client hangs waiting on
+        //     events that only land when the hook resolves in a separate
+        //     invocation. Stage 3.5a wires a reconnect-on-resolve effect in
+        //     ChatPanel that opens a fresh stream via /api/chat/stream once
+        //     the user decides Continue / Revise, so closing here is safe.
         const reader = wdkReadable.getReader();
         let wdkIdx = 0;
         try {
@@ -154,12 +160,13 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
               };
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(taggedEvent)}\n\n`));
               wdkIdx++;
-              if ((value as { type?: string }).type === "done") {
-                // Workflow signaled terminal completion. Stop reading so the
-                // controller's finally closes the HTTP stream promptly. The
-                // WDK run itself keeps running detached if anything else is
-                // still executing server-side (shouldn't be — done fires at
-                // terminal paths).
+              const evtType = (value as { type?: string }).type;
+              if (evtType === "done" || evtType === "checkpoint") {
+                // Sentinel event — terminal (`done`) or suspension
+                // (`checkpoint`). Stop reading so the controller's finally
+                // closes the HTTP stream promptly. The WDK run itself keeps
+                // running detached (or is suspended on its hook) on Vercel's
+                // infrastructure.
                 break;
               }
             }

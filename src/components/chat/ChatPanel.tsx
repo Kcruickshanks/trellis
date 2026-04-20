@@ -1153,16 +1153,25 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
   // the user resolves a checkpoint, poll the conversation's latest run every
   // 1.5s and re-hydrate as state changes. Three termination conditions:
   //   1. status → 'done' | 'failed' | 'abandoned' — final state, hydrate + stop
-  //   2. A NEW pending checkpoint appears (different stepIndex from the one
-  //      that was just resolved) — hydrate + set panel-store checkpoint so the
-  //      CheckpointBar reappears; user's click will retrigger this effect for
-  //      the next leg of the pipeline.
-  //   3. Timeout (~120s) — give up; user sees "Working..." disappear, can
+  //   2. A NEW pending checkpoint appears (decision=null) — hydrate + set
+  //      panel-store checkpoint so the CheckpointBar reappears; user's click
+  //      will retrigger this effect for the next leg of the pipeline.
+  //   3. Timeout (~120s) — give up; user sees "Continuing..." disappear, can
   //      manually refresh.
-  const prevCheckpointRef = useRef<{ runId: string; stepIndex: number } | null>(null);
+  //
+  // Freshness guarantee: the /api/checkpoint endpoint writes decision=non-null
+  // BEFORE returning 200. So by the time this effect runs (after
+  // clearCheckpoint), any poll tick sees decision=non-null until the workflow
+  // writes its next checkpoint record via emitCheckpointPrepStep (fresh
+  // decision=null). That means "decision === null" is reliably "server has
+  // moved on and is ready for the next input" — works for both CONTINUE
+  // paths (where the next checkpoint has a different stepIndex, like
+  // post_specialist → pre_review) and REVISE paths (where the next checkpoint
+  // has the SAME stepIndex because it's a re-emission of the same step).
+  const prevCheckpointRef = useRef<{ runId: string } | null>(null);
   useEffect(() => {
     const currentCheckpoint = checkpoint
-      ? { runId: checkpoint.runId, stepIndex: checkpoint.stepIndex }
+      ? { runId: checkpoint.runId }
       : null;
     const prev = prevCheckpointRef.current;
     prevCheckpointRef.current = currentCheckpoint;
@@ -1172,7 +1181,6 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     if (!conversationId) return;
 
     const runId = prev.runId;
-    const resolvedStepIndex = prev.stepIndex;
     let cancelled = false;
     const waitingMsgId = uuid();
 
@@ -1224,13 +1232,9 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               ? run.checkpoint
               : null;
 
-          // Treat a checkpoint with the SAME stepIndex as stale (DB write
-          // order race — the resolution may not have propagated yet on the
-          // first poll tick). Only a different stepIndex = "next leg" signal.
-          const isNewCheckpoint = pendingCp && pendingCp.stepIndex !== resolvedStepIndex;
           const isTerminal = status === "done" || status === "failed" || status === "abandoned";
 
-          if (!isTerminal && !isNewCheckpoint) continue;
+          if (!isTerminal && !pendingCp) continue;
 
           // Re-fetch messages so team-lead kickoff / synthesis bubbles land
           // in chat. Specialist tabs come from hydrateFromRun below.
@@ -1254,9 +1258,10 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           if (cancelled) break;
           usePanelStore.getState().hydrateFromRun(run);
 
-          if (isNewCheckpoint && pendingCp) {
-            // Intermediate checkpoint — restore the bar so the user can
-            // Continue/Revise the next leg of the pipeline.
+          if (pendingCp) {
+            // Next checkpoint (post_specialist for multi-specialist CONTINUE,
+            // or same-stepIndex re-emission after REVISE) — restore the bar
+            // so the user can Continue/Revise the next leg.
             usePanelStore.getState().setCheckpoint({
               runId: run.id,
               agentId: pendingCp.agentId,

@@ -12,6 +12,7 @@ import { usePanelStore } from "@/stores/panel-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { createSseProcessor } from "./sse-processor";
 import { saveWdkCursor, restoreWdkCursor } from "./wdk-cursor-store";
+import { useWorkflowRunRealtimeTrigger } from "@/hooks/use-workflow-run-realtime-trigger";
 
 interface ApiMessage {
   id: string;
@@ -271,6 +272,44 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
    * finally block; read by the conversation-change effect below.
    */
   const activeChainReconnectCleanupRef = useRef<(() => void) | null>(null);
+
+  /**
+   * Stage 3.5a-4: browser-side Supabase Realtime trigger. When the server
+   * writes `workflow_runs.status` / `checkpoint` for this conversation's
+   * run(s), the subscription pushes the DB change in ~50-200ms. We respond
+   * by opening a fresh reconnect stream at the correct cursor position —
+   * that fresh `getReadable()` call sees events WDK's invocation-scoped
+   * reader missed (specifically the `checkpoint` event at step boundaries).
+   *
+   * Net effect: the user-visible "UI appears done but shelf hasn't
+   * appeared" window collapses from ~90-120s (previously bounded only by
+   * Vercel's infra streaming cap) to ~200-400ms.
+   *
+   * If Realtime fails (network, outage, RLS misconfigure), the fallback
+   * is the chain-reconnect at the 120s cap — never worse than shipped
+   * behavior.
+   */
+  const handleRealtimeStateChange = useCallback(
+    (runId: string, newStatus: string) => {
+      console.log(
+        `[chat.realtime] workflow_runs change: runId=${runId.slice(0, 8)} status=${newStatus} — triggering reconnect`,
+      );
+      const lastIdx = restoreWdkCursor(runId, lastWdkIdxByRunRef.current);
+      const startIdx = lastIdx !== undefined ? lastIdx + 1 : 0;
+      // Cancel any in-flight chain-reconnect for this same run — the fresh
+      // readable will cover the same position range and we don't want two
+      // concurrent readers for the same run.
+      activeChainReconnectCleanupRef.current?.();
+      activeChainReconnectCleanupRef.current = openReconnectStream(
+        runId,
+        startIdx,
+        { label: "realtime-trigger" },
+      );
+    },
+    [openReconnectStream],
+  );
+
+  useWorkflowRunRealtimeTrigger(conversationId, handleRealtimeStateChange);
 
   useEffect(() => {
     if (!isLoading) {

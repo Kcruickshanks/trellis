@@ -10,7 +10,7 @@
  */
 
 import { start } from "workflow/api";
-import { workflowModule } from "@/lib/modules";
+import { workflowModule, conversationModule } from "@/lib/modules";
 import { orchestratorWorkflow } from "@/lib/orchestrator/workflow";
 import { startSseKeepalive, type SseKeepalive } from "@/lib/orchestrator/sse-keepalive";
 import type { TeamTemplate } from "@/lib/shared-types/team";
@@ -71,6 +71,26 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
       triggerSource: "chat",
     });
     trellisRunId = run.id;
+  }
+
+  // Persist the user message to the `messages` table so it survives hard
+  // refreshes. Legacy orchestrator did this synchronously before yielding
+  // (`src/lib/orchestrator/index.ts:620-623`); WDK steps only ever write
+  // `role='assistant'` rows, which left the chat missing the user's prompt
+  // on any mid-run reload. We gate on BOTH flags:
+  //   - resumeRunId: gap-block auto-resume. The original run already wrote
+  //     the user message — don't duplicate.
+  //   - retryOfRunId: retry-from-step. The original failed run already
+  //     wrote it.
+  // If addMessage throws (DB down, auth broken) we surface the error before
+  // calling start() — better a 500 than a headless workflow the user can't
+  // see in chat history.
+  if (!params.resumeRunId && !params.retryOfRunId) {
+    await conversationModule.addMessage(params.conversationId, {
+      role: "user",
+      content: params.message,
+      workflowRunId: trellisRunId,
+    });
   }
 
   // Start the WDK workflow. Returns immediately with the run id + a readable.

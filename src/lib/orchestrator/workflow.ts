@@ -118,6 +118,18 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
     currentPhase = "persistBriefs";
     await persistBriefsStep(input.trellisRunId, briefs, kickoffMessage, title, agentMeta);
 
+    // Open the workspace panel before anything streams so the task cards the
+    // user just saw in the decomposition event materialize inside the panel
+    // skeleton instead of fighting a closed panel. Legacy orchestrator did
+    // this at `src/lib/orchestrator/index.ts:760-761`; the WDK rewrite only
+    // emitted `workspace_close` on the direct-answer path, leaving the
+    // dispatch paths without the complementary open. Result was a UI flicker
+    // where the panel stayed shut until the first specialist's agent_start
+    // or text chunk arrived (seconds into the run). Covers both single-agent
+    // and team dispatch — the single-agent path skips kickoff below but
+    // still benefits from an early-open panel.
+    await emitEventStep({ type: "workspace_open" });
+
     // Team dispatch gets a kickoff greeting. Single-agent skips it (specialist
     // dispatch emits its own agent_start/status events).
     if (plan.kind === "team") {

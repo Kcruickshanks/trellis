@@ -12,6 +12,7 @@
 import { start } from "workflow/api";
 import { workflowModule } from "@/lib/modules";
 import { orchestratorWorkflow } from "@/lib/orchestrator/workflow";
+import { startSseKeepalive, type SseKeepalive } from "@/lib/orchestrator/sse-keepalive";
 import type { TeamTemplate } from "@/lib/shared-types/team";
 import type { OrchestratorEvent } from "@/lib/orchestrator/types";
 
@@ -107,7 +108,17 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
   // through a transform that serializes each typed event to `data: {...}\n\n`.
   const sseStream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      // Keep-alive heartbeat: WDK dispatch steps can sit silent for 60-120s
+      // during Sonnet tool_use round-trips (Exa/web_search/web_fetch). Without
+      // periodic bytes on the wire, intermediate proxies / browsers can kill
+      // the idle HTTP response and the client hangs. Pings are SSE comment
+      // lines (`:`-prefixed) — the client parser ignores them. Start before
+      // anything else so even the envelope-send phase is covered; stop in the
+      // outer finally so errors don't leak timers. See sse-keepalive.ts.
+      let keepalive: SseKeepalive | null = null;
       try {
+        keepalive = startSseKeepalive(controller, encoder);
+
         // Pre-stream envelope: conversation + session + the Trellis run id.
         // ChatPanel listens for these to hydrate its local state before
         // the workflow events start arriving.
@@ -183,6 +194,7 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
         controller.enqueue(encoder.encode(`data: ${errPayload}\n\n`));
         controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "done" })}\n\n`));
       } finally {
+        keepalive?.stop();
         controller.close();
       }
     },

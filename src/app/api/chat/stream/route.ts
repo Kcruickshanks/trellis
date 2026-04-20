@@ -4,6 +4,7 @@ import { getRun } from "workflow/api";
 import { workflowModule } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import type { OrchestratorEvent } from "@/lib/orchestrator/types";
+import { startSseKeepalive, type SseKeepalive } from "@/lib/orchestrator/sse-keepalive";
 
 // Stage 3 WDK reconnect endpoint. Client calls this when mid-run it drops
 // the SSE connection (tab refresh, flaky network, visibility change) and
@@ -73,7 +74,15 @@ export async function GET(req: NextRequest) {
 
   const sseStream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      // Keep-alive heartbeat: WDK dispatch steps can sit silent for 60-120s
+      // during Sonnet tool_use round-trips. Without periodic bytes on the
+      // wire, intermediate proxies / browsers can kill the idle response.
+      // Pings are SSE comment lines (`:`-prefixed) — the client parser
+      // ignores them. See src/lib/orchestrator/sse-keepalive.ts.
+      let keepalive: SseKeepalive | null = null;
       try {
+        keepalive = startSseKeepalive(controller, encoder);
+
         const reader = wdkReadable.getReader();
         try {
           while (true) {
@@ -113,6 +122,7 @@ export async function GET(req: NextRequest) {
         controller.enqueue(encoder.encode(`data: ${errPayload}\n\n`));
         controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "done" })}\n\n`));
       } finally {
+        keepalive?.stop();
         controller.close();
       }
     },

@@ -5,6 +5,7 @@ import { workflowModule } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import type { OrchestratorEvent } from "@/lib/orchestrator/types";
 import { startSseKeepalive, type SseKeepalive } from "@/lib/orchestrator/sse-keepalive";
+import { isStaleCheckpoint } from "./filter";
 
 // Stage 3 WDK reconnect endpoint. Client calls this when mid-run it drops
 // the SSE connection (tab refresh, flaky network, visibility change) and
@@ -64,6 +65,13 @@ export async function GET(req: NextRequest) {
     startIndex === undefined ? {} : { startIndex },
   );
 
+  // Stage 3.5a-3: snapshot the run's status at reconnect-open time so the
+  // read loop can filter stale `checkpoint` events from the replay. If the
+  // run is no longer `held`, any checkpoint events in the replay are from
+  // already-resolved suspends — forwarding them would re-trigger the
+  // CheckpointBar on the client. See `./filter.ts` for the rationale.
+  const runStatusAtOpen = run.status;
+
   // Tag each event with its absolute WDK index so the client stays in sync
   // with the stream position even across reconnects. When startIndex is
   // provided, the first event we read is at that index (WDK's replay starts
@@ -89,6 +97,13 @@ export async function GET(req: NextRequest) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value !== undefined && value !== null) {
+              // Stage 3.5a-3: drop stale checkpoint events when the run has
+              // already advanced past the suspend point. Advance wdkIdx so
+              // subsequent events keep the right absolute position.
+              if (isStaleCheckpoint(value, runStatusAtOpen)) {
+                wdkIdx++;
+                continue;
+              }
               const taggedEvent = { ...value, _wdkIdx: wdkIdx } as OrchestratorEvent & {
                 _wdkIdx: number;
               };

@@ -507,6 +507,9 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         // events did land are tracked so a follow-up reconnect stays in sync.
         const streamRunId = processor.getCurrentRunId();
         const lastIdx = processor.getLastWdkIdx();
+        console.warn(
+          `[chat.handleSend] stream ended — runId=${streamRunId ?? "null"} lastIdx=${lastIdx ?? "undefined"} saved=${Boolean(streamRunId && lastIdx !== undefined)}`,
+        );
         if (streamRunId && lastIdx !== undefined) {
           lastWdkIdxByRunRef.current.set(streamRunId, lastIdx);
         }
@@ -719,6 +722,9 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     const runId = prev.runId;
     const lastIdx = lastWdkIdxByRunRef.current.get(runId);
     const startIndex = lastIdx !== undefined ? lastIdx + 1 : 0;
+    console.warn(
+      `[chat.reconnect] opening stream runId=${runId} lastIdx=${lastIdx ?? "undefined"} startIndex=${startIndex}`,
+    );
 
     let cancelled = false;
     const waitingMsgId = uuid();

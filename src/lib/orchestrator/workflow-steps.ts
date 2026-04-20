@@ -79,28 +79,24 @@ const ROLE_VERBS: Record<string, string> = {
  * that emits user-visible events calls this. `getWritable()` must only be
  * touched inside step functions — never in the workflow body (determinism).
  *
- * Best-effort by design: SSE is ephemeral (client may have disconnected, the
- * writable may have errored). The DB is the source of truth — panel rehydration
- * reconstructs state on refresh. A stream-write failure here must NEVER fail
- * the step, because any non-FatalError throw triggers WDK step retry, which
- * re-runs the entire Anthropic call and produces duplicate user-visible content.
- * This was the root cause of the Stage 3 double-dispatch bug.
+ * Write failures propagate — if the stream write fails, the step throws and
+ * WDK retries. This is what makes structural events (checkpoint, agent_start,
+ * agent_done, done) reliable even under transient stream issues. Previously
+ * (2026-04-22 preview) this was wrapped in try/catch to avoid double-dispatch,
+ * but that silently lost events like the checkpoint bar trigger. Double-dispatch
+ * is now prevented at two layers instead: (a) the partial UNIQUE index on
+ * messages + upsert in addMessage dedups rows on retry, and (b) the
+ * `hasYieldedText` guard in streaming steps converts throw-after-text to
+ * FatalError so retries can't re-run expensive Anthropic calls.
  */
 async function emitToStream(event: OrchestratorEvent): Promise<void> {
+  const writer = getWritable<OrchestratorEvent>().getWriter();
   try {
-    const writer = getWritable<OrchestratorEvent>().getWriter();
-    try {
-      await writer.write(event);
-    } finally {
-      // Releasing the lock is required — otherwise the step's HTTP request
-      // can't terminate even after return. WDK streaming docs warn about this.
-      writer.releaseLock();
-    }
-  } catch (err) {
-    console.warn(
-      "[wdk.emitToStream] stream write failed (non-fatal):",
-      err instanceof Error ? err.message : err,
-    );
+    await writer.write(event);
+  } finally {
+    // Releasing the lock is required — otherwise the step's HTTP request
+    // can't terminate even after return. WDK streaming docs warn about this.
+    writer.releaseLock();
   }
 }
 

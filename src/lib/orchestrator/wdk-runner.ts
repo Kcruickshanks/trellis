@@ -124,6 +124,16 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
         // Pipe the WDK readable into SSE format. `for await` handles stream
         // completion cleanly — when the workflow ends (or closes the writable)
         // the loop exits.
+        //
+        // Defensive break on `type: "done"`: WDK's readable doesn't always
+        // signal `done=true` to this reader immediately when the workflow
+        // function returns (some runs leave the reader blocked until the
+        // function's maxDuration elapses). That leaves the client's fetch
+        // stream open and `isLoading` stuck true until Vercel kills the
+        // function 300s later. The workflow itself emits a `done` event via
+        // finalizeRunStep / handleFailureStep / handleGapBlockStep at every
+        // terminal path — so seeing `done` is a safe signal to close the
+        // HTTP stream on our side.
         const reader = wdkReadable.getReader();
         try {
           while (true) {
@@ -131,6 +141,14 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
             if (done) break;
             if (value !== undefined && value !== null) {
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+              if ((value as { type?: string }).type === "done") {
+                // Workflow signaled terminal completion. Stop reading so the
+                // controller's finally closes the HTTP stream promptly. The
+                // WDK run itself keeps running detached if anything else is
+                // still executing server-side (shouldn't be — done fires at
+                // terminal paths).
+                break;
+              }
             }
           }
         } finally {

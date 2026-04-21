@@ -49,6 +49,24 @@ export interface SpecialistTab {
   status: "running" | "done";
   toolActivities: ToolActivity[];
   sourceUrls: SourceUrl[];
+  /**
+   * Stage 3.5a reconnect architecture: the highest `_wdkIdx` whose content
+   * delta has been applied to `content`. Used by `appendSpecialistText` to
+   * dedup replayed deltas — if a reconnect re-delivers events 100..200 and
+   * the tab already applied them (lastAppliedWdkIdx=200), subsequent arrivals
+   * with wdkIdx<=200 are no-ops.
+   *
+   * Defaults to 0 on tab creation (addSpecialistTab, hydrateFromRun). The
+   * first real delta is always >0 because WDK stamps _wdkIdx starting at 0
+   * for the very first WDK event of the run (decomposition/agent_start/etc.),
+   * and text events come after those.
+   *
+   * Only maintained by `appendSpecialistText` (new WDK path). The legacy
+   * `updateSpecialistTabContent` path ignores this field and relies on the
+   * monotonic content guard instead. Two append models coexist until Stage 4
+   * retires the legacy `handleMessage` generator.
+   */
+  lastAppliedWdkIdx: number;
 }
 
 /**
@@ -219,8 +237,22 @@ interface PanelState {
    * run's tabs and let subsequent SSE events corrupt the hydrated run.
    */
   hydrateFromRun: (run: HydratableRun) => void;
-  addSpecialistTab: (tab: Omit<SpecialistTab, "content" | "status" | "toolActivities" | "sourceUrls">) => void;
+  addSpecialistTab: (tab: Omit<SpecialistTab, "content" | "status" | "toolActivities" | "sourceUrls" | "lastAppliedWdkIdx">) => void;
   updateSpecialistTabContent: (runId: string, agentId: string, content: string) => void;
+  /**
+   * Stage 3.5a reconnect architecture: append a text delta to a specialist
+   * tab, deduped by `wdkIdx`. This is the new WDK-path text handler —
+   * replaces the legacy processor-accumulated-buffer + periodic
+   * `updateSpecialistTabContent` flush with a direct per-event append that
+   * survives reconnect-induced processor recreation without state loss.
+   *
+   * Dedup rule: apply iff `wdkIdx > tab.lastAppliedWdkIdx`. Also no-ops if
+   * the tab doesn't exist (caller should have called addSpecialistTab via
+   * agent_start first; but we don't throw — a missing tab on reconnect can
+   * happen briefly before addSpecialistTab fires, and dropping the delta is
+   * safer than assertion-failing).
+   */
+  appendSpecialistText: (runId: string, agentId: string, delta: string, wdkIdx: number) => void;
   addToolActivity: (runId: string, agentId: string, activity: ToolActivity) => void;
   addSourceUrl: (runId: string, agentId: string, source: SourceUrl) => void;
   setSpecialistTabDone: (runId: string, agentId: string) => void;
@@ -353,6 +385,11 @@ export const usePanelStore = create<PanelState>()(
             status: o.status,
             toolActivities: o.toolActivities,
             sourceUrls: o.sourceUrls,
+            // Stage 3.5a: init to 0. The existing task_status=running reset
+            // path (sse-processor.ts ~line 490) handles the cold-reconnect-
+            // with-done-specialist edge case by clearing content when replay
+            // re-opens the stream; no need to persist a server-side cursor.
+            lastAppliedWdkIdx: 0,
           }));
 
           // Sync the matching RunSummary's status so pills stop pulsing after
@@ -418,7 +455,14 @@ export const usePanelStore = create<PanelState>()(
           return {
             specialistTabs: [
               ...state.specialistTabs,
-              { ...tab, content: "", status: "running", toolActivities: [], sourceUrls: [] },
+              {
+                ...tab,
+                content: "",
+                status: "running",
+                toolActivities: [],
+                sourceUrls: [],
+                lastAppliedWdkIdx: 0,
+              },
             ],
           };
         }),
@@ -434,8 +478,30 @@ export const usePanelStore = create<PanelState>()(
             // shrink the tab — let the stream catch up naturally and then
             // surpass the DB content. Explicit resets go through
             // resetSpecialistTabForRevision which clears to "".
+            //
+            // Stage 3.5a note: this guard still protects the LEGACY
+            // handleMessage generator's flow (processor accumulates text
+            // locally and batch-writes via this action). The new WDK path
+            // goes through appendSpecialistText which uses wdkIdx-dedup
+            // instead. Two paths coexist until Stage 4 retires legacy.
             if (content.length < t.content.length) return t;
             return { ...t, content };
+          }),
+        })),
+      appendSpecialistText: (runId, agentId, delta, wdkIdx) =>
+        set((state) => ({
+          specialistTabs: state.specialistTabs.map((t) => {
+            if (t.runId !== runId || t.agentId !== agentId) return t;
+            // Idempotency guard: if this delta's position in the WDK event
+            // log is at or below what we've already applied, it's a replay
+            // — skip it. Primary reason this works: every text event carries
+            // a monotonic `_wdkIdx` stamped by wdk-runner.ts / stream/route.ts,
+            // and reconnects re-deliver past events for clients catching up.
+            // Without this guard, a reconnect that starts at index 0 on a
+            // conversation whose tab was pre-populated from DB hydrate would
+            // double-apply every delta.
+            if (wdkIdx <= t.lastAppliedWdkIdx) return t;
+            return { ...t, content: t.content + delta, lastAppliedWdkIdx: wdkIdx };
           }),
         })),
       addToolActivity: (runId, agentId, activity) =>
@@ -534,7 +600,18 @@ export const usePanelStore = create<PanelState>()(
         set((state) => ({
           specialistTabs: state.specialistTabs.map((t) =>
             t.runId === runId && t.agentId === agentId
-              ? { ...t, content: "", status: "running" as const, toolActivities: [], sourceUrls: [] }
+              ? {
+                  ...t,
+                  content: "",
+                  status: "running" as const,
+                  toolActivities: [],
+                  sourceUrls: [],
+                  // Reset the wdkIdx cursor alongside content so deltas
+                  // replayed after this reset actually re-apply — otherwise
+                  // post-reset events would be dedup'd as "already seen"
+                  // against a stale cursor.
+                  lastAppliedWdkIdx: 0,
+                }
               : t,
           ),
         })),

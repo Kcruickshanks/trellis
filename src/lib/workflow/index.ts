@@ -103,15 +103,24 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
  * Factory for the Layer 2 workflow module. Depends only on `db` — no other
  * Layer 2 modules imported (modular monolith rule).
  *
- * Stage 1 of the WDK migration adds a dual-write layer: every JSONB-mutation
- * method (appendSpecialistOutput, addToolActivity, addSourceUrl,
- * updateSpecialistContent, markSpecialistDone) fires an equivalent write to
- * the normalized tables (workflow_specialist_outputs /
- * workflow_tool_activities / workflow_source_urls). The UI still reads JSONB
- * until Stage 2; until then the normalized tables are a shadow copy we verify
- * for parity. Normalized writes are non-blocking — a failure warns but does
- * not break the primary JSONB write path (CLAUDE.md: no silent catches, but
- * don't break user-visible behavior on shadow-copy failures).
+ * Stage 3.5 broadcast reduction: the five specialist-output-mutation methods
+ * (appendSpecialistOutput, updateSpecialistContent, addToolActivity,
+ * addSourceUrl, markSpecialistDone) write ONLY to the normalized tables
+ * (workflow_specialist_outputs / workflow_tool_activities /
+ * workflow_source_urls). The legacy JSONB column `specialist_outputs` on
+ * workflow_runs is no longer written by these methods — every write to it
+ * fires a Supabase Realtime broadcast, and we saw 127 "running"-status
+ * broadcasts per run from dual-writes that add no information (normalized
+ * has been source-of-truth since Stage 2's read migration). Dropping the
+ * JSONB writes takes the per-run broadcast count from ~134 to ~15-20.
+ * The hydrateRun fallback below remains for pre-Stage-3.5 runs that still
+ * have JSONB content; new runs leave JSONB empty for these fields.
+ *
+ * State-transition writes (setBriefs, setCheckpoint(AndStatus), setTitle,
+ * setReview, setRunStatus, setTaskStatus, finalize, setFailureStatus,
+ * setInterrupted, markAwaitingGap, setWdkRunId) still write to
+ * workflow_runs — those are the UX-meaningful transitions the browser needs
+ * Realtime broadcasts for (CheckpointBar, status changes, run completion).
  */
 export function createWorkflowModule(db: Database): WorkflowModule {
   const normalized = createNormalizedWrites(db);
@@ -235,116 +244,60 @@ export function createWorkflowModule(db: Database): WorkflowModule {
     },
 
     async appendSpecialistOutput(input: AppendSpecialistOutputInput): Promise<void> {
-      // Primary: existing JSONB write. UI still reads from this until Stage 2.
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: [...(row.specialist_outputs ?? []), input.output],
-      }));
-      // Shadow: normalized-table dual-write (Stage 1 of WDK migration).
-      // Awaited so subsequent addToolActivity / addSourceUrl calls can look up
-      // the newly-created specialist_output_id. Failures log but don't throw —
-      // the primary JSONB write has already succeeded.
-      await normalized
-        .createSpecialistOutput({
-          runId: input.runId,
-          agentId: input.output.agentId,
-          agentName: input.output.agentName,
-          role: input.output.role,
-          archetype: input.output.archetype,
-          revisionIndex: 0,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.createSpecialistOutput]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only write. JSONB no longer mirrored — every
+      // workflow_runs UPDATE fires a Realtime broadcast, and this method runs
+      // 3+ times per run with no UX-meaningful delta to transmit. Stage 2's
+      // getSpecialistOutputsForRun reads from normalized; the hydrateRun
+      // fallback still covers pre-Stage-3.5 runs that have JSONB populated.
+      await normalized.createSpecialistOutput({
+        runId: input.runId,
+        agentId: input.output.agentId,
+        agentName: input.output.agentName,
+        role: input.output.role,
+        archetype: input.output.archetype,
+        revisionIndex: 0,
+      });
     },
 
     async updateSpecialistContent(input: UpdateSpecialistContentInput): Promise<void> {
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) =>
-          o.agentId === input.agentId ? { ...o, content: input.content } : o,
-        ),
-      }));
-      await normalized
-        .updateSpecialistContent({
-          runId: input.runId,
-          agentId: input.agentId,
-          content: input.content,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.updateSpecialistContent]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only. Was ~45 JSONB patches per run (80ms
+      // streaming throttle × 3 specialists).
+      await normalized.updateSpecialistContent({
+        runId: input.runId,
+        agentId: input.agentId,
+        content: input.content,
+      });
     },
 
     async addToolActivity(input: AddToolActivityInput): Promise<void> {
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) =>
-          o.agentId === input.agentId
-            ? { ...o, toolActivities: [...o.toolActivities, input.activity] }
-            : o,
-        ),
-      }));
-      await normalized
-        .appendToolActivity({
-          runId: input.runId,
-          agentId: input.agentId,
-          toolName: input.activity.toolName,
-          detail: input.activity.detail,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.appendToolActivity]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only.
+      await normalized.appendToolActivity({
+        runId: input.runId,
+        agentId: input.agentId,
+        toolName: input.activity.toolName,
+        detail: input.activity.detail,
+      });
     },
 
     async addSourceUrl(input: AddSourceUrlInput): Promise<void> {
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) => {
-          if (o.agentId !== input.agentId) return o;
-          // De-dupe by URL — same pattern as panel-store addSourceUrl
-          if (o.sourceUrls.some((s) => s.url === input.source.url)) return o;
-          return { ...o, sourceUrls: [...o.sourceUrls, input.source] };
-        }),
-      }));
-      await normalized
-        .appendSourceUrl({
-          runId: input.runId,
-          agentId: input.agentId,
-          url: input.source.url,
-          title: input.source.title,
-          toolName: input.source.toolName,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.appendSourceUrl]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only. URL dedup is handled by the
+      // UNIQUE(specialist_output_id, url) constraint on workflow_source_urls
+      // (via onConflict:ignoreDuplicates in normalized.appendSourceUrl).
+      await normalized.appendSourceUrl({
+        runId: input.runId,
+        agentId: input.agentId,
+        url: input.source.url,
+        title: input.source.title,
+        toolName: input.source.toolName,
+      });
     },
 
     async markSpecialistDone(input: MarkSpecialistDoneInput): Promise<void> {
-      const now = new Date().toISOString();
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) =>
-          o.agentId === input.agentId
-            ? { ...o, status: "done" as const, endedAt: now }
-            : o,
-        ),
-      }));
-      await normalized
-        .markSpecialistDone({ runId: input.runId, agentId: input.agentId })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.markSpecialistDone]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only.
+      await normalized.markSpecialistDone({
+        runId: input.runId,
+        agentId: input.agentId,
+      });
     },
 
     async setReview(input: SetReviewInput): Promise<void> {

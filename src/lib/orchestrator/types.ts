@@ -141,8 +141,19 @@ export type OrchestratorEvent =
    * to client-generated uuids.
    */
   | { type: "agent_start"; agent: string; role: string; agentId?: string; runId?: string; messageId?: string }
-  | { type: "text"; content: string; runId?: string; messageId?: string }
-  | { type: "agent_done"; agent: string; runId?: string; messageId?: string }
+  /**
+   * Stage 3.5a reconnect architecture: text events for specialists carry
+   * `agentId` (the specialist's id — routes to the correct workspace tab
+   * on the client). Team-lead / assistant text events carry `messageId`
+   * (the chat bubble id — routes to the right bubble for dedup across
+   * reconnects). The WDK orchestrator (src/lib/orchestrator/workflow-steps.ts)
+   * always populates one of the two. The legacy `handleMessage` generator
+   * may emit events with neither — the client processor falls back to its
+   * closure state for those (same brittle behavior as before Stage 3.5a,
+   * but legacy retires in Stage 4 so we tolerate it).
+   */
+  | { type: "text"; content: string; runId?: string; agentId?: string; messageId?: string }
+  | { type: "agent_done"; agent: string; runId?: string; agentId?: string; messageId?: string }
   | { type: "done" }
   | { type: "error"; content: string }
   /**
@@ -164,7 +175,30 @@ export type OrchestratorEvent =
   | { type: "workspace_close" }
   | { type: "memory_saved"; content: string; memoryType: string }
   | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string }
-  | { type: "tool_activity"; toolName: string; detail?: string; runId?: string }
+  /**
+   * Stage 3.5a per-tool-call lifecycle: the WDK orchestrator emits a
+   * `tool_activity` event twice per tool call — once with status='running'
+   * when the call starts, once with status='done' (or 'failed') + completedAt
+   * + resultPreview when it finishes. `toolActivityId` is the DB id of the
+   * workflow_tool_activities row (returned by appendToolActivity); the
+   * client's panel-store upsert-keys on it so the start/done pair lands on
+   * the same activity row rather than creating duplicates.
+   *
+   * The legacy `handleMessage` generator still emits the old single-event
+   * shape (no toolActivityId/status/completedAt); the client falls back to
+   * append-only behavior when status is absent. Safe forward-compat.
+   */
+  | {
+      type: "tool_activity";
+      toolName: string;
+      detail?: string;
+      runId?: string;
+      agentId?: string;
+      toolActivityId?: string;
+      status?: "running" | "done" | "failed";
+      completedAt?: string;
+      resultPreview?: string;
+    }
   | { type: "agent_text"; agent: string; content: string; runId?: string }
   /**
    * Code-level capability gap detection — emitted after a response when the router

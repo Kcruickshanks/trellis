@@ -150,6 +150,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         let currentStartIndex = startIndex;
         let chainAttempts = 0;
         let fatalError: unknown = null;
+        // Hoisted so the finally block can read it after the while-loop's
+        // `processor` goes out of scope. True if ANY reconnect in the chain
+        // observed a terminal sentinel (done / checkpoint / run_failed). That
+        // fact is load-bearing for the isLoading-clear decision below.
+        let observedTerminal = false;
 
         try {
           while (!cancelled && chainAttempts < MAX_CHAIN_RECONNECTS) {
@@ -201,6 +206,10 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
 
             processor.cleanupAtStreamEnd();
 
+            if (processor.getSawTerminal()) {
+              observedTerminal = true;
+            }
+
             if (cancelled || processor.getSawTerminal()) {
               // Either the user navigated away or we hit a sentinel — stop
               // chaining.
@@ -237,6 +246,27 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         } catch (err) {
           fatalError = err;
         } finally {
+          // Stage 3.5a-post-fix: isLoading lifecycle must survive the
+          // cancel-cascade pattern where multiple Realtime events at end of
+          // run open overlapping reconnects that cancel each other. The
+          // previous guard (`if (!cancelled)` around setIsLoading(false))
+          // meant a cancelled reconnect never cleared isLoading — and if the
+          // LAST reconnect in the chain happened to also be cancelled by a
+          // trailing Realtime event, isLoading stayed true forever and the
+          // message input stayed disabled until page refresh.
+          //
+          // Split responsibility: `!cancelled` still gates the user-facing
+          // side effects (toast, waiting-message cleanup) because those
+          // belong to THIS reconnect's UX. But isLoading is a shared,
+          // stream-state flag — if this reader saw the server's terminal
+          // sentinel, the run is genuinely done, and isLoading must clear
+          // regardless of whether a concurrent reconnect also raced in.
+          //
+          // When this reader was merely cancelled (no terminal seen), the
+          // replacement reconnect has already called setIsLoading(true) at
+          // its own start, so clearing here briefly then having the new one
+          // re-set is safe (React batches) and occasionally preferable
+          // (guarantees eventual clearance if the replacement fails).
           if (!cancelled) {
             if (fatalError) {
               console.warn(
@@ -250,6 +280,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             if (waitingMsgId) {
               setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
             }
+          }
+          // Ground truth: if we saw a terminal sentinel, the run is done.
+          // Clear isLoading unconditionally. Otherwise only clear when not
+          // cancelled (leave the follow-up reconnect's own finally to do it).
+          if (observedTerminal || !cancelled) {
             setIsLoading(false);
           }
         }

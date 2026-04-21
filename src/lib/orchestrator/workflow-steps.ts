@@ -919,7 +919,15 @@ export async function dispatchSpecialistStep(
       if (chunk.type === "text") {
         fullContent += chunk.content;
         hasYieldedText = true;
-        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+        // Stage 3.5a: agentId on the wire — lets the client's stateless
+        // dispatcher route text to the right workspace tab even when a
+        // reconnect creates a fresh processor that hasn't seen agent_start.
+        await emitToStream({
+          type: "text",
+          content: chunk.content,
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
       } else if (chunk.type === "truncated") {
         wasTruncated = true;
       } else if (chunk.type === "usage") {
@@ -933,6 +941,7 @@ export async function dispatchSpecialistStep(
           toolName: chunk.toolName,
           detail: "searching...",
           runId: input.trellisRunId,
+          agentId: agent.id,
         });
         await workflowModule
           .addToolActivity({
@@ -950,6 +959,7 @@ export async function dispatchSpecialistStep(
           toolName: chunk.name,
           detail: "executing...",
           runId: input.trellisRunId,
+          agentId: agent.id,
         });
         await workflowModule
           .addToolActivity({
@@ -967,6 +977,7 @@ export async function dispatchSpecialistStep(
           title: chunk.title,
           toolName: chunk.toolName,
           runId: input.trellisRunId,
+          agentId: agent.id,
         });
         await workflowModule
           .addSourceUrl({
@@ -1018,7 +1029,15 @@ export async function dispatchSpecialistStep(
         console.warn("[wdk.dispatchSpecialist] updateLastAgent:", err instanceof Error ? err.message : err),
       );
 
-    await emitToStream({ type: "agent_done", agent: agent.name, runId: input.trellisRunId });
+    // Stage 3.5a: agentId on agent_done — so the client's stateless dispatcher
+    // can transition the correct workspace tab to "done" on reconnect even
+    // when the prior agent_start isn't in the replay window.
+    await emitToStream({
+      type: "agent_done",
+      agent: agent.name,
+      runId: input.trellisRunId,
+      agentId: agent.id,
+    });
     await emitToStream({
       type: "task_status",
       agentId: agent.id,
@@ -1189,7 +1208,12 @@ export async function rerunSpecialistStep(
       if (chunk.type === "text") {
         fullContent += chunk.content;
         hasYieldedText = true;
-        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+        await emitToStream({
+          type: "text",
+          content: chunk.content,
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
       } else if (chunk.type === "truncated") {
         wasTruncated = true;
       } else if (chunk.type === "usage") {
@@ -1202,6 +1226,7 @@ export async function rerunSpecialistStep(
           toolName: chunk.toolName,
           detail: "searching...",
           runId: input.trellisRunId,
+          agentId: agent.id,
         });
         await workflowModule
           .addToolActivity({
@@ -1219,6 +1244,7 @@ export async function rerunSpecialistStep(
           toolName: chunk.name,
           detail: "executing...",
           runId: input.trellisRunId,
+          agentId: agent.id,
         });
         await workflowModule
           .addToolActivity({
@@ -1236,6 +1262,7 @@ export async function rerunSpecialistStep(
           title: chunk.title,
           toolName: chunk.toolName,
           runId: input.trellisRunId,
+          agentId: agent.id,
         });
         await workflowModule
           .addSourceUrl({
@@ -1273,7 +1300,12 @@ export async function rerunSpecialistStep(
     // dispatch. Also avoids colliding with the partial UNIQUE index on
     // (conversation_id, workflow_run_id, agent_id, role).
 
-    await emitToStream({ type: "agent_done", agent: agent.name, runId: input.trellisRunId });
+    await emitToStream({
+      type: "agent_done",
+      agent: agent.name,
+      runId: input.trellisRunId,
+      agentId: agent.id,
+    });
     await emitToStream({
       type: "task_status",
       agentId: agent.id,
@@ -1373,14 +1405,33 @@ export async function emitKickoffStep(
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   const leadName = teamLead?.name ?? "Trellis";
 
+  // Stage 3.5a: stable messageId so if the kickoff's agent_start/text/agent_done
+  // replay during a reconnect (e.g., fresh mount opening a reconnect from
+  // index 0), the client dedups onto the same chat bubble instead of creating
+  // a duplicate. Same pattern as synthesizeStep / streamDirectAnswerStep
+  // (Commit 9f985e1 extended dedup to team-lead summaries; this extends it
+  // to the kickoff bubble for symmetry).
+  const messageId = `kickoff:${input.trellisRunId}`;
+
   await emitToStream({
     type: "agent_start",
     agent: leadName,
     role: "Team Lead",
     runId: input.trellisRunId,
+    messageId,
   });
-  await emitToStream({ type: "text", content: kickoffMessage, runId: input.trellisRunId });
-  await emitToStream({ type: "agent_done", agent: leadName, runId: input.trellisRunId });
+  await emitToStream({
+    type: "text",
+    content: kickoffMessage,
+    runId: input.trellisRunId,
+    messageId,
+  });
+  await emitToStream({
+    type: "agent_done",
+    agent: leadName,
+    runId: input.trellisRunId,
+    messageId,
+  });
 
   await conversationModule
     .addMessage(input.conversationId, {
@@ -1702,14 +1753,29 @@ export async function handleFailureStep(
     ? `Something went wrong ${phaseBlurb}. ${preservedBlurb} I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`
     : `Something went wrong ${phaseBlurb}. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`;
 
+  // Stage 3.5a: stable messageId for dedup on reconnect replay (same pattern
+  // as emitKickoffStep / synthesizeStep / streamDirectAnswerStep).
+  const messageId = `failure:${input.trellisRunId}`;
+
   await emitToStream({
     type: "agent_start",
     agent: leadName,
     role: "Team Lead",
     runId: input.trellisRunId,
+    messageId,
   });
-  await emitToStream({ type: "text", content: body, runId: input.trellisRunId });
-  await emitToStream({ type: "agent_done", agent: leadName, runId: input.trellisRunId });
+  await emitToStream({
+    type: "text",
+    content: body,
+    runId: input.trellisRunId,
+    messageId,
+  });
+  await emitToStream({
+    type: "agent_done",
+    agent: leadName,
+    runId: input.trellisRunId,
+    messageId,
+  });
 
   await conversationModule
     .addMessage(input.conversationId, {

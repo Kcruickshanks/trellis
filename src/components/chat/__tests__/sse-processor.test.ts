@@ -357,6 +357,97 @@ describe("sse-processor — Stage 3.5a stateless specialist routing", () => {
     expect(morgan.content).toBe("Morgan 1.");
   });
 
+  it("cold-reconnect of a done specialist: task_status=running reset + deltas rebuild correctly", async () => {
+    // Scenario D from the plan's audit: user opens a still-running
+    // conversation in a fresh browser (no sessionStorage cursor). DB hydrate
+    // populates the tab with persisted content + status='done' for specialist
+    // A. Reconnect starts at startIndex=0 and replays the full event log.
+    //
+    // The MECHANISM that prevents content-doubling in this case: the
+    // task_status=running event for agent A, when replayed, hits the
+    // existing 'done' tab and fires resetSpecialistTabForRevision — clearing
+    // both content and lastAppliedWdkIdx. Subsequent text deltas apply to
+    // a clean tab.
+    //
+    // This test pins the mechanism: without it, Scenario D would produce
+    // doubled content on cold-open-while-running.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Hydrate state: DB shows specialist A as done with 5KB of content.
+    usePanelStore.setState({
+      specialistTabs: [
+        {
+          runId: "run-cold",
+          agentId: "agent-a",
+          agentName: "Maya",
+          role: "Researcher",
+          content: "Full 5KB-worth of hydrated content from prior stream",
+          status: "done",
+          toolActivities: [],
+          sourceUrls: [],
+          lastAppliedWdkIdx: 0,
+        },
+      ],
+      taskStatuses: { "agent-a": "done" },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-cold",
+      activeSpecialistTab: "agent-a",
+      checkpoint: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-cold" }));
+
+    // Replay from 0: task_status=running fires and resets the existing done tab.
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-a",
+      agentName: "Maya",
+      status: "running",
+      runId: "run-cold",
+      _wdkIdx: 2,
+    });
+    // After reset, tab should be empty
+    let tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("");
+    expect(tab.status).toBe("running");
+    expect(tab.lastAppliedWdkIdx).toBe(0);
+
+    // agent_start (idempotent, tab already exists)
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Maya",
+      role: "Researcher",
+      agentId: "agent-a",
+      runId: "run-cold",
+      _wdkIdx: 3,
+    });
+
+    // Replay text deltas — they apply to clean tab
+    proc.processEvent({
+      type: "text",
+      content: "Rebuild ",
+      runId: "run-cold",
+      agentId: "agent-a",
+      _wdkIdx: 4,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "from stream",
+      runId: "run-cold",
+      agentId: "agent-a",
+      _wdkIdx: 5,
+    });
+
+    tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("Rebuild from stream");
+    expect(tab.lastAppliedWdkIdx).toBe(5);
+  });
+
   it("legacy text events without agentId still flow via closure (fallback preserved)", async () => {
     // Legacy handleMessage generator emits text events with no agentId.
     // They must continue to work via the closure-buffer + flushTimer path

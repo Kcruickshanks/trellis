@@ -315,21 +315,44 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           startFlushing();
         } else {
           currentSpecialistAgentId = null;
-          const newId = uuid();
+          // Stable-id dedup (commit 3): synthesizeStep /
+          // streamDirectAnswerStep / handleGapBlockStep now stamp a
+          // stable `messageId` (e.g., "synthesis:<runId>") on
+          // team-lead/assistant agent_start events. When the same event
+          // is delivered twice — typically due to overlap between an
+          // in-flight initial reconnect and a new Realtime-triggered
+          // reconnect during a WDK hook resume — the second agent_start
+          // finds the bubble already present and reuses it instead of
+          // creating a duplicate. Legacy events without messageId fall
+          // back to the original per-stream uuid.
+          const messageId =
+            typeof json.messageId === "string" && json.messageId.length > 0
+              ? json.messageId
+              : null;
+          const newId = messageId ?? uuid();
           currentAgentId = newId;
           accumulated = "";
-          deps.setMessages((prev) => [
-            ...prev,
-            {
-              id: newId,
-              role: "assistant",
-              content: "",
-              agent: json.agent as string,
-              agentRole: json.role as string,
-              collapsed: false,
-              isStreaming: true,
-            },
-          ]);
+          deps.setMessages((prev) => {
+            if (messageId && prev.some((m) => m.id === messageId)) {
+              // Bubble already created by an earlier/concurrent stream.
+              // Keep it as-is — text events from this stream will flush
+              // onto the same id and produce the same (idempotent)
+              // content, no visible duplicate.
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                id: newId,
+                role: "assistant",
+                content: "",
+                agent: json.agent as string,
+                agentRole: json.role as string,
+                collapsed: false,
+                isStreaming: true,
+              },
+            ];
+          });
           startFlushing();
         }
       } else if (json.type === "agent_done") {

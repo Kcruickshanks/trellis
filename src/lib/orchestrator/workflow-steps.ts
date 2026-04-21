@@ -620,13 +620,18 @@ export async function handleGapBlockStep(
   const archetypeLabel = archetype.charAt(0).toUpperCase() + archetype.slice(1);
   const body = `To do this well I need a ${archetypeLabel} on the team. Once you add one, I'll pick this task up automatically — you won't have to ask again.`;
 
+  // Stable bubble-dedup key — matches synthesizeStep / streamDirectAnswerStep
+  // scheme so event replays don't double up the gap-block team-lead bubble.
+  const messageId = `gap:${input.trellisRunId}`;
+
   await emitToStream({
     type: "agent_start",
     agent: leadName,
     role: "Team Lead",
     runId: input.trellisRunId,
+    messageId,
   });
-  await emitToStream({ type: "text", content: body, runId: input.trellisRunId });
+  await emitToStream({ type: "text", content: body, runId: input.trellisRunId, messageId });
 
   await conversationModule
     .addMessage(input.conversationId, {
@@ -638,7 +643,7 @@ export async function handleGapBlockStep(
       console.warn("[wdk.handleGapBlock] addMessage failed:", err instanceof Error ? err.message : err),
     );
 
-  await emitToStream({ type: "agent_done", agent: leadName, runId: input.trellisRunId });
+  await emitToStream({ type: "agent_done", agent: leadName, runId: input.trellisRunId, messageId });
   await emitToStream({
     type: "gap_suggestion",
     archetype,
@@ -690,6 +695,11 @@ export async function streamDirectAnswerStep(
   let fullContent = "";
   let wasTruncated = false;
 
+  // Stable bubble-dedup key — matches synthesizeStep's scheme. One
+  // direct-answer team-lead message per run, so `direct:<runId>` is the
+  // right stable id for any replay of these events.
+  const messageId = `direct:${input.trellisRunId}`;
+
   try {
     await emitToStream({ type: "workspace_close" });
     await emitToStream({
@@ -697,6 +707,7 @@ export async function streamDirectAnswerStep(
       agent: teamLead.name,
       role: "Team Lead",
       runId: input.trellisRunId,
+      messageId,
     });
 
     for await (const chunk of agentExecution.streamAgent(
@@ -709,7 +720,7 @@ export async function streamDirectAnswerStep(
       if (chunk.type === "text") {
         fullContent += chunk.content;
         hasYieldedText = true;
-        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId, messageId });
       } else if (chunk.type === "truncated") {
         wasTruncated = true;
       } else if (chunk.type === "usage") {
@@ -732,7 +743,7 @@ export async function streamDirectAnswerStep(
         console.warn("[wdk.streamDirectAnswer] addMessage failed:", err instanceof Error ? err.message : err),
       );
 
-    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId });
+    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId, messageId });
 
     if (stepInputTokens > 0 || stepOutputTokens > 0) {
       sessionModule
@@ -1546,12 +1557,21 @@ export async function synthesizeStep(
   let fullContent = "";
   let wasTruncated = false;
 
+  // Stable bubble-dedup key. Synthesis emits one team-lead message per run,
+  // so `synthesis:<runId>` uniquely identifies its bubble client-side. If the
+  // WDK event log replays these events (mid-run reconnect after a hook resume,
+  // a second stream started by Realtime trigger, or a retry of this step),
+  // the client sees the same messageId and updates the existing bubble in
+  // place instead of creating a duplicate.
+  const messageId = `synthesis:${input.trellisRunId}`;
+
   try {
     await emitToStream({
       type: "agent_start",
       agent: teamLead.name,
       role: "Team Lead",
       runId: input.trellisRunId,
+      messageId,
     });
 
     for await (const chunk of agentExecution.streamAgent(
@@ -1564,7 +1584,7 @@ export async function synthesizeStep(
       if (chunk.type === "text") {
         fullContent += chunk.content;
         hasYieldedText = true;
-        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId });
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId, messageId });
       } else if (chunk.type === "truncated") {
         wasTruncated = true;
       } else if (chunk.type === "usage") {
@@ -1587,7 +1607,7 @@ export async function synthesizeStep(
         console.warn("[wdk.synthesize] addMessage:", err instanceof Error ? err.message : err),
       );
 
-    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId });
+    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId, messageId });
 
     if (stepInputTokens > 0 || stepOutputTokens > 0) {
       sessionModule

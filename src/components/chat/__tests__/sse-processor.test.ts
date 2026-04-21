@@ -99,3 +99,95 @@ describe("sse-processor — getSawTerminal", () => {
     expect(proc.getSawTerminal()).toBe(true);
   });
 });
+
+describe("sse-processor — agent_start messageId dedup", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  // The dedup reducer is what matters; we pin it by capturing the reducer
+  // function setMessages is called with and running it against a simulated
+  // prior state. That tests the actual dedup logic without needing a React
+  // render tree.
+  function runReducer<T>(
+    setMessages: (updater: (prev: T[]) => T[]) => void,
+    priorMessages: T[],
+  ): T[] {
+    const calls = (setMessages as unknown as { mock: { calls: Array<[(prev: T[]) => T[]]> } }).mock
+      .calls;
+    const lastUpdater = calls[calls.length - 1]?.[0];
+    if (typeof lastUpdater !== "function") {
+      throw new Error("setMessages was not called with a reducer function");
+    }
+    return lastUpdater(priorMessages);
+  }
+
+  it("creates a new bubble on first agent_start with messageId", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Sam",
+      role: "Team Lead",
+      runId: "run-test",
+      messageId: "synthesis:run-test",
+      _wdkIdx: 0,
+    });
+
+    const next = runReducer<{ id: string; role: string }>(setMessages, []);
+    expect(next).toHaveLength(1);
+    expect(next[0].id).toBe("synthesis:run-test");
+  });
+
+  it("does NOT add a duplicate bubble when agent_start replays with the same messageId", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    const existing = [
+      {
+        id: "synthesis:run-test",
+        role: "assistant" as const,
+        content: "already streamed content",
+        agent: "Sam",
+        agentRole: "Team Lead",
+        isStreaming: false,
+      },
+    ];
+
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Sam",
+      role: "Team Lead",
+      runId: "run-test",
+      messageId: "synthesis:run-test",
+      _wdkIdx: 0,
+    });
+
+    // The reducer should leave the existing messages unchanged — no duplicate
+    // bubble appended.
+    const next = runReducer(setMessages, existing);
+    expect(next).toEqual(existing);
+    expect(next).toHaveLength(1);
+  });
+
+  it("falls back to a per-stream uuid when messageId is absent (legacy events)", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Sam",
+      role: "Team Lead",
+      runId: "run-test",
+      _wdkIdx: 0,
+      // messageId intentionally absent
+    });
+
+    const next = runReducer<{ id: string }>(setMessages, []);
+    expect(next).toHaveLength(1);
+    // Legacy uuid is non-deterministic; just confirm it's NOT a stable key.
+    expect(next[0].id).not.toBe("synthesis:run-test");
+    expect(next[0].id).toMatch(/^[0-9a-f-]+$/i);
+  });
+});

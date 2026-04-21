@@ -131,9 +131,18 @@ export interface DecompositionResult {
 /** Events yielded by the orchestrator for streaming */
 export type OrchestratorEvent =
   | { type: "status"; content: string; agent?: string }
-  | { type: "agent_start"; agent: string; role: string; agentId?: string; runId?: string }
-  | { type: "text"; content: string; runId?: string }
-  | { type: "agent_done"; agent: string; runId?: string }
+  /**
+   * agent_start / agent_done carry an optional `messageId` — the DB id of the
+   * chat-visible assistant message this bubble represents (from
+   * conversationModule.addMessage). Clients key message bubbles on this id
+   * when present so a reconnect-replay (e.g., after a WDK hook resume brings
+   * a new invocation's event log into view) doesn't create a duplicate bubble
+   * for the same persisted message. Legacy events without messageId fall back
+   * to client-generated uuids.
+   */
+  | { type: "agent_start"; agent: string; role: string; agentId?: string; runId?: string; messageId?: string }
+  | { type: "text"; content: string; runId?: string; messageId?: string }
+  | { type: "agent_done"; agent: string; runId?: string; messageId?: string }
   | { type: "done" }
   | { type: "error"; content: string }
   /**

@@ -275,6 +275,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
   context: RunContext;
   effectiveMessage: string;
   fromResume: boolean;
+  isFirstDispatch: boolean;
 }> {
   "use step";
 
@@ -407,15 +408,14 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
     priorRunOutputs,
   };
 
-  // Set the conversation title on the first message. Mirrors the legacy
-  // orchestrator's behavior (`orchestrator/index.ts:628`) which this
-  // workflow replaces — without this the WDK-path conversations show the
-  // "New conversation" fallback in the sidebar forever. Gated on
-  // storedMessages being empty so we don't overwrite a previously-set
-  // title when the user follows up in an existing conversation. Resume
-  // runs skip it (fromResume branch reuses an earlier conversation).
+  // Set a provisional conversation title on the first message so the sidebar
+  // doesn't show "New conversation" while the Haiku decision is still
+  // streaming. persistBriefsStep will overwrite this with the
+  // Haiku-generated title a moment later (see isFirstDispatch below).
   // Fire-and-forget — a failure here shouldn't block routing.
-  if (!fromResume && storedMessages.length === 0 && effectiveMessage.trim().length > 0) {
+  const isFirstDispatch =
+    !fromResume && storedMessages.length === 0 && effectiveMessage.trim().length > 0;
+  if (isFirstDispatch) {
     const title =
       effectiveMessage.length > 50 ? effectiveMessage.slice(0, 47) + "..." : effectiveMessage;
     conversationModule
@@ -428,7 +428,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
       );
   }
 
-  return { context, effectiveMessage, fromResume };
+  return { context, effectiveMessage, fromResume, isFirstDispatch };
 }
 
 /**
@@ -547,10 +547,12 @@ export async function decideRoute(
  */
 export async function persistBriefsStep(
   trellisRunId: string,
+  conversationId: string,
   briefs: TaskBrief[],
   kickoffMessage: string,
   title: string | undefined,
   agentMeta: Record<string, { archetype?: string; role?: string }>,
+  isFirstDispatch: boolean,
 ): Promise<void> {
   "use step";
 
@@ -565,6 +567,26 @@ export async function persistBriefsStep(
       .catch((err) =>
         console.warn("[wdk.persistBriefs]", err instanceof Error ? err.message : err),
       );
+    // Conversation title: overwrite the provisional truncated-message title
+    // loadRunContext wrote with the Haiku-generated one. Only on first
+    // dispatch — follow-up messages in an existing conversation keep the
+    // original title so the sidebar entry stays stable as the user chains
+    // requests ("research X" then "write a blog post on it" → sidebar still
+    // reads "research X", not "blog post from research"). Resume/retry runs
+    // skip this (isFirstDispatch is false for both — resume is after gap
+    // fill, retry is a rerun of a failed run that already had a title).
+    // Fire-and-forget mirrors the legacy orchestrator path
+    // (src/lib/orchestrator/index.ts) which this step replaces.
+    if (isFirstDispatch) {
+      conversationModule
+        .updateTitle(conversationId, title)
+        .catch((err) =>
+          console.warn(
+            "[wdk.persistBriefs] updateTitle failed:",
+            err instanceof Error ? err.message : err,
+          ),
+        );
+    }
   }
 
   await emitToStream({

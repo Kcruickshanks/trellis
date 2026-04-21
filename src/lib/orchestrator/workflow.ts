@@ -77,7 +77,7 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
   const completedAgentIds: string[] = [];
 
   try {
-    const { context, effectiveMessage } = await loadRunContext(input);
+    const { context, effectiveMessage, isFirstDispatch } = await loadRunContext(input);
 
     currentPhase = "decideRoute";
     const plan = await decideRoute(input, effectiveMessage, context);
@@ -116,7 +116,15 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
     }
 
     currentPhase = "persistBriefs";
-    await persistBriefsStep(input.trellisRunId, briefs, kickoffMessage, title, agentMeta);
+    await persistBriefsStep(
+      input.trellisRunId,
+      input.conversationId,
+      briefs,
+      kickoffMessage,
+      title,
+      agentMeta,
+      isFirstDispatch,
+    );
 
     // Open the workspace panel before anything streams so the task cards the
     // user just saw in the decomposition event materialize inside the panel

@@ -424,9 +424,19 @@ export const usePanelStore = create<PanelState>()(
         }),
       updateSpecialistTabContent: (runId, agentId, content) =>
         set((state) => ({
-          specialistTabs: state.specialistTabs.map((t) =>
-            t.runId === runId && t.agentId === agentId ? { ...t, content } : t,
-          ),
+          specialistTabs: state.specialistTabs.map((t) => {
+            if (t.runId !== runId || t.agentId !== agentId) return t;
+            // Monotonic content guard: flushed stream content should only
+            // grow. If a replay's accumulated buffer temporarily falls
+            // short of the hydrated-from-DB content (e.g., soft-refresh
+            // opens a reconnect that starts from index 0 and is mid-way
+            // through catching up to what the DB already has), don't
+            // shrink the tab — let the stream catch up naturally and then
+            // surpass the DB content. Explicit resets go through
+            // resetSpecialistTabForRevision which clears to "".
+            if (content.length < t.content.length) return t;
+            return { ...t, content };
+          }),
         })),
       addToolActivity: (runId, agentId, activity) =>
         set((state) => ({

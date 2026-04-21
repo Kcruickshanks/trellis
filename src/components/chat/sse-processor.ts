@@ -480,7 +480,17 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
         usePanelStore.getState().setTaskStatus(statusAgentId, statusVal);
         if (statusVal === "running" && currentRunId) {
           const tabs = usePanelStore.getState().specialistTabs;
-          if (tabs.some((t) => t.runId === currentRunId && t.agentId === statusAgentId)) {
+          const existing = tabs.find(
+            (t) => t.runId === currentRunId && t.agentId === statusAgentId,
+          );
+          // Reset ONLY on a genuine revision transition: the tab already
+          // exists AND is currently 'done'. Reset on an already-running tab
+          // would wipe content hydrated from the DB on page refresh — the
+          // replayed task_status=running event from the original dispatch
+          // (not a revision) should be a no-op since the tab is already
+          // running. This bug left workspace tabs stuck on the empty
+          // "Working..." placeholder after a soft-refresh mid-stream.
+          if (existing && existing.status === "done") {
             usePanelStore.getState().resetSpecialistTabForRevision(currentRunId, statusAgentId);
           }
           usePanelStore.getState().clearCheckpoint();

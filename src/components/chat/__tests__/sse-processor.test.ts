@@ -191,3 +191,220 @@ describe("sse-processor — agent_start messageId dedup", () => {
     expect(next[0].id).toMatch(/^[0-9a-f-]+$/i);
   });
 });
+
+describe("sse-processor — Stage 3.5a stateless specialist routing", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    // The processor dispatches to the real panel store via
+    // usePanelStore.getState(). Reset it between tests so prior tabs don't
+    // leak across. Dynamic import so the store is only loaded once per
+    // suite (avoids the persist-middleware init cost).
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.setState({
+      specialistTabs: [],
+      taskStatuses: {},
+      activeSpecialistTab: null,
+      activeRunId: null,
+      briefs: [],
+      runHistory: [],
+      checkpoint: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: false,
+      panelTab: "tasks",
+    });
+  });
+
+  it("routes text events to the correct tab via event.agentId when agent_start was NOT replayed (HAR scenario)", async () => {
+    // This is the primary bug fix: a continuity reconnect creates a fresh
+    // processor. agent_start for the specialist is pre-startIndex and isn't
+    // replayed. Subsequent text events MUST still land in the right tab,
+    // using event.agentId + event._wdkIdx to route without closure state.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Simulate a DB-hydrated tab (mount-reconnect path): tab exists with
+    // partial content from the prior stream, processor has no closure
+    // state from agent_start (that event is before startIndex).
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "agent-maya",
+      agentName: "Maya",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    // Reconnect starts at wdkIdx=257 — no agent_start replayed. Text events
+    // arrive with explicit agentId (post-Commit 2 server emit).
+    proc.processEvent({
+      type: "text",
+      content: "End of Maya's content.",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 257,
+    });
+    proc.processEvent({
+      type: "source_url",
+      url: "https://example.com/source-a",
+      title: "Source A",
+      toolName: "web_search",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 270,
+    });
+    proc.processEvent({
+      type: "agent_done",
+      agent: "Maya",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 334,
+    });
+
+    const tabs = usePanelStore.getState().specialistTabs;
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0].content).toBe("End of Maya's content.");
+    expect(tabs[0].lastAppliedWdkIdx).toBe(257);
+    expect(tabs[0].sourceUrls).toEqual([
+      { url: "https://example.com/source-a", title: "Source A", toolName: "web_search" },
+    ]);
+    expect(tabs[0].status).toBe("done");
+  });
+
+  it("dedups text deltas across overlapping reconnect streams via wdkIdx", async () => {
+    // Scenario: chain-reconnect races a Realtime-triggered reconnect.
+    // Briefly, two readers deliver the same events. wdkIdx dedup prevents
+    // double-application.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "agent-maya",
+      agentName: "Maya",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+    proc.processEvent({
+      type: "text",
+      content: "First chunk. ",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 100,
+    });
+    // Duplicate delivery from second reader
+    proc.processEvent({
+      type: "text",
+      content: "First chunk. ",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 100,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "Second chunk.",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 101,
+    });
+
+    expect(usePanelStore.getState().specialistTabs[0].content).toBe("First chunk. Second chunk.");
+  });
+
+  it("routes concurrent-specialist text to correct tabs via explicit agentId (Stage 3.5 parallel-ready)", async () => {
+    // When Stage 3.5 ships parallel dispatch, two specialists' text events
+    // will interleave on the wire. Each must land in its own tab, without
+    // the processor needing to track "current specialist."
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "riley",
+      agentName: "Riley",
+      role: "Researcher",
+    });
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "morgan",
+      agentName: "Morgan",
+      role: "Writer",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+    proc.processEvent({
+      type: "text",
+      content: "Riley 1.",
+      runId: "run-test",
+      agentId: "riley",
+      _wdkIdx: 10,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "Morgan 1.",
+      runId: "run-test",
+      agentId: "morgan",
+      _wdkIdx: 11,
+    });
+    proc.processEvent({
+      type: "text",
+      content: " Riley 2.",
+      runId: "run-test",
+      agentId: "riley",
+      _wdkIdx: 12,
+    });
+
+    const tabs = usePanelStore.getState().specialistTabs;
+    const riley = tabs.find((t) => t.agentId === "riley")!;
+    const morgan = tabs.find((t) => t.agentId === "morgan")!;
+    expect(riley.content).toBe("Riley 1. Riley 2.");
+    expect(morgan.content).toBe("Morgan 1.");
+  });
+
+  it("legacy text events without agentId still flow via closure (fallback preserved)", async () => {
+    // Legacy handleMessage generator emits text events with no agentId.
+    // They must continue to work via the closure-buffer + flushTimer path
+    // until Stage 4 retires legacy.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "legacy-agent",
+      agentName: "Legacy",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+    // Legacy pattern: agent_start carries agentId (seeds currentSpecialistAgentId),
+    // text events do NOT — they flow through closure buffer.
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Legacy",
+      role: "Researcher",
+      agentId: "legacy-agent",
+      runId: "run-test",
+      _wdkIdx: 0,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "Legacy content",
+      runId: "run-test",
+      _wdkIdx: 1,
+      // no agentId — legacy shape
+    });
+
+    // Legacy flushes on an 80ms timer; the tab should stay empty for now.
+    // We verify routing WAS via closure (not appendSpecialistText) by
+    // checking lastAppliedWdkIdx is still 0 — appendSpecialistText would
+    // have advanced it.
+    const tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.lastAppliedWdkIdx).toBe(0);
+    // The flush timer will eventually write via updateSpecialistTabContent.
+    // We can force a flush by firing agent_done (which triggers stopFlushing).
+    proc.processEvent({
+      type: "agent_done",
+      agent: "Legacy",
+      runId: "run-test",
+      // no agentId — legacy shape; uses closure state to close the tab
+      _wdkIdx: 2,
+    });
+    const tabAfter = usePanelStore.getState().specialistTabs[0];
+    expect(tabAfter.content).toBe("Legacy content");
+    expect(tabAfter.status).toBe("done");
+  });
+});

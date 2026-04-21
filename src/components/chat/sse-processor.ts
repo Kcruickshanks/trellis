@@ -251,8 +251,11 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           ];
         });
         const toolRunId = (json.runId as string | undefined) ?? currentRunId;
-        if (currentSpecialistAgentId && toolRunId) {
-          usePanelStore.getState().addToolActivity(toolRunId, currentSpecialistAgentId, {
+        // Stage 3.5a: prefer event.agentId (WDK path) for stateless routing
+        // across reconnect; fall back to closure state (legacy path).
+        const toolAgentId = (json.agentId as string | undefined) ?? currentSpecialistAgentId;
+        if (toolAgentId && toolRunId) {
+          usePanelStore.getState().addToolActivity(toolRunId, toolAgentId, {
             toolName: json.toolName as string,
             detail: json.detail as string | undefined,
           });
@@ -361,7 +364,27 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           currentAgentId = null;
         }
         const doneRunId = (json.runId as string | undefined) ?? currentRunId;
-        if (currentSpecialistAgentId && doneRunId) {
+        // Stage 3.5a: if event.agentId is present (WDK path), close that
+        // specialist's tab directly — no dependency on processor closure
+        // state, so a reconnect that skipped agent_start still closes the
+        // right tab. Legacy events (no agentId) keep closure-state routing.
+        const doneAgentId = json.agentId as string | undefined;
+        if (doneAgentId && doneRunId) {
+          usePanelStore.getState().setSpecialistTabDone(doneRunId, doneAgentId);
+          // Also tear down any closure state this processor was holding for
+          // the same specialist — keeps the two paths from interfering if
+          // both routing identifiers happened to be set (defensive; shouldn't
+          // happen in the WDK path post-Commit 2).
+          if (currentSpecialistAgentId === doneAgentId) {
+            if (flushTimer) {
+              clearInterval(flushTimer);
+              flushTimer = null;
+            }
+            currentSpecialistAgentId = null;
+            accumulated = "";
+          }
+        } else if (currentSpecialistAgentId && doneRunId) {
+          // Legacy fallback: no event.agentId, close via closure state.
           if (flushTimer) {
             clearInterval(flushTimer);
             flushTimer = null;
@@ -398,7 +421,29 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
         const current = parallelAccumulated.get(agentName) ?? "";
         parallelAccumulated.set(agentName, current + chunkContent);
       } else if (json.type === "text") {
-        accumulated += json.content as string;
+        // Stage 3.5a: if the event carries agentId + _wdkIdx (WDK path),
+        // route directly to the specialist tab via wdkIdx-idempotent append.
+        // This survives reconnect without needing agent_start to have been
+        // replayed — fixes the 19s hang where a continuity reconnect's
+        // fresh processor had no currentSpecialistAgentId to route to.
+        //
+        // Team-lead text events carry messageId (not agentId) and flow through
+        // the legacy `accumulated` + flushTimer path, which is keyed on the
+        // bubble's id in setMessages (that id is what messageId maps to via
+        // agent_start's dedup reducer). Only specialist text takes the new path.
+        const textAgentId = json.agentId as string | undefined;
+        const textRunId = (json.runId as string | undefined) ?? currentRunId;
+        const textWdkIdx = typeof json._wdkIdx === "number" ? json._wdkIdx : undefined;
+        if (textAgentId && textRunId && typeof textWdkIdx === "number") {
+          usePanelStore
+            .getState()
+            .appendSpecialistText(textRunId, textAgentId, json.content as string, textWdkIdx);
+        } else {
+          // Legacy path (handleMessage generator emits text without agentId):
+          // append to closure buffer; flushTimer writes to the current
+          // specialist tab every 80ms.
+          accumulated += json.content as string;
+        }
       } else if (json.type === "error") {
         if (currentAgentId) {
           stopFlushing(currentAgentId);

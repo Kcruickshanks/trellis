@@ -304,8 +304,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
   // explicit workspace pin, auto-derive workspaceContext from the most recent
   // `done` run in this conversation prior to the gap. Threads prior specialist
   // outputs through to the resumed dispatch's specialists so they continue
-  // rather than starting fresh. Preserves the natural-follow-up invariant
-  // (ChatPanel.tsx:489) — non-resume follow-ups still require explicit pinning.
+  // rather than starting fresh.
   const resumeContinuityPromise =
     fromResume && !input.activeRunId && resumeGapStartedAt
       ? workflowModule
@@ -317,7 +316,35 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
           .catch(() => null)
       : Promise.resolve(null);
 
-  const [allSections, explicitActiveRun, storedMessages, resumeContinuityRun] = await Promise.all([
+  // Natural-follow-up fallback: when the user sends a message in an existing
+  // conversation without explicitly pinning an active run, and this isn't a
+  // resume or retry, auto-load the most recent completed run for the
+  // conversation as workspace context. Fixes the case where Kyle's team
+  // researches SMB CRMs then Kyle asks "write a quick blog post on this" in
+  // the same conversation — without this, the team lead's decision call has
+  // no visibility into the Researcher's prior output (it's in the sibling
+  // workflow_run, not in chat history), so the Writer gets dispatched with
+  // a bare brief and starts its own research from scratch instead of
+  // building on what's already there. Guarded against resume + retry to
+  // keep those dedicated paths unchanged. Same conversation = relevant, no
+  // time limit (user can always start a fresh conversation to decouple).
+  const naturalFollowupPromise =
+    !input.activeRunId && !fromResume && !input.retryOfRunId
+      ? workflowModule
+          .getMostRecentDoneRun({
+            userId: input.userId,
+            conversationId: input.conversationId,
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  const [
+    allSections,
+    explicitActiveRun,
+    storedMessages,
+    resumeContinuityRun,
+    naturalFollowupRun,
+  ] = await Promise.all([
     contextProfileModule.getAllSections(input.userId),
     input.activeRunId
       ? workflowModule
@@ -328,10 +355,12 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
       .getMessages(input.conversationId)
       .catch(() => [] as Array<{ id: string; role: string; content: string; agentId: string | null; createdAt: Date }>),
     resumeContinuityPromise,
+    naturalFollowupPromise,
   ]);
 
-  // Explicit user pin always wins. Resume-continuity only fills the null.
-  const activeRun = explicitActiveRun ?? resumeContinuityRun;
+  // Precedence: explicit user pin > resume continuity > natural follow-up.
+  // Each falls back to the next when null so the strongest signal wins.
+  const activeRun = explicitActiveRun ?? resumeContinuityRun ?? naturalFollowupRun;
 
   const history = storedToChatMessages(storedMessages);
 

@@ -42,6 +42,19 @@ export interface SseProcessorDeps {
   userMessageForContext: string;
   /** Pre-seed the current run id (reconnect case — we already know it). */
   initialRunId?: string | null;
+  /**
+   * Stage 3.5a-post-fix: fires the moment this processor observes a
+   * terminal sentinel event (done / checkpoint / run_failed). The caller
+   * (ChatPanel) wires this to setIsLoading(false) so the message input
+   * unlocks immediately on ground truth — independent of the cancel-cascade
+   * logic in openReconnectStream's finally block (which can mis-skip
+   * setIsLoading(false) when the last reconnect is cancelled by a trailing
+   * Realtime event and no replacement reconnect picks up the lifecycle).
+   * Idempotent: safe to call multiple times if the processor sees more
+   * than one terminal (shouldn't happen — sawTerminal is sticky — but
+   * defensive).
+   */
+  onTerminal?: () => void;
 }
 
 export interface SseProcessor {
@@ -560,6 +573,7 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           });
         }
       } else if (json.type === "checkpoint") {
+        if (!sawTerminal) deps.onTerminal?.();
         sawTerminal = true;
         usePanelStore.getState().setCheckpoint({
           runId: json.runId as string,
@@ -572,11 +586,13 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
       } else if (json.type === "checkpoint_resolved") {
         usePanelStore.getState().clearCheckpoint();
       } else if (json.type === "done") {
+        if (!sawTerminal) deps.onTerminal?.();
         sawTerminal = true;
         if (currentRunId) {
           usePanelStore.getState().updateRunSummary(currentRunId, { status: "done" });
         }
       } else if (json.type === "run_failed") {
+        if (!sawTerminal) deps.onTerminal?.();
         sawTerminal = true;
         const failureRunId = json.runId as string;
         const failureStep = json.step as string;

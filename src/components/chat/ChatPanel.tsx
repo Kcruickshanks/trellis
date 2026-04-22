@@ -170,6 +170,14 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               // checkpoint reconnects). This isn't a fresh dispatch.
               userMessageForContext: "",
               initialRunId: runId,
+              // Stage 3.5a-post-fix: direct unlock on terminal — defensive
+              // pair with the finally block's observedTerminal logic. When
+              // Realtime events cascade at end of run and cancel reconnects
+              // in rapid succession, the finally blocks can mis-skip
+              // setIsLoading(false); this callback fires synchronously on
+              // the ground-truth terminal event and clears isLoading
+              // immediately.
+              onTerminal: () => setIsLoading(false),
             });
 
             const res = await fetch(
@@ -716,6 +724,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
         onConversationCreated,
         justCreatedConvRef,
         userMessageForContext: content,
+        // Stage 3.5a-post-fix: unlock input the moment the stream reaches a
+        // terminal sentinel, regardless of what the finally block decides
+        // about needsContinuityReconnect. Belt-and-suspenders with the
+        // finally-block logic below.
+        onTerminal: () => setIsLoading(false),
       });
 
       // Consume workspace pin (if any). Set by explicit pill clicks —

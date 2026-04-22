@@ -1898,12 +1898,70 @@ export async function finalizeRunStep(
 }
 
 /**
+ * Map a raw internal error string to friendly user-facing copy for the
+ * "What happened?" disclosure in MessageBubble's RetryFailureActions.
+ *
+ * Raw reason strings include module-prefixed scope tags like
+ * `[wdk.dispatchSpecialistStep] step failed after text committed: Anthropic
+ * 401 Unauthorized — invalid API key`. Exposing those to non-developer beta
+ * users (FAI-F1 in modular-audit-findings.md § 4.5.6) leaks vendor names,
+ * module paths, and pseudo-stack-trace shape — and the user has no
+ * actionable response ("Anthropic 401" isn't their API key to fix).
+ *
+ * This helper strips the internal plumbing and maps common error classes
+ * to one-sentence user-facing copy. The RAW reason still goes to
+ * `workflow_runs.failure_reason` (for operator logs) — only the SSE emit
+ * that drives the UI is sanitized.
+ *
+ * Exported for unit testing — pure function of inputs.
+ */
+export function sanitizeFailureReason(raw: string): string {
+  // Strip module-prefix `[scope.function]` and deeper `[scope.module.function]`
+  // tags — internal plumbing leak. Handles any dot-separated depth so a
+  // future nested logger label doesn't slip through the filter.
+  let r = raw.replace(/\[[a-z_]+(?:\.[A-Za-z0-9_]+)+\]\s*/g, "").trim();
+  // Hide provider names — user didn't wire these up and can't fix them.
+  r = r.replace(/\b(Anthropic|Voyage|Exa|Supabase)\b/g, "the AI provider");
+
+  // Categorical mapping — friendly one-sentence summaries for common classes.
+  if (/401|403|invalid api key|unauthorized|authentication/i.test(r)) {
+    return "An authentication issue stopped the work — your team admin can investigate.";
+  }
+  if (/429|rate[\s_-]?limit|overload|quota/i.test(r)) {
+    return "The AI provider is overloaded. Try again in a minute.";
+  }
+  if (/\b5\d{2}\b|bad gateway|service unavailable/i.test(r)) {
+    return "The AI provider had a temporary issue. Retrying usually works.";
+  }
+  if (/network|fetch failed|ECONN|ETIMEDOUT|socket hang up|timeout|aborted/i.test(r)) {
+    return "A network issue interrupted the work. Retrying usually works.";
+  }
+  if (/parse|JSON|schema|invalid_request_error/i.test(r)) {
+    return "An unexpected response format from a tool. Retrying often resolves this.";
+  }
+  if (/FatalError|step failed after text committed/i.test(r)) {
+    return "The work was interrupted after partial output. Retry from here to pick up where it stopped.";
+  }
+
+  // Fallback: trim to first sentence, cap at 120 chars, strip newlines.
+  const firstSentence = r.split(/[.\n]/)[0].trim().slice(0, 120);
+  return firstSentence
+    ? `${firstSentence}.`
+    : "An unexpected error happened. Retry usually works.";
+}
+
+/**
  * Failure step: stamp failure_reason + status='failed' and emit run_failed
  * SSE event. Called from the workflow's top-level catch.
  *
  * The optional `briefs` + `completedAgentIds` arguments let the message name
  * WHICH specialist failed and reassure the user that prior specialists' work
  * is preserved. Without them, the message falls back to a generic blurb.
+ *
+ * FAI-F1: the SSE `run_failed.reason` and `run_failed.step` fields are
+ * sanitized before emit so the "What happened?" disclosure shows friendly
+ * copy instead of raw internal log strings. The raw reason still persists
+ * to `workflow_runs.failure_reason` for operator debugging.
  */
 export async function handleFailureStep(
   input: OrchestratorWorkflowInput,
@@ -1965,11 +2023,15 @@ export async function handleFailureStep(
         console.warn("[wdk.handleFailure] addMessage:", err instanceof Error ? err.message : err),
       );
 
+    // FAI-F1: friendly copy for the user-visible event, raw reason only for
+    // the DB's operator log. `phaseBlurb` ("while Maya was working") is the
+    // same friendly string the chat bubble uses — reuse it for `step` so the
+    // disclosure's "Step:" row reads the same.
     await emitToStream({
       type: "run_failed",
       runId: input.trellisRunId,
-      step: failedAtStep,
-      reason,
+      step: phaseBlurb,
+      reason: sanitizeFailureReason(reason),
     });
     await emitToStream({ type: "done" });
   });

@@ -25,6 +25,7 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import type { MessageBubbleMsg } from "./MessageBubble";
 import { usePanelStore } from "@/stores/panel-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import { uuid } from "@/lib/uuid";
 
 type Message = MessageBubbleMsg;
@@ -171,6 +172,12 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
       if (json.type === "conversation_id") {
         deps.justCreatedConvRef.current = json.id as string;
         deps.onConversationCreated(json.id as string);
+        // Sidebar lives-reload: a new conversation just got created by this
+        // send. ConversationList reads the version counter as a fetch dep
+        // and refetches `/api/conversations` — the new row (title still
+        // null for ~1-2s until decomposition arrives) shows up immediately
+        // instead of requiring a page refresh to appear in the sidebar.
+        useWorkspaceStore.getState().bumpConversationList();
       } else if (json.type === "session_id") {
         deps.setActiveSessionId(json.id as string);
       } else if (json.type === "workspace_open") {
@@ -523,6 +530,14 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           briefCount: briefs.length,
           ...(aiTitle ? { title: aiTitle } : {}),
         });
+        // Sidebar lives-reload: if the decomposition carries a Haiku-generated
+        // conversation title (first-dispatch only; follow-ups intentionally
+        // leave the title alone per workflow-steps.ts:609), bump the
+        // ConversationList version so the sidebar refetches and shows the
+        // real title without requiring a page refresh.
+        if (aiTitle) {
+          useWorkspaceStore.getState().bumpConversationList();
+        }
         store.openPanel();
         store.setPanelTab("tasks");
       } else if (json.type === "task_status") {

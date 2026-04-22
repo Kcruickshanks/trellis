@@ -33,6 +33,12 @@ export function ConversationList() {
 function ConversationListInner() {
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const defaultProjectId = useWorkspaceStore((s) => s.defaultProjectId);
+  // Bumped by the SSE processor when a new conversation is created
+  // (conversation_id event) or a Haiku-generated title arrives
+  // (decomposition event). Watching this means the sidebar updates live
+  // without requiring a page refresh — fixes the "chats stay as
+  // 'New conversation' until I reload" UX gap.
+  const conversationListVersion = useWorkspaceStore((s) => s.conversationListVersion);
   const router = useRouter();
   const searchParams = useSearchParams();
   const activeConvId = searchParams.get("id");
@@ -62,11 +68,15 @@ function ConversationListInner() {
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId]);
+  }, [activeProjectId, defaultProjectId]);
 
   useEffect(() => {
     fetchConversations();
-  }, [fetchConversations]);
+    // `conversationListVersion` is intentionally in the dep array even
+    // though `fetchConversations` doesn't reference it — a bump from the
+    // SSE processor should trigger a fresh fetch. React's linter would
+    // remove it as "unused"; we want exactly the opposite.
+  }, [fetchConversations, conversationListVersion]);
 
   function handleClick(convId: string) {
     router.push(`/chat?id=${convId}`);

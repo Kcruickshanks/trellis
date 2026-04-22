@@ -10,12 +10,23 @@ interface WorkspaceState {
   sidebarExpanded: boolean;
   sidebarSections: { chats: boolean; team: boolean };
   teamVersion: number;
+  /**
+   * Counter bumped whenever the sidebar conversation list may be stale —
+   * a new conversation was just created mid-stream, or the decomposition
+   * event delivered a fresh Haiku-generated title for an existing
+   * conversation. ConversationList reads this as a useEffect dep and
+   * re-fetches `/api/conversations` when it changes. Cheap: 1 small GET
+   * per new run; removes the "chats stay as 'New conversation' until
+   * refresh" UX gap.
+   */
+  conversationListVersion: number;
   onboardingDismissed: boolean;
   setActiveProject: (id: string, name?: string) => void;
   setDefaultProjectId: (id: string) => void;
   toggleSidebar: () => void;
   toggleSection: (section: "chats" | "team") => void;
   bumpTeamVersion: () => void;
+  bumpConversationList: () => void;
   dismissOnboarding: () => void;
 }
 
@@ -28,12 +39,15 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       sidebarExpanded: true,
       sidebarSections: { chats: true, team: true },
       teamVersion: 0,
+      conversationListVersion: 0,
       onboardingDismissed: false,
 
       setActiveProject: (id, name) =>
         set(name ? { activeProjectId: id, activeProjectName: name } : { activeProjectId: id }),
       setDefaultProjectId: (id) => set({ defaultProjectId: id }),
       bumpTeamVersion: () => set((state) => ({ teamVersion: state.teamVersion + 1 })),
+      bumpConversationList: () =>
+        set((state) => ({ conversationListVersion: state.conversationListVersion + 1 })),
 
       toggleSidebar: () =>
         set((state) => ({ sidebarExpanded: !state.sidebarExpanded })),

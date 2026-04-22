@@ -54,6 +54,12 @@ export interface RetrievalOptions {
   projectId?: string;
   types?: MemoryType[];
   limit?: number;
+  /**
+   * Forwarded to the embedding module's fetch call so a deliberate cancel
+   * (user closes tab, WDK step abandons) aborts the Voyage request instead
+   * of riding the 15s timeout backstop. See MEM-F1 in modular-audit-findings.md.
+   */
+  signal?: AbortSignal;
 }
 
 export interface ListOptions {
@@ -64,11 +70,17 @@ export interface ListOptions {
   offset?: number;
 }
 
+/** Options for mutation calls that do their own embedding pass. */
+export interface SaveMemoryOptions {
+  /** Forwarded to the embedding fetch for this save. */
+  signal?: AbortSignal;
+}
+
 export interface MemoryModule {
-  saveMemory(memory: NewMemory): Promise<Memory>;
+  saveMemory(memory: NewMemory, opts?: SaveMemoryOptions): Promise<Memory>;
   getRelevantMemories(userId: string, query: string, opts?: RetrievalOptions): Promise<ScoredMemory[]>;
   /** Embed a query string and return the raw vector. No DB call. */
-  embedQuery(query: string): Promise<number[]>;
+  embedQuery(query: string, signal?: AbortSignal): Promise<number[]>;
   /** Search memories using a pre-computed embedding vector. */
   searchWithVector(
     userId: string,

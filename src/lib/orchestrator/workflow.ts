@@ -53,6 +53,19 @@ import {
   type RunContext,
 } from "./workflow-steps";
 
+/**
+ * Detect a deliberate user cancel via error name — avoids pulling the
+ * Anthropic SDK into the workflow body. The step catch blocks re-throw
+ * APIUserAbortError as-is (no FatalError conversion); this helper lets the
+ * top-level catch route it to `finalizeRunStep("cancelled")` instead of
+ * `handleFailureStep`. See AE-F1 in modular-audit-findings.md § 2.1 +
+ * `feedback/agent.md` NOTE[1] for the product UX call.
+ */
+function isUserCancelError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === "APIUserAbortError" || err.name === "AbortError";
+}
+
 /** Payload delivered through the checkpoint hook. */
 interface CheckpointDecision {
   action: CheckpointAction;
@@ -231,6 +244,27 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
     // retry UX. Then return — do NOT re-throw, or WDK will retry the workflow
     // itself (we want the user to initiate retry via /api/chat/retry).
     const reason = err instanceof Error ? err.message : String(err);
+
+    // Deliberate user cancel: skip the failure UI path entirely. Stamp
+    // status='cancelled' via finalizeRunStep (which also emits a `done` SSE
+    // so the client stops waiting). The partial text already streamed stays
+    // in the workspace tab; no retry button, no "Something went wrong"
+    // bubble. See `feedback/agent.md` NOTE[1] for the UX call.
+    if (isUserCancelError(err)) {
+      console.warn(
+        `[wdk.orchestratorWorkflow] run=${input.trellisRunId} phase=${currentPhase} CANCELLED by user`,
+      );
+      try {
+        await finalizeRunStep(input.trellisRunId, "cancelled");
+      } catch (handlerErr) {
+        console.error(
+          "[wdk.orchestratorWorkflow] finalizeRunStep(cancelled) failed:",
+          handlerErr instanceof Error ? handlerErr.message : handlerErr,
+        );
+      }
+      return { status: "failed", reason: "cancelled" };
+    }
+
     console.error(
       `[wdk.orchestratorWorkflow] run=${input.trellisRunId} phase=${currentPhase} FAILED:`,
       reason,

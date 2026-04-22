@@ -56,6 +56,55 @@ export const EXA_TOOL_DEFINITION = {
   },
 };
 
+const EXA_TIMEOUT_MS = 30_000;
+
+/**
+ * Race `promise` against a composite signal. If either the caller's signal
+ * or the timeout fires, reject with an AbortError and stop waiting.
+ *
+ * Known limitation: exa-js (v2.11) does not accept an AbortSignal, so the
+ * underlying fetch continues running until natural completion — this helper
+ * unblocks the caller but does NOT reclaim the socket. When Exa ships signal
+ * support, replace this wrapper with native signal plumbing.
+ */
+function raceWithSignal<T>(
+  promise: Promise<T>,
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<T> {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combined = callerSignal
+    ? AbortSignal.any([callerSignal, timeoutSignal])
+    : timeoutSignal;
+
+  return new Promise<T>((resolve, reject) => {
+    if (combined.aborted) {
+      reject(abortReason(combined));
+      return;
+    }
+    const onAbort = () => reject(abortReason(combined));
+    combined.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        combined.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        combined.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function abortReason(signal: AbortSignal): Error {
+  const reason = (signal as { reason?: unknown }).reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error("Exa search aborted");
+  err.name = "AbortError";
+  return err;
+}
+
 export function createExaExecutor(exaConfig?: AgentToolConfig["exaConfig"]): ToolExecutor {
   const apiKey = process.env.EXA_API_KEY;
   if (!apiKey) {
@@ -71,7 +120,11 @@ export function createExaExecutor(exaConfig?: AgentToolConfig["exaConfig"]): Too
 
   const exa = new Exa(apiKey);
 
-  return async (toolName: string, input: Record<string, unknown>): Promise<string> => {
+  return async (
+    toolName: string,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<string> => {
     if (toolName !== EXA_TOOL_NAME) {
       return `Error: Unknown tool "${toolName}"`;
     }
@@ -102,12 +155,15 @@ export function createExaExecutor(exaConfig?: AgentToolConfig["exaConfig"]): Too
       if (exaConfig?.includeDomains?.length) searchOptions.includeDomains = exaConfig.includeDomains;
       if (exaConfig?.excludeDomains?.length) searchOptions.excludeDomains = exaConfig.excludeDomains;
 
-      // Use search() — searchAndContents() is deprecated in the current exa-js SDK
-      // 30-second timeout prevents hanging the entire agent execution pipeline
-      const result = await Promise.race([
+      // Use search() — searchAndContents() is deprecated in the current exa-js SDK.
+      // Race the search against a 30s timeout AND the caller's cancel signal —
+      // replaces the prior Promise.race that only handled timeout. See AE-F1
+      // in modular-audit-findings.md § 2.1.
+      const result = await raceWithSignal(
         exa.search(query, searchOptions as Parameters<typeof exa.search>[1]),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Exa search timed out after 30s")), 30_000)),
-      ]);
+        signal,
+        EXA_TIMEOUT_MS,
+      );
 
       if (!result.results || result.results.length === 0) {
         return "No results found for this query. Try broadening your search or using different terms.";

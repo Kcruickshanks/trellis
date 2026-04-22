@@ -185,6 +185,30 @@ export async function emitEventStep(event: OrchestratorEvent): Promise<void> {
   await emitToStream(event);
 }
 
+/**
+ * Run `fn` with a fresh AbortController whose signal is aborted on scope
+ * exit. Used by step bodies to propagate cancellation to every outbound
+ * network call (Anthropic stream/create, Voyage embed, Exa search) inside
+ * one step. On abort:
+ *   - Anthropic SDK throws `APIUserAbortError` (NOT transient — see
+ *     `isTransientError`).
+ *   - Voyage fetch rejects with `AbortError`.
+ *   - Exa `raceWithSignal` rejects with `AbortError`.
+ *
+ * The `finally` abort is a no-op on already-completed requests (AbortSignal
+ * is idempotent). If a step throws, the abort cancels any still-in-flight
+ * calls registered against the signal before the throw propagates. See
+ * AE-F1 + MEM-F1 in modular-audit-findings.md § 2.1 / § 2.2.
+ */
+async function withStepAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  try {
+    return await fn(controller.signal);
+  } finally {
+    controller.abort();
+  }
+}
+
 // ─── Input / output types (plain, serializable) ─────────────────────────────
 
 export interface OrchestratorWorkflowInput {
@@ -280,17 +304,22 @@ function toPriorWorkMap(
  * `selectMemoriesForAgent` under the hood with a pre-computed embedding so
  * archetype-specific type priorities apply. Projects scope via
  * `RetrievalOptions.projectId`.
+ *
+ * `signal` forwards to the Voyage fetch — a deliberate cancel aborts the
+ * embedding call within 15s instead of riding Vercel's 300s function
+ * timeout (MEM-F1 in modular-audit-findings.md § 2.2).
  */
 async function buildAgentMemoryBlock(
   userId: string,
   projectId: string | null,
   query: string,
   archetype: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   // Step-level catch keeps memory retrieval failures from failing the whole
   // workflow — missing memory is an acceptable degrade, not a fatal error.
   try {
-    const queryVector = await memoryModule.embedQuery(query);
+    const queryVector = await memoryModule.embedQuery(query, signal);
     const memories = await selectMemoriesForAgent(
       memoryModule,
       userId,
@@ -628,11 +657,13 @@ export async function decideRoute(
   const specialists = input.team.agents.filter((a) => !a.isTeamLead);
   const directPrompt = buildDirectAnswerPrompt(input.team);
 
+  return withStepAbort(async (signal) => {
   const memoryBlock = await buildAgentMemoryBlock(
     input.userId,
     input.projectId,
     context.memoryQuery,
     "team_lead",
+    signal,
   );
 
   const handoff = assembleTeamLeadDecision(
@@ -651,6 +682,7 @@ export async function decideRoute(
       model: TEAM_LEAD_DECISION_MODEL,
       tools: [handoff.tool],
       toolChoice: handoff.toolChoice,
+      signal,
     },
     handoff.messages,
   );
@@ -700,6 +732,7 @@ export async function decideRoute(
     kickoffMessage: parsed.kickoffMessage ?? "",
     title: parsed.title,
   };
+  });
 }
 
 /**
@@ -826,7 +859,8 @@ export async function streamDirectAnswerStep(
   effectiveMessage: string,
 ): Promise<void> {
   "use step";
-  return withStepWriter(async () => {
+  return withStepWriter(async () =>
+    withStepAbort(async (signal) => {
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   if (!teamLead) {
     throw new FatalError("[wdk.streamDirectAnswer] team has no team lead");
@@ -838,6 +872,7 @@ export async function streamDirectAnswerStep(
     input.projectId,
     context.memoryQuery,
     "team_lead",
+    signal,
   );
 
   const handoff = assembleDirectHandoff(
@@ -875,6 +910,7 @@ export async function streamDirectAnswerStep(
       {
         systemPrompt: handoff.systemPrompt,
         model: teamLead.model,
+        signal,
       },
       handoff.messages,
     )) {
@@ -914,6 +950,10 @@ export async function streamDirectAnswerStep(
         );
     }
   } catch (err) {
+    // Deliberate user cancel: re-throw as-is so the workflow body's top-level
+    // catch stamps status='cancelled' (skipping the failure UI). Not FatalError
+    // — handleFailureStep must NOT run on cancel.
+    if (err instanceof Error && err.name === "APIUserAbortError") throw err;
     if (hasYieldedText) {
       const reason = err instanceof Error ? err.message : String(err);
       throw new FatalError(
@@ -922,7 +962,8 @@ export async function streamDirectAnswerStep(
     }
     throw err;
   }
-  });
+    }),
+  );
 }
 
 /**
@@ -944,7 +985,8 @@ export async function dispatchSpecialistStep(
   context: RunContext,
 ): Promise<SpecialistDispatchResult> {
   "use step";
-  return withStepWriter(async () => {
+  return withStepWriter(async () =>
+    withStepAbort(async (signal) => {
   const agent = input.team.agents.find((a) => a.id === brief.agentId);
   if (!agent) {
     throw new FatalError(`[wdk.dispatchSpecialist] agent ${brief.agentId} not found in team`);
@@ -961,6 +1003,7 @@ export async function dispatchSpecialistStep(
     input.projectId,
     context.memoryQuery,
     agent.archetype ?? "custom",
+    signal,
   );
 
   const priorAgentOutputs: AgentOutput[] = priorOutputs.map((o) => ({
@@ -1068,6 +1111,7 @@ export async function dispatchSpecialistStep(
         model: agent.model,
         tools: effectiveTools.length > 0 ? effectiveTools : undefined,
         toolExecutor: resolvedTools.executor,
+        signal,
       },
       handoff.messages,
     )) {
@@ -1205,6 +1249,11 @@ export async function dispatchSpecialistStep(
       wasTruncated,
     };
   } catch (err) {
+    // Deliberate user cancel: re-throw raw so the workflow's top-level catch
+    // can stamp `status='cancelled'` instead of showing a failure bubble. NO
+    // FatalError conversion — this isn't a failure, it's the user's choice.
+    // Any partial text already streamed stays visible in the workspace tab.
+    if (err instanceof Error && err.name === "APIUserAbortError") throw err;
     // Throw-after-text: WDK would retry this step and re-run the Anthropic
     // call, double-billing and producing visible stream corruption. Converting
     // to FatalError signals WDK not to retry; the workflow's top-level catch
@@ -1217,7 +1266,8 @@ export async function dispatchSpecialistStep(
     }
     throw err;
   }
-  });
+    }),
+  );
 }
 
 /**
@@ -1245,7 +1295,8 @@ export async function rerunSpecialistStep(
   context: RunContext,
 ): Promise<SpecialistDispatchResult> {
   "use step";
-  return withStepWriter(async () => {
+  return withStepWriter(async () =>
+    withStepAbort(async (signal) => {
   const agent = input.team.agents.find((a) => a.id === brief.agentId);
   if (!agent) {
     throw new FatalError(`[wdk.rerunSpecialist] agent ${brief.agentId} not found in team`);
@@ -1348,6 +1399,7 @@ export async function rerunSpecialistStep(
         model: agent.model,
         tools: resolvedTools.tools.length > 0 ? resolvedTools.tools : undefined,
         toolExecutor: resolvedTools.executor,
+        signal,
       },
       handoff.messages,
     )) {
@@ -1446,6 +1498,7 @@ export async function rerunSpecialistStep(
       wasTruncated,
     };
   } catch (err) {
+    if (err instanceof Error && err.name === "APIUserAbortError") throw err;
     if (hasYieldedText) {
       const reason = err instanceof Error ? err.message : String(err);
       throw new FatalError(
@@ -1454,7 +1507,8 @@ export async function rerunSpecialistStep(
     }
     throw err;
   }
-  });
+    }),
+  );
 }
 
 /** Small step: persist + emit a checkpoint bar for the workflow body's hook. */
@@ -1572,7 +1626,8 @@ export async function reviewOutputsStep(
   question?: string;
 }> {
   "use step";
-  return withStepWriter(async () => {
+  return withStepWriter(async () =>
+    withStepAbort(async (signal) => {
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   if (!teamLead) throw new FatalError("[wdk.review] team has no team lead");
 
@@ -1588,6 +1643,7 @@ export async function reviewOutputsStep(
     input.projectId,
     context.memoryQuery,
     "team_lead",
+    signal,
   );
 
   const handoff = assembleReviewHandoff(
@@ -1608,6 +1664,7 @@ export async function reviewOutputsStep(
       model: TEAM_LEAD_DECISION_MODEL,
       tools: [handoff.tool],
       toolChoice: handoff.toolChoice,
+      signal,
     },
     handoff.messages,
   );
@@ -1640,18 +1697,21 @@ export async function reviewOutputsStep(
           extracted.confidence === "high" &&
           (extracted.source === "user_explicit" || extracted.source === "user_approved");
 
-        const saved = await memoryModule.saveMemory({
-          userId: input.userId,
-          sessionId: input.sessionId,
-          conversationId: input.conversationId,
-          projectId: input.projectId ?? undefined,
-          type: extracted.type,
-          content: extracted.content,
-          contextQualifier: extracted.contextQualifier,
-          source: extracted.source,
-          confidence: extracted.confidence,
-          status: isAutoSave ? "confirmed" : "pending",
-        });
+        const saved = await memoryModule.saveMemory(
+          {
+            userId: input.userId,
+            sessionId: input.sessionId,
+            conversationId: input.conversationId,
+            projectId: input.projectId ?? undefined,
+            type: extracted.type,
+            content: extracted.content,
+            contextQualifier: extracted.contextQualifier,
+            source: extracted.source,
+            confidence: extracted.confidence,
+            status: isAutoSave ? "confirmed" : "pending",
+          },
+          { signal },
+        );
 
         if (isAutoSave) {
           await emitToStream({
@@ -1698,7 +1758,8 @@ export async function reviewOutputsStep(
   // fall through (handled by workflow.ts).
 
   return parsed;
-  });
+    }),
+  );
 }
 
 /**
@@ -1714,7 +1775,8 @@ export async function synthesizeStep(
   context: RunContext,
 ): Promise<void> {
   "use step";
-  return withStepWriter(async () => {
+  return withStepWriter(async () =>
+    withStepAbort(async (signal) => {
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   if (!teamLead) throw new FatalError("[wdk.synthesize] team has no team lead");
 
@@ -1724,6 +1786,7 @@ export async function synthesizeStep(
     input.projectId,
     context.memoryQuery,
     "team_lead",
+    signal,
   );
 
   const agentOutputs = toAgentOutputs(outputs);
@@ -1771,6 +1834,7 @@ export async function synthesizeStep(
       {
         systemPrompt: handoff.systemPrompt,
         model: teamLead.model,
+        signal,
       },
       handoff.messages,
     )) {
@@ -1810,6 +1874,7 @@ export async function synthesizeStep(
         );
     }
   } catch (err) {
+    if (err instanceof Error && err.name === "APIUserAbortError") throw err;
     if (hasYieldedText) {
       const reason = err instanceof Error ? err.message : String(err);
       throw new FatalError(
@@ -1818,7 +1883,8 @@ export async function synthesizeStep(
     }
     throw err;
   }
-  });
+    }),
+  );
 }
 
 /** Finalize: mark run done + emit final SSE event. */
@@ -1832,12 +1898,70 @@ export async function finalizeRunStep(
 }
 
 /**
+ * Map a raw internal error string to friendly user-facing copy for the
+ * "What happened?" disclosure in MessageBubble's RetryFailureActions.
+ *
+ * Raw reason strings include module-prefixed scope tags like
+ * `[wdk.dispatchSpecialistStep] step failed after text committed: Anthropic
+ * 401 Unauthorized — invalid API key`. Exposing those to non-developer beta
+ * users (FAI-F1 in modular-audit-findings.md § 4.5.6) leaks vendor names,
+ * module paths, and pseudo-stack-trace shape — and the user has no
+ * actionable response ("Anthropic 401" isn't their API key to fix).
+ *
+ * This helper strips the internal plumbing and maps common error classes
+ * to one-sentence user-facing copy. The RAW reason still goes to
+ * `workflow_runs.failure_reason` (for operator logs) — only the SSE emit
+ * that drives the UI is sanitized.
+ *
+ * Exported for unit testing — pure function of inputs.
+ */
+export function sanitizeFailureReason(raw: string): string {
+  // Strip module-prefix `[scope.function]` and deeper `[scope.module.function]`
+  // tags — internal plumbing leak. Handles any dot-separated depth so a
+  // future nested logger label doesn't slip through the filter.
+  let r = raw.replace(/\[[a-z_]+(?:\.[A-Za-z0-9_]+)+\]\s*/g, "").trim();
+  // Hide provider names — user didn't wire these up and can't fix them.
+  r = r.replace(/\b(Anthropic|Voyage|Exa|Supabase)\b/g, "the AI provider");
+
+  // Categorical mapping — friendly one-sentence summaries for common classes.
+  if (/401|403|invalid api key|unauthorized|authentication/i.test(r)) {
+    return "An authentication issue stopped the work — your team admin can investigate.";
+  }
+  if (/429|rate[\s_-]?limit|overload|quota/i.test(r)) {
+    return "The AI provider is overloaded. Try again in a minute.";
+  }
+  if (/\b5\d{2}\b|bad gateway|service unavailable/i.test(r)) {
+    return "The AI provider had a temporary issue. Retrying usually works.";
+  }
+  if (/network|fetch failed|ECONN|ETIMEDOUT|socket hang up|timeout|aborted/i.test(r)) {
+    return "A network issue interrupted the work. Retrying usually works.";
+  }
+  if (/parse|JSON|schema|invalid_request_error/i.test(r)) {
+    return "An unexpected response format from a tool. Retrying often resolves this.";
+  }
+  if (/FatalError|step failed after text committed/i.test(r)) {
+    return "The work was interrupted after partial output. Retry from here to pick up where it stopped.";
+  }
+
+  // Fallback: trim to first sentence, cap at 120 chars, strip newlines.
+  const firstSentence = r.split(/[.\n]/)[0].trim().slice(0, 120);
+  return firstSentence
+    ? `${firstSentence}.`
+    : "An unexpected error happened. Retry usually works.";
+}
+
+/**
  * Failure step: stamp failure_reason + status='failed' and emit run_failed
  * SSE event. Called from the workflow's top-level catch.
  *
  * The optional `briefs` + `completedAgentIds` arguments let the message name
  * WHICH specialist failed and reassure the user that prior specialists' work
  * is preserved. Without them, the message falls back to a generic blurb.
+ *
+ * FAI-F1: the SSE `run_failed.reason` and `run_failed.step` fields are
+ * sanitized before emit so the "What happened?" disclosure shows friendly
+ * copy instead of raw internal log strings. The raw reason still persists
+ * to `workflow_runs.failure_reason` for operator debugging.
  */
 export async function handleFailureStep(
   input: OrchestratorWorkflowInput,
@@ -1899,11 +2023,15 @@ export async function handleFailureStep(
         console.warn("[wdk.handleFailure] addMessage:", err instanceof Error ? err.message : err),
       );
 
+    // FAI-F1: friendly copy for the user-visible event, raw reason only for
+    // the DB's operator log. `phaseBlurb` ("while Maya was working") is the
+    // same friendly string the chat bubble uses — reuse it for `step` so the
+    // disclosure's "Step:" row reads the same.
     await emitToStream({
       type: "run_failed",
       runId: input.trellisRunId,
-      step: failedAtStep,
-      reason,
+      step: phaseBlurb,
+      reason: sanitizeFailureReason(reason),
     });
     await emitToStream({ type: "done" });
   });

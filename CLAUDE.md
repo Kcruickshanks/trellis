@@ -214,7 +214,7 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 - Anthropic server tools (`web_search_20260209`, `web_fetch_20260209`) MUST include `allowed_callers: ["direct"]` for Sonnet 4. Cast to `Anthropic.Messages.ToolUnion` (not `Anthropic.Tool`).
 - Empty `tool_config` (`{}`) falls through to archetype defaults — don't treat as "all flags false".
 - Synthesis step has NO search tools. It presents specialist work, doesn't research.
-- Exa 30s timeout via `Promise.race`. Researcher archetype only.
+- Exa 30s timeout via `raceWithSignal(promise, callerSignal, 30_000)` in `tools/exa.ts` — combines caller's cancel signal with internal timeout. `ToolExecutor` signature includes `signal?: AbortSignal`. Researcher archetype only.
 
 ### Prompts
 - NEVER mention "training data" or training cutoffs in user-facing text. Exa semantic search is the differentiator.
@@ -222,7 +222,8 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 - Trellis `## Platform Context` section injected into all agent prompts via `compileSystemPrompt()`. Prevents finding Microsoft's unrelated Trellis project.
 - Archetype behavioral protocols injected at runtime — NOT stored in DB. Update `archetypes.ts` and every agent gets it immediately.
 - **Specialists NEVER silently substitute for user-named specifics they can't verify.** Cross-archetype rule in `SPECIALIST_GUARDRAIL` (`prompt-assembler.ts`). If a user names a specific product/term/date/version and tools/knowledge can't confirm it, flag explicitly at top of output ("I couldn't verify X — you may mean Y") — do NOT substitute adjacent/older/generic data. Silent substitution produces plausible-sounding wrong deliverables.
-- **Researcher Freshness Check is always-on, not conditional.** Every research task verifies dates on top sources before finalizing. Fast-moving categories (products, pricing, policy, software versions) get a date-qualified re-search when top hits are older than ~6-12 months. "Latest/current/newest" queries are hard freshness requirements. Living in Researcher's `archetypes.ts` behavioral protocol — don't weaken to "when recency matters" conditional language.
+- **Researcher Freshness Check is always-on, Class A/B routing decided FIRST.** Class A fires on EITHER a temporal keyword (latest/current/newest/recent/today's/this-quarter's/what's-new/as-of) OR a time-varying subject (products, policy, prices, health guidelines, grants, rankings, rosters, etc.). Class B = genuinely evergreen (concepts, history, definitions). Default to Class A on ambiguity — over-fresh is never wrong. Subject-level trigger is the backstop against upstream prompt errors that strip the temporal keyword. Staleness thresholds are domain-adaptive (2 weeks daily news, 1 quarter periodic, 1 year slow-moving policy). Living in Researcher's `archetypes.ts` behavioral protocol — don't weaken to "when recency matters" conditional language, don't replace with a single fixed threshold.
+- **Team-lead briefs preserve temporal qualifiers VERBATIM.** `assembleTeamLeadDecision` has a CRITICAL rule before the mirror-framing paragraph: if the user used a temporal word (latest/current/newest/recent/today's/etc.), COPY it into the brief's task field exactly as written. Do not synonymize ("latest" → "recent") or genericize ("Apple's latest MacBook lineup" stays, "Apple's MacBook lineup" is wrong). Complementary to "don't invent specifics"; the two rules are orthogonal (preserve user's temporal words AND don't invent model names / years / entities). Without this rule, Haiku would drop "latest" ~1/3 of the time and the specialist's Class A trigger depended on keyword alone — root cause of the 2026-04-22 Intel/Mac scenario failure.
 - **Routing-half of agent↔user verification is ARCHITECTURAL (Sprint V), not a prompt fix.** Prompt guardrails catch the "flag don't substitute" half but can't route the flag back to the user mid-dispatch. Full routing solution is Sprint V (new WDK checkpoint + `ask_user` available to every archetype). Do not attempt to bolt on piecemeal workarounds in the meantime — see `docs/design-decisions.md` `[hitl]` ⭐ entry.
 
 ### Voice
@@ -234,9 +235,13 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 ### Streaming & Reliability
 - Streaming always renders Markdown. 80ms throttle.
 - `isTransientError` covers overloaded/429/5xx/network errors. Used by both `executeAgent` and `streamAgent`.
+- **`APIUserAbortError` / native `AbortError` are NEVER transient.** Short-circuited ahead of the regex so deliberate user cancels don't trigger retry/fallback (no re-billing on cancelled work). Network-level abort regex narrowed from `/aborted/i` to `/ECONNABORTED|connection aborted/i` so TCP-level aborts still retry but SDK cancels don't leak through.
 - Mid-stream retry gated on `yieldedText` (not `yieldedContent`) — non-text yields can retry through fallback chain.
 - Transient error after text committed → yield `truncated` and return cleanly. Don't hard-throw.
 - Automatic Haiku fallback on Sonnet overload (two retries on primary, then fall back).
+- **`AgentConfig.signal` + `ToolExecutor(name, input, signal?)` + `EmbeddingModule.embed(text, signal?)` are the cancellation surface.** Every WDK step caller wraps in `withStepAbort((signal) => …)` which creates a per-step `AbortController` and aborts in `finally`. Voyage has a 15s timeout backstop via `AbortSignal.any([caller, timeout])` — a provider hang degrades to empty memory block instead of riding Vercel's 300s function timeout.
+- **User cancel ≠ failure.** `workflow.ts` top-level catch detects `APIUserAbortError` / `AbortError` via `isUserCancelError` and routes to `finalizeRunStep("cancelled")` — no `handleFailureStep`, no `run_failed` SSE, no retry button. Partial text already streamed stays in the workspace tab.
+- **Failure SSE emits are sanitized.** `handleFailureStep` runs `sanitizeFailureReason(reason)` before the `run_failed` event. Strips module-prefix `[scope.func]` tags, vendor names (Anthropic/Voyage/Exa/Supabase → "the AI provider"), and maps 401/429/5xx/network/parse to friendly one-sentence copy. Raw reason still persists to `workflow_runs.failure_reason` for operator logs.
 
 ### Database & Workflow
 - `workflow_runs` table stores every dispatch for panel rehydration. `workflow` module owns all reads/writes.
@@ -390,10 +395,6 @@ Research agents with loosened limits can cost $0.08-0.12 per deep query. Per-ses
 ### 3. Conversation summarization — MEDIUM
 
 Every LLM call sends the full conversation history. Performance degrades as conversations grow long. Prompt caching is already implemented. Next step: auto-summarize older messages after N turns. The session system's `context` field was designed for this.
-
-### 4. Failure error copy leaks internal language — LOW
-
-Stage 3's `handleFailureStep` produces user-facing messages like "Check your .env.local file and restart the server" in some paths. Fine for Kyle-as-operator; breaks trust for non-developer users (internal plumbing shouldn't surface). Friendly rewrite is polish, not blocking beta. Catch in the next failure-UX pass alongside the broader "internal-plumbing-in-user-surface" pattern captured in `docs/design-decisions.md` under `[prompts]`.
 
 ### Related UX vision — PLANNED via Sprint BM-Core
 

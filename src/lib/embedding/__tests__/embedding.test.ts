@@ -97,4 +97,47 @@ describe("createEmbeddingModule", () => {
     const mod = createEmbeddingModule();
     await expect(mod.embed("test")).rejects.toThrow("429");
   });
+
+  describe("AbortSignal backstop (MEM-F1 plumb-through)", () => {
+    it("forwards a caller signal combined with the 15s timeout into fetch()", async () => {
+      // fetch resolves immediately — we're only verifying the signal argument shape.
+      const mockFetch = makeMockFetch(200, [MOCK_VECTOR]);
+      vi.stubGlobal("fetch", mockFetch);
+      const mod = createEmbeddingModule();
+
+      const controller = new AbortController();
+      await mod.embed("test", controller.signal);
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const [, opts] = mockFetch.mock.calls[0] as [unknown, RequestInit];
+      // The embedding module always passes a `signal` now — it's either the
+      // caller's signal AND'd with the 15s timeout, or the timeout alone.
+      expect(opts.signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it("rejects when the caller signal aborts before fetch resolves", async () => {
+      // Simulate a Voyage hang: fetch returns a promise that NEVER resolves
+      // unless the signal aborts first. AbortSignal.any composes caller signal
+      // with internal timeout; caller fires first → AbortError propagates.
+      const hangingFetch = vi.fn().mockImplementation((_url, opts: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener("abort", () => {
+            const err = new Error("The operation was aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      });
+      vi.stubGlobal("fetch", hangingFetch);
+      const mod = createEmbeddingModule();
+
+      const controller = new AbortController();
+      const promise = mod.embed("test", controller.signal);
+      // Abort after a tick to prove the reject path fires from the signal,
+      // not from the 15s timeout backstop.
+      setTimeout(() => controller.abort(), 5);
+
+      await expect(promise).rejects.toThrow(/aborted/i);
+    });
+  });
 });

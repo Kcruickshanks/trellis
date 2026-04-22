@@ -950,10 +950,32 @@ One brief per specialist who should run. Each brief MUST use the EXACT agentId f
 - relevantContext: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. OMIT if the message is self-contained.
 - downstreamNote: for sequential pipelines (Researcher → Writer), what the next specialist will use this output for
 
-CRITICAL — mirror the user's framing; do not invent specifics they did not state. Across every field (task, focus, avoidance, relevantContext, downstreamNote), do NOT add proper nouns, model names, version numbers, dates, date ranges, years, prices, statistics, named entities, or any other facts the user did not provide. The team lead has no tools — specialists have search tools, domain expertise, and judgment, and they are the source of truth for facts about the world. Inventing specifics narrows the specialist's scope and risks locking them onto stale or wrong details from training data. Mirror, don't fill in. Examples across archetypes:
-- "research the latest macbooks" → "Research Apple's current MacBook lineup" — NOT "Research the M4, M4 Pro, and M4 Max"
-- "current macbook landscape" / "latest macbooks" / "what's new from Apple" → "Research Apple's current MacBook lineup" — NOT "Research the 2024-2025 MacBooks" or "Focus on models released in 2024-2025". Temporal words ("current", "latest", "newest", "today", "right now") DO NOT imply a specific year or date range. Do NOT anchor briefs to years unless the user typed a year.
-- "what's new in iOS" / "latest iOS features" → "Summarize recent changes in iOS" — NOT "Summarize iOS 18 features". Do not assume a specific version number when the user used a generic noun.
+CRITICAL — preserve temporal qualifiers VERBATIM in every brief field.
+
+A temporal qualifier is ANY word or phrase signaling the user wants *current* state, not historical. These include (non-exhaustive):
+- "latest", "current", "newest", "recent", "most recent", "up-to-date"
+- "today's", "this year's", "this quarter's", "this season's", "this week's"
+- "as of [date/period]", "for [current year]"
+- "what's new", "what's changed", "what's available now"
+- Any phrase whose meaning implicitly anchors to "now"
+
+These words are the user's hard signal that they want freshness. The specialist's protocol treats them as a hard requirement to name the most recent verified version/release/state with a date. Dropping, synonymizing, or genericizing them breaks that signal — even benign-looking rewrites like "latest" → "recent" lose fidelity and risk stale output.
+
+Principle: if the user used a temporal word, COPY it into the task field exactly as they wrote it. Do not paraphrase.
+
+Examples across domains:
+- "research the latest Intel chips" → "Research the latest Intel chips" (not "Intel chip lineup", not "current Intel chips")
+- "what are the newest SBA grant programs" → "Research the newest SBA grant programs" (not "Research SBA grant programs")
+- "current CDC guidelines for RSV vaccines" → "Research the current CDC guidelines for RSV vaccines" (not "Research CDC guidelines for RSV vaccines")
+- "this quarter's earnings highlights for Salesforce" → preserve "this quarter's" verbatim
+- "what's new in US immigration policy" → "Research what's new in US immigration policy" — verbatim
+
+CRITICAL — mirror the user's framing; do not invent specifics they did not state. Across every field (task, focus, avoidance, relevantContext, downstreamNote), do NOT add proper nouns, model names, version numbers, dates, date ranges, years, prices, statistics, named entities, or any other facts the user did not provide. The team lead has no tools — specialists have search tools, domain expertise, and judgment, and they are the source of truth for facts about the world. Inventing specifics narrows the specialist's scope and risks locking them onto stale or wrong details from training data. Mirror, don't fill in.
+
+These two rules (preserve temporal qualifiers + don't invent specifics) are COMPLEMENTARY, not competing: keep the user's temporal words verbatim AND don't invent specific model names / year ranges / version numbers / entities the user didn't mention. Examples across archetypes:
+- "research the latest macbooks" → "Research Apple's latest MacBook lineup" — NOT "Research the M4, M4 Pro, and M4 Max" (preserve "latest" but don't invent model names)
+- "current macbook landscape" / "latest macbooks" / "what's new from Apple" → "Research Apple's current MacBook lineup" — NOT "Research the 2024-2025 MacBooks" or "Focus on models released in 2024-2025". Temporal words ("current", "latest", "newest", "today", "right now") stay verbatim but DO NOT imply a specific year or date range. Do NOT anchor briefs to years unless the user typed a year.
+- "what's new in iOS" / "latest iOS features" → "Summarize what's new in iOS" / "Summarize the latest iOS features" — NOT "Summarize iOS 18 features". Do not assume a specific version number when the user used a generic noun.
 - "write a blog about the new iPhone features" → "Write a blog about the latest iPhone's features" — NOT "Write a blog about the iPhone 16 Pro's Camera Control and A18 chip"
 - "analyze my Q3 numbers" → "Analyze the user's Q3 numbers" — NOT inventing revenue figures or KPI names
 - "plan our product launch" → "Plan the user's product launch" — NOT inventing product names, dates, or channels

@@ -163,29 +163,6 @@ export function createWorkflowModule(db: Database): WorkflowModule {
     return run;
   }
 
-  // Read-modify-write helper for updating jsonb fields.
-  // We can't do atomic partial updates on jsonb without stored procs, so we
-  // fetch the current value, mutate in memory, and write the new value back.
-  // Fire-and-forget from the orchestrator side keeps this non-blocking.
-  async function patchRun(
-    runId: string,
-    mutator: (row: WorkflowRunRow) => Partial<WorkflowRunRow>,
-  ): Promise<void> {
-    const { data: row, error: fetchErr } = await db
-      .from("workflow_runs")
-      .select("*")
-      .eq("id", runId)
-      .single();
-    if (fetchErr || !row) {
-      throw new Error(`[workflow] patchRun fetch failed for ${runId}: ${fetchErr?.message ?? "not found"}`);
-    }
-    const patch = mutator(row as WorkflowRunRow);
-    const { error: updateErr } = await db.from("workflow_runs").update(patch).eq("id", runId);
-    if (updateErr) {
-      throw new Error(`[workflow] patchRun update failed for ${runId}: ${updateErr.message}`);
-    }
-  }
-
   return {
     async createRun(input: CreateRunInput): Promise<WorkflowRun> {
       // When gapArchetype is provided, the run is born awaiting a missing
@@ -240,9 +217,20 @@ export function createWorkflowModule(db: Database): WorkflowModule {
     },
 
     async setTaskStatus(input: SetTaskStatusInput): Promise<void> {
-      await patchRun(input.runId, (row) => ({
-        task_statuses: { ...(row.task_statuses ?? {}), [input.agentId]: input.status },
-      }));
+      // Atomic JSONB merge via Postgres RPC (migration 202604220000006).
+      // The prior read-modify-write pattern (patchRun: SELECT → mutate → UPDATE)
+      // had a race under concurrent writers on the same run — sequential
+      // dispatch hid it, Stage 3.5 parallel auto-mode dispatch would trigger
+      // it. The RPC does `task_statuses || jsonb_build_object(agentId, status)`
+      // inside a single UPDATE; Postgres's row-level lock serializes
+      // overlapping UPDATEs, so no read-before-write is required. Reference:
+      // modular-audit-findings.md § 2.4 WF-F1.
+      const { error } = await db.rpc("set_task_status", {
+        p_run_id: input.runId,
+        p_agent_id: input.agentId,
+        p_status: input.status,
+      });
+      if (error) throw new Error(`[workflow] setTaskStatus failed: ${error.message}`);
     },
 
     async appendSpecialistOutput(input: AppendSpecialistOutputInput): Promise<void> {

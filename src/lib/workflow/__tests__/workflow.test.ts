@@ -72,7 +72,7 @@ describe("createWorkflowModule", () => {
     });
   });
 
-  describe("setTaskStatus", () => {
+  describe("setTaskStatus (WF-F1: atomic JSONB merge via set_task_status RPC)", () => {
     it("updates a single agent's status without disturbing others", async () => {
       const initial = makeWorkflowRunRow({
         id: "run-test",
@@ -84,6 +84,83 @@ describe("createWorkflowModule", () => {
       await mod.setTaskStatus({ runId: "run-test", agentId: "a1", status: "running" });
       const row = rows.find((r) => r.id === "run-test")!;
       expect(row.task_statuses).toEqual({ a1: "running", a2: "pending" });
+    });
+
+    it("calls the set_task_status RPC with p_run_id / p_agent_id / p_status args (no SELECT-then-UPDATE)", async () => {
+      // Regression pin for the patchRun removal. Before WF-F1 the module did
+      // a SELECT followed by an UPDATE; after, it's a single RPC call. A spy
+      // on db.rpc locks in the new shape so a future refactor can't silently
+      // reintroduce read-modify-write.
+      const initial = makeWorkflowRunRow({ id: "run-test", task_statuses: {} });
+      const { db } = createMockWorkflowDb([initial]);
+      const rpcSpy = vi.spyOn(db, "rpc");
+      const mod = createWorkflowModule(db);
+
+      await mod.setTaskStatus({ runId: "run-test", agentId: "a1", status: "running" });
+
+      expect(rpcSpy).toHaveBeenCalledTimes(1);
+      expect(rpcSpy).toHaveBeenCalledWith("set_task_status", {
+        p_run_id: "run-test",
+        p_agent_id: "a1",
+        p_status: "running",
+      });
+    });
+
+    it("rapid sequential writes for different agents preserve all keys (regression pin against the race)", async () => {
+      // Under patchRun, rapid back-to-back writes that interleave could lose
+      // a key when the second write's in-memory snapshot missed the first
+      // write's update. The atomic RPC path can't drop keys — every call
+      // appends via Postgres's JSONB `||` operator inside a single UPDATE.
+      const initial = makeWorkflowRunRow({ id: "run-test", task_statuses: {} });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.setTaskStatus({ runId: "run-test", agentId: "a1", status: "running" });
+      await mod.setTaskStatus({ runId: "run-test", agentId: "a2", status: "running" });
+      await mod.setTaskStatus({ runId: "run-test", agentId: "a3", status: "running" });
+      await mod.setTaskStatus({ runId: "run-test", agentId: "a1", status: "done" });
+
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect(row.task_statuses).toEqual({ a1: "done", a2: "running", a3: "running" });
+    });
+
+    it("concurrent writes for different agents on the same run preserve both keys (Stage 3.5 parallel-dispatch scenario)", async () => {
+      // The race the migration was written to fix: two parallel setTaskStatus
+      // calls for different agents on the same run. Before WF-F1, one key
+      // could clobber the other. With the atomic RPC path, Postgres's
+      // row-level lock serializes overlapping UPDATEs and JSONB `||` appends
+      // both keys deterministically regardless of which UPDATE wins the lock.
+      //
+      // The in-memory mock's dispatchRpc runs each UPDATE synchronously in a
+      // microtask (single-threaded JS), so `||` semantics naturally produce
+      // the merged result — the test pins the invariant "both keys end up
+      // in the map" without depending on JS-level scheduling.
+      const initial = makeWorkflowRunRow({ id: "run-test", task_statuses: {} });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await Promise.all([
+        mod.setTaskStatus({ runId: "run-test", agentId: "maya", status: "running" }),
+        mod.setTaskStatus({ runId: "run-test", agentId: "sam", status: "running" }),
+      ]);
+
+      const row = rows.find((r) => r.id === "run-test")!;
+      expect(row.task_statuses).toEqual({ maya: "running", sam: "running" });
+    });
+
+    it("surfaces RPC errors with a clear [workflow] prefix and the underlying message", async () => {
+      const initial = makeWorkflowRunRow({ id: "run-test" });
+      const { db } = createMockWorkflowDb([initial]);
+      // Force the mock to return an error for this one call.
+      vi.spyOn(db, "rpc").mockResolvedValueOnce({
+        data: null,
+        error: { message: "connection refused" },
+      } as unknown as Awaited<ReturnType<typeof db.rpc>>);
+      const mod = createWorkflowModule(db);
+
+      await expect(
+        mod.setTaskStatus({ runId: "run-test", agentId: "a1", status: "running" }),
+      ).rejects.toThrow("[workflow] setTaskStatus failed: connection refused");
     });
   });
 

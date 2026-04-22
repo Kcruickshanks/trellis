@@ -245,7 +245,7 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 
 ### Database & Workflow
 - `workflow_runs` table stores every dispatch for panel rehydration. `workflow` module owns all reads/writes.
-- `wfSafe(runId, fn)` serializes workflow writes per run. Prevents JSONB read-modify-write races.
+- `setTaskStatus` uses atomic JSONB merge via the `set_task_status` RPC (migration 202604220000006). Other `workflow_runs` writes use direct UPDATE on specific columns and serialize via row-level locks. **Never read-modify-write a JSONB column from JS** — Postgres row locks only serialize individual UPDATEs, not a SELECT-then-UPDATE sequence, so an in-memory merge is a race under concurrent writers (Stage 3.5 parallel dispatch).
 - `messages.workflow_run_id` stamps specialist messages so pill clicks fetch the exact run.
 - **CHECK constraint gotcha**: When adding a new enum value to a TEXT column with `CHECK IN (...)`, widen the constraint in the SAME migration or writes fail silently under try/catch. Always grep for `CHECK.*IN.*(<column>)` first.
 

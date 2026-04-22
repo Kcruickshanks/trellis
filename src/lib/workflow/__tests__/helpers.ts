@@ -300,7 +300,41 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
     return chain;
   }
 
+  // ── RPC dispatch ──────────────────────────────────────────────────────────
+  //
+  // Mirror the Postgres functions the workflow module calls via db.rpc(...).
+  // Currently just `set_task_status` (migration 202604220000006) — replaces
+  // the legacy patchRun read-modify-write on task_statuses JSONB. Server-side
+  // the function does `task_statuses || jsonb_build_object(agent_id, status)`
+  // inside a single UPDATE; we replicate the same semantics in memory so
+  // test setTaskStatus calls exercise the full end-to-end path.
+  async function dispatchRpc(
+    name: string,
+    params: Record<string, unknown>,
+  ): Promise<{ data: null; error: { message: string } | null }> {
+    if (name === "set_task_status") {
+      const runId = params.p_run_id as string;
+      const agentId = params.p_agent_id as string;
+      const status = params.p_status as string;
+      const idx = rows.findIndex((r) => r.id === runId);
+      if (idx === -1) {
+        // Real Postgres `UPDATE … WHERE id = …` returns zero rows, not an
+        // error. Match that — callers treat zero-match as silent no-op.
+        return { data: null, error: null };
+      }
+      const existing = rows[idx].task_statuses ?? {};
+      rows[idx] = {
+        ...rows[idx],
+        task_statuses: { ...existing, [agentId]: status },
+        updated_at: new Date().toISOString(),
+      };
+      return { data: null, error: null };
+    }
+    return { data: null, error: { message: `Unexpected RPC: ${name}` } };
+  }
+
   const db = {
+    rpc: (name: string, params: Record<string, unknown>) => dispatchRpc(name, params),
     from: (table: string) => {
       if (table === "workflow_runs") {
         return {

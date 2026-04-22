@@ -188,3 +188,17 @@ All 19 migrations renamed to 15-digit unique numeric prefixes (`202604040000001_
 New `.github/workflows/db-migrate.yml` runs `supabase db push` on every push to main that touches `supabase/migrations/` or the workflow itself. Manual trigger available via `workflow_dispatch`. Uses three secrets (`SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, `SUPABASE_PROJECT_ID`). Runs BEFORE Vercel deploys, so schema's ready by the time new code boots.
 
 Tests: 342 → 355 (+13 voice-block tests). Typecheck clean. ✅
+
+## WDK Orchestrator Migration Stage 1 + Brief Mirror-Framing Fix — 2026-04-19
+
+First stage of the Vercel Workflow DevKit orchestrator migration (full 4-stage plan lives at `C:\Users\Kyle\.claude\plans\its-fine-i-m-kyle-enchanted-valiant.md`). Zero user-visible change — lays the data-model groundwork that Stages 2–4 depend on. Plus an unrelated prompt fix that shipped alongside.
+
+**(a) Normalized orchestration tables.** Migrations `202604200000001_workflow_normalized_outputs.sql` and `202604200000002_workflow_runs_wdk_and_status.sql` add three tables replacing the `workflow_runs.specialist_outputs` JSONB blob: `workflow_specialist_outputs` (one row per run/agent/revision, UNIQUE on that triple), `workflow_tool_activities` (append-only, one row per tool invocation), `workflow_source_urls` (UNIQUE on `(specialist_output_id, url)` for dedup). Backfill from existing JSONB uses `NOT EXISTS` guards on tool/source inserts so partial re-runs don't duplicate. Second migration adds `wdk_run_id`, `retry_of`, `failure_reason` columns to `workflow_runs` plus widens the status CHECK to include `'failed'` and `'interrupted'` — in the same migration as the new enum values, per the Sprint 2 CHECK constraint gotcha rule.
+
+**(b) Dual-write module.** New `src/lib/workflow/normalized.ts` exposes `createSpecialistOutput` / `appendToolActivity` / `appendSourceUrl` / `updateSpecialistContent` / `markSpecialistDone` / `markSpecialistFailed`. Every method keys off `(runId, agentId)` at the latest revision (Stage 1 always writes `revisionIndex=0`). `src/lib/workflow/index.ts`'s existing JSONB-mutation methods now dual-write — primary JSONB first (UI still reads it through Stage 2), then normalized shadow with a scope-tagged `.catch(console.warn)` so shadow failures don't break the primary path. Layer 2 isolation preserved (workflow module depends only on `db`). `WorkflowRunStatus` widened to cover the new statuses.
+
+**(c) Brief mirror-framing prompt fix.** Added a "CRITICAL — mirror the user's framing" paragraph to the shared Writing briefs rules in `assembleTeamLeadDecision` (`src/lib/orchestrator/prompt-assembler.ts`). Prevents the team lead from inventing specifics the user never stated (model names, version numbers, proper nouns) which narrow specialist scope and can lock them onto stale facts before their search tools even fire. Applies to every brief field across every archetype; includes five cross-archetype examples so Haiku generalizes the principle rather than pattern-matching only on "research" prompts.
+
+Known follow-up (documented in the plan for Stage 3): `workflow_tool_activities` needs `status` + `completed_at` columns for per-tool-call lifecycle — shipped in Stage 3's migration `202604210000001_workflow_tool_activities_lifecycle.sql`.
+
+Tests: 355 → 364 (+9 parity tests in `dual-write.test.ts` verify row-for-row parity between JSONB and normalized tables). Typecheck clean. ✅

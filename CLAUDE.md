@@ -59,11 +59,11 @@ These docs are NOT auto-loaded. Read them when the current task calls for it.
 
 ## Current State (2026-04-21)
 
-- **Active work**: WDK Orchestrator Migration Stage 4 — flag default on for all users, retire legacy `handleMessage` generator, drop `specialist_outputs` JSONB column. Lands one release cycle after Stage 3 dogfood is stable.
-- **Last shipped**: WDK Stage 3 — WDK-based orchestrator behind `USE_WDK_ORCHESTRATOR_USER_IDS` allowlist, tool-activity lifecycle columns, retry-from-step + mid-run reconnect endpoints, team-lead-voiced failure UX (merged 2026-04-21).
-- **Active gaps**: `@workflow/vitest` integration tests (deferred to Stage 3.5 follow-up once step shape is preview-stable). Parallel auto-mode dispatch under WDK (Stage 3.5). PCP chat-time updates (Sprint M). Token budget enforcement (Sprint M.5). Conversation summarization (backlog).
+- **Active work**: End-to-end workflow audit — every route kind (direct / single-agent / team / gap / retry / revision / failure) needs a scenario pass before opening beta access. Handoff at `C:\Users\Kyle\.claude\plans\workflow-audit-handoff.md`.
+- **Last shipped**: WDK Stage 3.5a — streaming-reconnect architecture rewrite (self-describing events, stateless dispatcher, wdkIdx-idempotent append), isLoading-stuck fix (cancel-cascade + onTerminal callback), and conversation title detection fix (isFirstDispatch on assistant-role filter not total length) (merged 2026-04-21).
+- **Active gaps**: Single-agent kickoff chat bubble — WDK's `emitKickoffStep` gates on `plan.kind === "team"` and skips single-agent; legacy emitted one for single-agent too. Defer: decide whether to port or drop the expectation (user call). `@workflow/vitest` integration tests (deferred to Stage 3.5 follow-up). Parallel auto-mode dispatch under WDK (Stage 3.5). PCP chat-time updates (Sprint M). Token budget enforcement (Sprint M.5). Conversation summarization (backlog).
 - **Modules**: 12 active Layer 2 modules.
-- **Tests**: 384 + 11 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
+- **Tests**: 460 + 16 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
 - **Sprint sequence**: WDK Stage 4 → Stage 3.5 (parallel + integration tests) → Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`.
 
 ---
@@ -281,6 +281,35 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 
 When the next sprint ships, the oldest entry rolls to `docs/build-history.md`.
 
+### WDK Orchestrator Migration Stage 3.5a — Streaming reconnect architecture + three follow-on fixes — 2026-04-21
+
+Primary driver: a 19-second mid-stream "hang" surfaced on the first Stage 3 preview test. HAR at `BitSlowHAR.ha` showed Vercel's ~120s streaming cap cutting the POST mid-specialist; the continuity reconnect's 100 events (12 text + 65 source_url + 1 agent_done + 1 task_status + ...) arrived on the wire but never rendered because the fresh SSE processor had no `currentSpecialistAgentId` to route them — agent_start was pre-startIndex and wasn't replayed. Audit plan lives at `C:\Users\Kyle\.claude\plans\review-handoff-prompt-here-tingly-kernighan.md`.
+
+Shipped as 8 commits on `sprint/wdk-stage-3`, squash-merged on 2026-04-21.
+
+**(a) Self-describing SSE events (`types.ts` + `workflow-steps.ts`).** Optional fields added to the `OrchestratorEvent` union: `text`/`agent_done` gain `agentId`, `tool_activity` gains `agentId` + `toolActivityId` + `status` + `completedAt` + `resultPreview`. Kept additive rather than required because the legacy `handleMessage` generator shares the same type and still emits events without these fields. Every WDK emit site in `dispatchSpecialistStep` + `rerunSpecialistStep` updated to populate `agentId` on text/agent_done/tool_activity/source_url. `emitKickoffStep` + `handleFailureStep` get stable `messageId: "kickoff:<runId>"` / `"failure:<runId>"` to extend Commit 9f985e1's team-lead dedup pattern to every chat-bubble surface.
+
+**(b) wdkIdx-idempotent store action (`panel-store.ts`).** New `appendSpecialistText(runId, agentId, delta, wdkIdx)` appends to the tab iff `wdkIdx > tab.lastAppliedWdkIdx` and advances the cursor on apply. New `lastAppliedWdkIdx` field on `SpecialistTab` defaults to 0 on `addSpecialistTab` / `hydrateFromRun` / `resetSpecialistTabForRevision`. The monotonic content guard on `updateSpecialistTabContent` is KEPT — it still protects the legacy processor-accumulated-buffer flush path. Two append models coexist until Stage 4 retires legacy.
+
+**(c) Stateless dispatcher (`sse-processor.ts`).** `text` / `agent_done` / `tool_activity` / `source_url` handlers prefer event-provided `agentId` when present (route directly to store via the new actions); fall back to closure state (currentSpecialistAgentId, accumulated, flushTimer) only for legacy events without the fields. The DB migration for `content_wdk_idx` originally in the plan was DROPPED during implementation — walking through the reconnect-scenario matrix showed the existing `task_status=running` reset path (which now also clears `lastAppliedWdkIdx` after commit 3) handles the cold-open-with-done-specialist edge case natively.
+
+**(d) isLoading cancel-cascade fix (`ChatPanel.tsx`).** Two-layer defense against the reported "input stuck after run completes" symptom, verified via `BugBHAROnWriterFinish.ha`:
+
+- Layer 1: `openReconnectStream`'s finally block tracks `observedTerminal` in a hoisted flag (processor is loop-scoped; can't be read from finally). When any reconnect in the chain sees a terminal sentinel, clear isLoading regardless of `cancelled` — the terminal is ground truth. Previous guard `if (!cancelled) setIsLoading(false)` meant a reconnect cancelled by a trailing Realtime event skipped the clear, and if the last reconnect in a cascade was also cancelled, isLoading stayed stuck.
+- Layer 2: direct `onTerminal` callback on `SseProcessorDeps` fires synchronously the moment any processor sees `done` / `checkpoint` / `run_failed` (gated on `!sawTerminal` to stay idempotent). ChatPanel wires it to `setIsLoading(false)` at every processor construction site. Bypasses the finally-block logic entirely — catches the narrow window where a reconnect with zero events processed before cancellation has `observedTerminal=false` AND `cancelled=true`.
+
+**(e) Conversation title first-dispatch detection fix (`workflow-steps.ts`).** Separate long-running bug Kyle reported mid-sprint: conversations stuck at "New conversation" in sidebar across multiple prior fix attempts. Root cause: `wdk-runner.ts:88` saves the user message to the messages table BEFORE calling `start(orchestratorWorkflow)` (a prior fix to prevent prompts vanishing on mid-run refresh). `loadRunContext`'s `storedMessages.length === 0` check was therefore never true in the WDK path — the user row was already saved. `isFirstDispatch` stayed false, both `updateTitle` call sites (provisional + Haiku-generated) were gated behind it. Fix: swap length-based detection for assistant-role absence — "first orchestrator dispatch" = "no assistant messages yet in this conversation." Guard also adds `!input.retryOfRunId`. Previous attempt at `cdfefe1` looked correct in isolation but never fired because the detection above it was broken.
+
+**What this unlocks:**
+- Stage 3.5 (parallel auto-mode dispatch) — the architecture is parallel-safe; two specialists streaming concurrently each carry their own agentId; tests pin the routing (`sse-processor.test.ts`: "routes concurrent-specialist text to correct tabs via explicit agentId").
+- Execution Theater's per-tool live stats — status + completedAt + resultPreview are plumbed through the wire (emission deferred; needs a `tool_result` chunk from streamAgent).
+- Mobile backgrounding + multi-tab — no special handling needed; reconnect correctness flows from the architecture.
+- BM-Core's review-phase survival across reconnect — falls out of the stateless-routing design.
+
+**Known follow-up (out of scope for this sprint):** WDK's `emitKickoffStep` gates on `plan.kind === "team"` and SKIPS single-agent (workflow.ts:143). Legacy `handleMessage` emitted a kickoff chat bubble for single-agent too (index.ts:1427). Net effect today: pure-research single-agent runs have no team-lead preamble in chat until the synthesis summary at the end. Kyle observed "kickoff missing until refresh" — what he saw after refresh was actually Maya's research content rendering as a pill, not a kickoff. Decide: port single-agent kickoff to WDK for parity, or accept the no-kickoff behavior for single-agent routes. See handoff for the decision.
+
+Tests: 449 → 460 (+11: 6 panel-store wdkIdx-dedup/parallel/revision scenarios, 4 sse-processor stateless-routing/cold-reconnect, 1 legacy-fallback). Typecheck clean. ✅
+
 ### WDK Orchestrator Migration Stage 3 + Sequential source_url fix — 2026-04-21
 
 The actual cutover: interactive and auto modes now run through a Vercel Workflow DevKit workflow when the user's id is on the `USE_WDK_ORCHESTRATOR_USER_IDS` allowlist. Legacy async-generator orchestrator stays behind the flag for one release cycle before Stage 4 retires it. Flag defaults off; zero production behavior change for non-allowlisted users. Shipped in two squash-merged PRs.
@@ -319,19 +348,7 @@ Behavior-preserving read-path migration. The workflow module now sources `Workfl
 
 Tests: 364 → 380 (+12 normalized-read coverage + workflow fallback / revision-dup / partial-drift paths, plus revision-selection pin for Stage 3). Typecheck clean. ✅
 
-### WDK Orchestrator Migration Stage 1 + Brief Mirror-Framing Fix — 2026-04-19
-
-First stage of the Vercel Workflow DevKit orchestrator migration (full 4-stage plan lives at `C:\Users\Kyle\.claude\plans\its-fine-i-m-kyle-enchanted-valiant.md`). Zero user-visible change — lays the data-model groundwork that Stages 2–4 depend on. Plus an unrelated prompt fix that shipped alongside.
-
-**(a) Normalized orchestration tables.** Migrations `202604200000001_workflow_normalized_outputs.sql` and `202604200000002_workflow_runs_wdk_and_status.sql` add three tables replacing the `workflow_runs.specialist_outputs` JSONB blob: `workflow_specialist_outputs` (one row per run/agent/revision, UNIQUE on that triple), `workflow_tool_activities` (append-only, one row per tool invocation), `workflow_source_urls` (UNIQUE on `(specialist_output_id, url)` for dedup). Backfill from existing JSONB uses `NOT EXISTS` guards on tool/source inserts so partial re-runs don't duplicate. Second migration adds `wdk_run_id`, `retry_of`, `failure_reason` columns to `workflow_runs` plus widens the status CHECK to include `'failed'` and `'interrupted'` — in the same migration as the new enum values, per the Sprint 2 CHECK constraint gotcha rule.
-
-**(b) Dual-write module.** New `src/lib/workflow/normalized.ts` exposes `createSpecialistOutput` / `appendToolActivity` / `appendSourceUrl` / `updateSpecialistContent` / `markSpecialistDone` / `markSpecialistFailed`. Every method keys off `(runId, agentId)` at the latest revision (Stage 1 always writes `revisionIndex=0`). `src/lib/workflow/index.ts`'s existing JSONB-mutation methods now dual-write — primary JSONB first (UI still reads it through Stage 2), then normalized shadow with a scope-tagged `.catch(console.warn)` so shadow failures don't break the primary path. Layer 2 isolation preserved (workflow module depends only on `db`). `WorkflowRunStatus` widened to cover the new statuses.
-
-**(c) Brief mirror-framing prompt fix.** Added a "CRITICAL — mirror the user's framing" paragraph to the shared Writing briefs rules in `assembleTeamLeadDecision` (`src/lib/orchestrator/prompt-assembler.ts`). Prevents the team lead from inventing specifics the user never stated (model names, version numbers, proper nouns) which narrow specialist scope and can lock them onto stale facts before their search tools even fire. Applies to every brief field across every archetype; includes five cross-archetype examples so Haiku generalizes the principle rather than pattern-matching only on "research" prompts.
-
-**Known follow-up (documented in the plan for Stage 3):** `workflow_tool_activities` needs `status` + `completed_at` columns for per-tool-call lifecycle. Today the `detail` field is a static `"searching..."` / `"executing..."` string with no completion update — worked when JSONB was opaque, visibly incomplete now that the data is queryable. Ships alongside the WDK orchestrator step rewrite so each tool call becomes its own start/end-memoized step. Required for Execution Theater live stats.
-
-Tests: 355 → 364 (+9 parity tests in `dual-write.test.ts` verify row-for-row parity between JSONB and normalized tables). Typecheck clean. ✅
+*Older entry (WDK Stage 1 — 2026-04-19) moved to `docs/build-history.md`.*
 
 ---
 

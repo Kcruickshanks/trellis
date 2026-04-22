@@ -12,6 +12,7 @@ import { usePanelStore } from "@/stores/panel-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { createSseProcessor } from "./sse-processor";
 import { saveWdkCursor, restoreWdkCursor } from "./wdk-cursor-store";
+import { isTerminalRunStatus } from "./realtime-reconnect-decision";
 import { useWorkflowRunRealtimeTrigger } from "@/hooks/use-workflow-run-realtime-trigger";
 
 interface ApiMessage {
@@ -409,6 +410,29 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
    */
   const handleRealtimeStateChange = useCallback(
     (runId: string, newStatus: string) => {
+      // Terminal transitions (running→done / failed / cancelled / abandoned):
+      // the run is over and will emit no further events. Opening a reconnect
+      // at startIndex past the terminal would hang indefinitely — the server's
+      // `getReadable({startIndex: done+1})` waits for events that'll never
+      // come while the 15s keepalive comment-ping keeps the TCP connection
+      // alive until `maxDuration=300s` fires. Meanwhile openReconnectStream's
+      // synchronous `setIsLoading(true)` locks the message input.
+      //
+      // Correct response: no reconnect. Clear isLoading as a backstop (the
+      // previous stream's terminal sentinel may have been missed — network
+      // blip, backgrounded tab, earlier reconnect cancelled by a sibling
+      // before its `done` arrived). Sync the panel-store runHistory so the
+      // pill reflects the final state without requiring a refresh. See
+      // `realtime-reconnect-decision.ts` for the full rationale.
+      if (isTerminalRunStatus(newStatus)) {
+        console.log(
+          `[chat.realtime] workflow_runs change: runId=${runId.slice(0, 8)} status=${newStatus} — terminal, skipping reconnect (the run is over, server has no more events to stream)`,
+        );
+        setIsLoading(false);
+        usePanelStore.getState().updateRunSummary(runId, { status: newStatus });
+        return;
+      }
+
       console.log(
         `[chat.realtime] workflow_runs change: runId=${runId.slice(0, 8)} status=${newStatus} — triggering reconnect`,
       );

@@ -76,9 +76,21 @@ export async function POST(
         { status: 409 },
       );
     }
-    if (!run.checkpoint || run.checkpoint.decision !== null) {
+    if (!run.checkpoint) {
       return NextResponse.json(
         { error: "No pending checkpoint on this run" },
+        { status: 409 },
+      );
+    }
+    if (run.checkpoint.decision !== null) {
+      // User double-clicked Revise / retry hit us twice / client replayed a
+      // stale POST. The hook either already resumed (see resume_already_resolved
+      // handler below) or this is a race the resumeHook call caught first. Send
+      // a message that tells the client what actually happened instead of
+      // claiming there's no checkpoint at all — matches the phrasing on line
+      // 111 so both resolution paths look the same to operators tailing logs.
+      return NextResponse.json(
+        { error: "Checkpoint already resolved — no further action needed" },
         { status: 409 },
       );
     }

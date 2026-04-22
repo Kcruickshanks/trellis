@@ -274,6 +274,32 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
     };
   }
 
+  // Stage 3.5a+: Supabase `.delete().eq(...)` chain. Mutates `store` in place
+  // by filtering out rows that match every accumulated predicate. Pattern
+  // mirrors buildGenericUpdate — the DELETE is applied when the chain is
+  // awaited (then-able) or implicitly via the return value's error channel.
+  function buildGenericDelete<T extends object>(
+    store: T[],
+    predicates: Array<(r: T) => boolean> = [],
+  ) {
+    const apply = () => {
+      for (let i = store.length - 1; i >= 0; i--) {
+        if (predicates.every((p) => p(store[i]))) {
+          store.splice(i, 1);
+        }
+      }
+    };
+    const chain = {
+      eq: (col: keyof T, val: unknown) =>
+        buildGenericDelete(store, [...predicates, (r) => r[col] === val]),
+      then: (cb: (result: { data: null; error: null }) => void) => {
+        apply();
+        return Promise.resolve({ data: null, error: null }).then(cb);
+      },
+    };
+    return chain;
+  }
+
   const db = {
     from: (table: string) => {
       if (table === "workflow_runs") {
@@ -408,6 +434,9 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
           }),
           // Stage 3: markToolActivityDone/Failed go through update().eq('id', ...)
           update: (data: Partial<ToolActivityRow>) => buildGenericUpdate(store, data),
+          // Stage 3.5a+: createSpecialistOutput resets downstream on retry via
+          // .delete().eq("specialist_output_id", id).
+          delete: () => buildGenericDelete(store),
         };
       }
 
@@ -447,6 +476,9 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
               return Promise.resolve({ data: null, error: null }).then(cb);
             },
           }),
+          // Stage 3.5a+: createSpecialistOutput resets downstream source URLs
+          // on retry/revision via .delete().eq("specialist_output_id", id).
+          delete: () => buildGenericDelete(store),
         };
       }
 

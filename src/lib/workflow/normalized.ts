@@ -173,7 +173,46 @@ export function createNormalizedWrites(db: Database): NormalizedWrites {
           `[workflow.normalized] createSpecialistOutput failed: ${error?.message ?? "no data"}`,
         );
       }
-      return (data as { id: string }).id;
+      const specialistId = (data as { id: string }).id;
+
+      // Stage 3.5a+: clear attached lifecycle rows on UPSERT. Covers two
+      // scenarios:
+      //
+      //  (1) WDK step retry. A transient streamAgent error before any text
+      //      yielded causes WDK to re-run dispatchSpecialistStep from the
+      //      top. The second attempt's streamAgent issues a fresh Anthropic
+      //      call — the tool calls it makes are NEW invocations, not the
+      //      same ones the first attempt made. Without this reset, both
+      //      attempts' rows mingle under the same specialist_output_id and
+      //      Execution Theater shows doubled tool counts.
+      //
+      //  (2) User-initiated revision. rerunSpecialistStep calls
+      //      appendSpecialistOutput for the same (run, agent, revision=0),
+      //      upserting the original row. The revision's tool calls should
+      //      replace the original's in the tab, not concatenate — mirrors
+      //      the client-side `resetSpecialistTabForRevision` behavior in
+      //      panel-store.ts so DB-hydrated state matches live-stream state.
+      //
+      // First-time dispatch is a clean no-op (no rows to clear). Both
+      // deletes target only this specialist_output_id — other specialists
+      // in the same run are untouched. The two deletes are independent so
+      // they run in parallel, halving the added latency on the hot path.
+      const [toolDel, sourceDel] = await Promise.all([
+        db.from("workflow_tool_activities").delete().eq("specialist_output_id", specialistId),
+        db.from("workflow_source_urls").delete().eq("specialist_output_id", specialistId),
+      ]);
+      if (toolDel.error) {
+        throw new Error(
+          `[workflow.normalized] createSpecialistOutput: tool reset failed for ${specialistId}: ${toolDel.error.message}`,
+        );
+      }
+      if (sourceDel.error) {
+        throw new Error(
+          `[workflow.normalized] createSpecialistOutput: source reset failed for ${specialistId}: ${sourceDel.error.message}`,
+        );
+      }
+
+      return specialistId;
     },
 
     async appendToolActivity(input): Promise<string> {

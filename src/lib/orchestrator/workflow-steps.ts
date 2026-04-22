@@ -20,6 +20,7 @@
  * depend on `db`; the orchestrator (Layer 1) wires them together.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { getWritable, FatalError } from "workflow";
 import {
   agentExecution,
@@ -45,6 +46,7 @@ import {
   briefToUserMessage,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+import { createToolLifecycleTracker, type ToolLifecycleWrites } from "./tool-lifecycle";
 import { buildDirectAnswerPrompt } from "../templates/content-team";
 import { ARCHETYPES } from "../agent-management/archetypes";
 import type { ChatMessage, ToolCall } from "../agent-execution/types";
@@ -75,27 +77,99 @@ const ROLE_VERBS: Record<string, string> = {
 };
 
 /**
- * Write a single orchestrator event to the run's default stream. Every step
- * that emits user-visible events calls this. `getWritable()` must only be
- * touched inside step functions — never in the workflow body (determinism).
+ * Per-step shared writer slot, propagated by `withStepWriter`. All
+ * `emitToStream` calls inside a wrapped step reuse the same
+ * `WritableStreamDefaultWriter` — critical for ordering.
+ *
+ * Why this exists
+ * ---------------
+ * WDK's `getWritable()` is NOT idempotent within a run: every call creates a
+ * fresh transform stream + independent flushable pipe that serialize into the
+ * run's server-side event log (see `@workflow/core/dist/step/writable-stream.js`).
+ * When a step emits N events by calling `getWritable()` N times, those pipes
+ * race each other — the ordering of `agent_start`/`text`/`agent_done` at the
+ * server is no longer guaranteed to match the call order.
+ *
+ * Confirmed in production: the 2026-04-22 "kickoff bubble missing" audit finding.
+ * The `emitKickoffStep` step emits `agent_start → text → agent_done` back-to-back
+ * with no intervening async work; the HAR showed the events arrive at server
+ * indices 2/3/4 as agent_start/agent_done/text — text loses the race, arrives
+ * after the client already cleared `currentAgentId` on agent_done, and the
+ * kickoff text is silently discarded.
+ *
+ * Fix architecture
+ * ----------------
+ * Each step body runs inside `withStepWriter(async () => ...)`. The wrapper
+ * opens an `AsyncLocalStorage` scope holding a lazy writer slot. On the first
+ * `emitToStream` call, we acquire the writer; all subsequent calls reuse it.
+ * Writes on a single writer are queued in order by the underlying stream, so
+ * the server sees them in call order. On scope exit, the writer lock is
+ * released so WDK's `pollWritableLock` triggers the flushable-pipe completion.
+ *
+ * Matches the pattern recommended by WDK's own docs
+ * (`workflow/docs/api-reference/workflow/get-writable.mdx`): one writer per
+ * step, hold for the step body, release at end.
+ */
+const stepWriterStore = new AsyncLocalStorage<{
+  writer: WritableStreamDefaultWriter<OrchestratorEvent> | null;
+}>();
+
+/**
+ * Wrap a step body so every `emitToStream` inside it shares one writer. The
+ * writer is lazily acquired on the first emit and released when this wrapper
+ * returns (success or error). Safe to nest — a nested call finds the existing
+ * slot already non-null and reuses it.
+ */
+async function withStepWriter<T>(fn: () => Promise<T>): Promise<T> {
+  // Preserve an existing slot (nested wrapper — outer owns lifecycle).
+  const existing = stepWriterStore.getStore();
+  if (existing) return fn();
+  const slot: { writer: WritableStreamDefaultWriter<OrchestratorEvent> | null } = {
+    writer: null,
+  };
+  return stepWriterStore.run(slot, async () => {
+    try {
+      return await fn();
+    } finally {
+      if (slot.writer) {
+        try {
+          slot.writer.releaseLock();
+        } catch {
+          // Already released (e.g. stream errored) — nothing to do.
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Write a single orchestrator event to the run's default stream. If called
+ * inside a `withStepWriter` scope, reuses the scoped writer — call order is
+ * preserved. Outside that scope (stray caller, future code path) falls back
+ * to the pre-2026-04-22 per-event-writer pattern so behavior is always safe
+ * if less efficient.
  *
  * Write failures propagate — if the stream write fails, the step throws and
  * WDK retries. This is what makes structural events (checkpoint, agent_start,
- * agent_done, done) reliable even under transient stream issues. Previously
- * (2026-04-22 preview) this was wrapped in try/catch to avoid double-dispatch,
- * but that silently lost events like the checkpoint bar trigger. Double-dispatch
- * is now prevented at two layers instead: (a) the partial UNIQUE index on
- * messages + upsert in addMessage dedups rows on retry, and (b) the
- * `hasYieldedText` guard in streaming steps converts throw-after-text to
- * FatalError so retries can't re-run expensive Anthropic calls.
+ * agent_done, done) reliable even under transient stream issues.
  */
 async function emitToStream(event: OrchestratorEvent): Promise<void> {
+  const slot = stepWriterStore.getStore();
+  if (slot) {
+    if (!slot.writer) {
+      slot.writer = getWritable<OrchestratorEvent>().getWriter();
+    }
+    await slot.writer.write(event);
+    return;
+  }
+  // Fallback path (no step wrapper) — semantically identical to the old
+  // helper. Still safe for single-emit callers; not safe for multi-emit
+  // (exactly the bug fixed above). Steps should always wrap with
+  // `withStepWriter`.
   const writer = getWritable<OrchestratorEvent>().getWriter();
   try {
     await writer.write(event);
   } finally {
-    // Releasing the lock is required — otherwise the step's HTTP request
-    // can't terminate even after return. WDK streaming docs warn about this.
     writer.releaseLock();
   }
 }
@@ -103,7 +177,8 @@ async function emitToStream(event: OrchestratorEvent): Promise<void> {
 /**
  * Small standalone step whose only job is emitting one event. Used by the
  * workflow function (which can't touch the stream itself) for structural
- * events between bigger steps.
+ * events between bigger steps. Single emit → no ordering risk, no need for
+ * `withStepWriter`.
  */
 export async function emitEventStep(event: OrchestratorEvent): Promise<void> {
   "use step";
@@ -248,6 +323,49 @@ export function buildToolUsageSummary(outputs: SpecialistDispatchResult[]): stri
     }
   }
   return parts.join(" | ");
+}
+
+/**
+ * Bind the workflow module's `addToolActivity` / `markToolActivityDone`
+ * methods into the abstract `ToolLifecycleWrites` interface the tracker
+ * expects. Two reasons this lives here and not in tool-lifecycle.ts:
+ *   1. Keeps the tracker's test surface free of module-singleton mocks.
+ *   2. Lets callers pass different log prefixes ("dispatchSpecialist" vs
+ *      "rerunSpecialist") so warn lines stay grep-able by step.
+ *
+ * addToolActivity returns `null` on failure (graceful degrade — the tool
+ * icon still shows via legacy-shape SSE, just without lifecycle metadata).
+ * markToolActivityDone silent-warns on failure because the SSE done event
+ * already transitioned the UI; the DB miss only leaves the Execution
+ * Theater partial index stale (cosmetic).
+ */
+function makeToolLifecycleWrites(
+  logPrefix: string,
+  runId: string,
+  agentId: string,
+): ToolLifecycleWrites {
+  return {
+    addToolActivity: async (toolName, detail) =>
+      workflowModule
+        .addToolActivity({ runId, agentId, activity: { toolName, detail } })
+        .catch((err) => {
+          console.warn(
+            `[${logPrefix}] addToolActivity:`,
+            err instanceof Error ? err.message : err,
+          );
+          return null;
+        }),
+    markToolActivityDone: async (toolActivityId) => {
+      await workflowModule
+        .markToolActivityDone({ toolActivityId })
+        .catch((err) =>
+          console.warn(
+            `[${logPrefix}] markToolActivityDone:`,
+            err instanceof Error ? err.message : err,
+          ),
+        );
+    },
+  };
 }
 
 /** Convert SpecialistDispatchResult → AgentOutput shape for review/synthesis. */
@@ -653,45 +771,45 @@ export async function handleGapBlockStep(
   effectiveMessage: string,
 ): Promise<void> {
   "use step";
+  await withStepWriter(async () => {
+    const teamLead = input.team.agents.find((a) => a.isTeamLead);
+    const leadName = teamLead?.name ?? "Team lead";
+    const archetype = missingArchetype.trim().toLowerCase();
 
-  const teamLead = input.team.agents.find((a) => a.isTeamLead);
-  const leadName = teamLead?.name ?? "Team lead";
-  const archetype = missingArchetype.trim().toLowerCase();
+    await workflowModule.markAwaitingGap({ runId: input.trellisRunId, archetype });
 
-  await workflowModule.markAwaitingGap({ runId: input.trellisRunId, archetype });
+    const archetypeLabel = archetype.charAt(0).toUpperCase() + archetype.slice(1);
+    const body = `To do this well I need a ${archetypeLabel} on the team. Once you add one, I'll pick this task up automatically — you won't have to ask again.`;
 
-  const archetypeLabel = archetype.charAt(0).toUpperCase() + archetype.slice(1);
-  const body = `To do this well I need a ${archetypeLabel} on the team. Once you add one, I'll pick this task up automatically — you won't have to ask again.`;
+    // Stable bubble-dedup key — replayed events land on the same bubble.
+    const messageId = `gap:${input.trellisRunId}`;
 
-  // Stable bubble-dedup key — matches synthesizeStep / streamDirectAnswerStep
-  // scheme so event replays don't double up the gap-block team-lead bubble.
-  const messageId = `gap:${input.trellisRunId}`;
+    await emitToStream({
+      type: "agent_start",
+      agent: leadName,
+      role: "Team Lead",
+      runId: input.trellisRunId,
+      messageId,
+    });
+    await emitToStream({ type: "text", content: body, runId: input.trellisRunId, messageId });
 
-  await emitToStream({
-    type: "agent_start",
-    agent: leadName,
-    role: "Team Lead",
-    runId: input.trellisRunId,
-    messageId,
-  });
-  await emitToStream({ type: "text", content: body, runId: input.trellisRunId, messageId });
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        content: `${body}\n\n[CREATE_AGENT]`,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.handleGapBlock] addMessage failed:", err instanceof Error ? err.message : err),
+      );
 
-  await conversationModule
-    .addMessage(input.conversationId, {
-      role: "assistant",
-      content: `${body}\n\n[CREATE_AGENT]`,
-      workflowRunId: input.trellisRunId,
-    })
-    .catch((err) =>
-      console.warn("[wdk.handleGapBlock] addMessage failed:", err instanceof Error ? err.message : err),
-    );
-
-  await emitToStream({ type: "agent_done", agent: leadName, runId: input.trellisRunId, messageId });
-  await emitToStream({
-    type: "gap_suggestion",
-    archetype,
-    userTask: effectiveMessage,
-    pendingRunId: input.trellisRunId,
+    await emitToStream({ type: "agent_done", agent: leadName, runId: input.trellisRunId, messageId });
+    await emitToStream({
+      type: "gap_suggestion",
+      archetype,
+      userTask: effectiveMessage,
+      pendingRunId: input.trellisRunId,
+    });
   });
 }
 
@@ -708,7 +826,7 @@ export async function streamDirectAnswerStep(
   effectiveMessage: string,
 ): Promise<void> {
   "use step";
-
+  return withStepWriter(async () => {
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   if (!teamLead) {
     throw new FatalError("[wdk.streamDirectAnswer] team has no team lead");
@@ -804,6 +922,7 @@ export async function streamDirectAnswerStep(
     }
     throw err;
   }
+  });
 }
 
 /**
@@ -825,7 +944,7 @@ export async function dispatchSpecialistStep(
   context: RunContext,
 ): Promise<SpecialistDispatchResult> {
   "use step";
-
+  return withStepWriter(async () => {
   const agent = input.team.agents.find((a) => a.id === brief.agentId);
   if (!agent) {
     throw new FatalError(`[wdk.dispatchSpecialist] agent ${brief.agentId} not found in team`);
@@ -873,6 +992,16 @@ export async function dispatchSpecialistStep(
   let wasTruncated = false;
   const toolCounts = createToolCounts();
 
+  // Stage 3.5a+: per-tool lifecycle tracked via extracted helper (see
+  // tool-lifecycle.ts for the full rationale + design notes). One tracker
+  // per specialist dispatch — never share across specialists.
+  const toolLifecycle = createToolLifecycleTracker({
+    runId: input.trellisRunId,
+    agentId: agent.id,
+    emit: emitToStream,
+    writes: makeToolLifecycleWrites("wdk.dispatchSpecialist", input.trellisRunId, agent.id),
+  });
+
   try {
     const role = agent.role;
     const verb = ROLE_VERBS[role] ?? "working";
@@ -896,25 +1025,37 @@ export async function dispatchSpecialistStep(
       runId: input.trellisRunId,
     });
 
-    await workflowModule
-      .appendSpecialistOutput({
-        runId: input.trellisRunId,
-        output: {
-          agentId: agent.id,
-          agentName: agent.name,
-          role: agent.role,
-          archetype: agent.archetype ?? undefined,
-          type: "text",
-          content: "",
-          toolActivities: [],
-          sourceUrls: [],
-          status: "running",
-          startedAt: new Date().toISOString(),
-        },
-      })
-      .catch((err) =>
-        console.warn("[wdk.dispatchSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
-      );
+    // Load-bearing: the specialist_output row has to exist for every
+    // downstream write (updateSpecialistContent, addToolActivity,
+    // addSourceUrl, markSpecialistDone) to target. A prior version of this
+    // code wrapped the call in `.catch(warn)` which let a DB-unreachable
+    // error silently cascade — Anthropic would stream content, the user
+    // would see text on screen, and a hard refresh would show an empty
+    // tab because no row was ever persisted. Now throws. Before text has
+    // streamed (always true here — we're pre-stream), the outer catch
+    // re-throws without FatalError conversion, so WDK retries the whole
+    // step. The UPSERT is natural-key idempotent (run, agent, revision) —
+    // retries are safe.
+    await workflowModule.appendSpecialistOutput({
+      runId: input.trellisRunId,
+      output: {
+        agentId: agent.id,
+        agentName: agent.name,
+        role: agent.role,
+        archetype: agent.archetype ?? undefined,
+        type: "text",
+        content: "",
+        toolActivities: [],
+        sourceUrls: [],
+        status: "running",
+        startedAt: new Date().toISOString(),
+      },
+    });
+    // setTaskStatus keeps the silent-catch degrade: it updates the
+    // workflow_runs.task_statuses JSONB map for the panel's task-card
+    // badge. The UI rehydrates this from the specialist row's own status
+    // on refresh, so a silent failure here is cosmetic (stale badge until
+    // the next update).
     await workflowModule
       .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "running" })
       .catch((err) =>
@@ -950,40 +1091,10 @@ export async function dispatchSpecialistStep(
         stepOutputTokens += chunk.outputTokens;
       } else if (chunk.type === "server_tool_start") {
         recordToolUse(toolCounts, chunk.toolName);
-        await emitToStream({
-          type: "tool_activity",
-          toolName: chunk.toolName,
-          detail: "searching...",
-          runId: input.trellisRunId,
-          agentId: agent.id,
-        });
-        await workflowModule
-          .addToolActivity({
-            runId: input.trellisRunId,
-            agentId: agent.id,
-            activity: { toolName: chunk.toolName, detail: "searching..." },
-          })
-          .catch((err) =>
-            console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
-          );
+        await toolLifecycle.open(chunk.toolName, "searching...");
       } else if (chunk.type === "tool_call") {
         recordToolUse(toolCounts, chunk.name);
-        await emitToStream({
-          type: "tool_activity",
-          toolName: chunk.name,
-          detail: "executing...",
-          runId: input.trellisRunId,
-          agentId: agent.id,
-        });
-        await workflowModule
-          .addToolActivity({
-            runId: input.trellisRunId,
-            agentId: agent.id,
-            activity: { toolName: chunk.name, detail: "executing..." },
-          })
-          .catch((err) =>
-            console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
-          );
+        await toolLifecycle.open(chunk.name, "executing...");
       } else if (chunk.type === "source_url") {
         await emitToStream({
           type: "source_url",
@@ -1005,24 +1116,35 @@ export async function dispatchSpecialistStep(
       }
     }
 
+    // Close any tool that's still marked running when the stream ends.
+    // Without this the final tool call on a specialist (e.g., the last
+    // web_fetch before the writer drafts) stays status='running' forever
+    // in the DB — an Execution Theater stat gap that only the audit would
+    // catch.
+    await toolLifecycle.closeLatest();
+
     if (wasTruncated) {
       fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
     }
 
-    await workflowModule
-      .updateSpecialistContent({
-        runId: input.trellisRunId,
-        agentId: agent.id,
-        content: fullContent,
-      })
-      .catch((err) =>
-        console.warn("[wdk.dispatchSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
-      );
-    await workflowModule
-      .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
-      .catch((err) =>
-        console.warn("[wdk.dispatchSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
-      );
+    // Load-bearing: updateSpecialistContent is the ONLY write that
+    // persists the streamed content. Silent-catch here means the user
+    // sees text on screen but DB has an empty row — hard refresh loses
+    // everything. Throw. Because text has already yielded, the outer
+    // try/catch converts to FatalError (WDK won't retry, the user sees
+    // a failure with "Retry from here"). The alternative (retry) would
+    // re-bill Anthropic and produce doubled output.
+    await workflowModule.updateSpecialistContent({
+      runId: input.trellisRunId,
+      agentId: agent.id,
+      content: fullContent,
+    });
+    // Load-bearing: markSpecialistDone flips status='done' which the
+    // retry-from-step flow reads to decide whether to skip this specialist
+    // on a retried run. If this silently fails, a retry would re-dispatch
+    // the specialist even though it succeeded — double-bill + double-output.
+    // Throw. Same FatalError conversion applies as updateSpecialistContent.
+    await workflowModule.markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id });
 
     // addMessage dedups at the DB layer via the partial UNIQUE index on
     // (conversation_id, workflow_run_id, agent_id, role) — see migration
@@ -1095,6 +1217,7 @@ export async function dispatchSpecialistStep(
     }
     throw err;
   }
+  });
 }
 
 /**
@@ -1122,7 +1245,7 @@ export async function rerunSpecialistStep(
   context: RunContext,
 ): Promise<SpecialistDispatchResult> {
   "use step";
-
+  return withStepWriter(async () => {
   const agent = input.team.agents.find((a) => a.id === brief.agentId);
   if (!agent) {
     throw new FatalError(`[wdk.rerunSpecialist] agent ${brief.agentId} not found in team`);
@@ -1134,6 +1257,14 @@ export async function rerunSpecialistStep(
   let fullContent = "";
   let wasTruncated = false;
   const toolCounts = createToolCounts();
+
+  // Stage 3.5a+: per-tool lifecycle — shared helper (see tool-lifecycle.ts).
+  const toolLifecycle = createToolLifecycleTracker({
+    runId: input.trellisRunId,
+    agentId: agent.id,
+    emit: emitToStream,
+    writes: makeToolLifecycleWrites("wdk.rerunSpecialist", input.trellisRunId, agent.id),
+  });
 
   try {
     await emitToStream({
@@ -1188,25 +1319,26 @@ export async function rerunSpecialistStep(
       priorWork,
     );
 
-    await workflowModule
-      .appendSpecialistOutput({
-        runId: input.trellisRunId,
-        output: {
-          agentId: agent.id,
-          agentName: agent.name,
-          role: agent.role,
-          archetype: agent.archetype ?? undefined,
-          type: "text",
-          content: "",
-          toolActivities: [],
-          sourceUrls: [],
-          status: "running",
-          startedAt: new Date().toISOString(),
-        },
-      })
-      .catch((err) =>
-        console.warn("[wdk.rerunSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
-      );
+    // Load-bearing — same rationale as dispatchSpecialistStep. UPSERT on
+    // (run, agent, revision=0) is idempotent; the downstream-reset in
+    // normalized.createSpecialistOutput (Commit 4) clears the original
+    // dispatch's tool_activities + source_urls so the revision starts
+    // with a clean workspace tab both in DB and on screen.
+    await workflowModule.appendSpecialistOutput({
+      runId: input.trellisRunId,
+      output: {
+        agentId: agent.id,
+        agentName: agent.name,
+        role: agent.role,
+        archetype: agent.archetype ?? undefined,
+        type: "text",
+        content: "",
+        toolActivities: [],
+        sourceUrls: [],
+        status: "running",
+        startedAt: new Date().toISOString(),
+      },
+    });
 
     const resolvedTools = toolsModule.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
@@ -1235,40 +1367,10 @@ export async function rerunSpecialistStep(
         stepOutputTokens += chunk.outputTokens;
       } else if (chunk.type === "server_tool_start") {
         recordToolUse(toolCounts, chunk.toolName);
-        await emitToStream({
-          type: "tool_activity",
-          toolName: chunk.toolName,
-          detail: "searching...",
-          runId: input.trellisRunId,
-          agentId: agent.id,
-        });
-        await workflowModule
-          .addToolActivity({
-            runId: input.trellisRunId,
-            agentId: agent.id,
-            activity: { toolName: chunk.toolName, detail: "searching..." },
-          })
-          .catch((err) =>
-            console.warn("[wdk.rerunSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
-          );
+        await toolLifecycle.open(chunk.toolName, "searching...");
       } else if (chunk.type === "tool_call") {
         recordToolUse(toolCounts, chunk.name);
-        await emitToStream({
-          type: "tool_activity",
-          toolName: chunk.name,
-          detail: "executing...",
-          runId: input.trellisRunId,
-          agentId: agent.id,
-        });
-        await workflowModule
-          .addToolActivity({
-            runId: input.trellisRunId,
-            agentId: agent.id,
-            activity: { toolName: chunk.name, detail: "executing..." },
-          })
-          .catch((err) =>
-            console.warn("[wdk.rerunSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
-          );
+        await toolLifecycle.open(chunk.name, "executing...");
       } else if (chunk.type === "source_url") {
         await emitToStream({
           type: "source_url",
@@ -1290,24 +1392,22 @@ export async function rerunSpecialistStep(
       }
     }
 
+    await toolLifecycle.closeLatest();
+
     if (wasTruncated) {
       fullContent += "\n\n[Note: This response was cut off before it could finish.]";
     }
 
-    await workflowModule
-      .updateSpecialistContent({
-        runId: input.trellisRunId,
-        agentId: agent.id,
-        content: fullContent,
-      })
-      .catch((err) =>
-        console.warn("[wdk.rerunSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
-      );
-    await workflowModule
-      .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
-      .catch((err) =>
-        console.warn("[wdk.rerunSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
-      );
+    // Load-bearing — same rationale as dispatchSpecialistStep.
+    // updateSpecialistContent persists the revised output; markSpecialistDone
+    // signals retry-safety downstream. Both throw on DB failure so the
+    // revision's state is consistent across UI + DB.
+    await workflowModule.updateSpecialistContent({
+      runId: input.trellisRunId,
+      agentId: agent.id,
+      content: fullContent,
+    });
+    await workflowModule.markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id });
 
     // Intentionally NOT writing a new chat message. Revisions update the
     // workspace panel only; the chat keeps one assistant bubble per original
@@ -1354,6 +1454,7 @@ export async function rerunSpecialistStep(
     }
     throw err;
   }
+  });
 }
 
 /** Small step: persist + emit a checkpoint bar for the workflow body's hook. */
@@ -1415,47 +1516,44 @@ export async function emitKickoffStep(
   kickoffMessage: string,
 ): Promise<void> {
   "use step";
+  await withStepWriter(async () => {
+    const teamLead = input.team.agents.find((a) => a.isTeamLead);
+    const leadName = teamLead?.name ?? "Trellis";
 
-  const teamLead = input.team.agents.find((a) => a.isTeamLead);
-  const leadName = teamLead?.name ?? "Trellis";
+    // Stable messageId so replayed events during a reconnect hit the same
+    // chat bubble on the client (dedup by id in the setMessages reducer).
+    const messageId = `kickoff:${input.trellisRunId}`;
 
-  // Stage 3.5a: stable messageId so if the kickoff's agent_start/text/agent_done
-  // replay during a reconnect (e.g., fresh mount opening a reconnect from
-  // index 0), the client dedups onto the same chat bubble instead of creating
-  // a duplicate. Same pattern as synthesizeStep / streamDirectAnswerStep
-  // (Commit 9f985e1 extended dedup to team-lead summaries; this extends it
-  // to the kickoff bubble for symmetry).
-  const messageId = `kickoff:${input.trellisRunId}`;
-
-  await emitToStream({
-    type: "agent_start",
-    agent: leadName,
-    role: "Team Lead",
-    runId: input.trellisRunId,
-    messageId,
-  });
-  await emitToStream({
-    type: "text",
-    content: kickoffMessage,
-    runId: input.trellisRunId,
-    messageId,
-  });
-  await emitToStream({
-    type: "agent_done",
-    agent: leadName,
-    runId: input.trellisRunId,
-    messageId,
-  });
-
-  await conversationModule
-    .addMessage(input.conversationId, {
-      role: "assistant",
+    await emitToStream({
+      type: "agent_start",
+      agent: leadName,
+      role: "Team Lead",
+      runId: input.trellisRunId,
+      messageId,
+    });
+    await emitToStream({
+      type: "text",
       content: kickoffMessage,
-      workflowRunId: input.trellisRunId,
-    })
-    .catch((err) =>
-      console.warn("[wdk.emitKickoff] addMessage:", err instanceof Error ? err.message : err),
-    );
+      runId: input.trellisRunId,
+      messageId,
+    });
+    await emitToStream({
+      type: "agent_done",
+      agent: leadName,
+      runId: input.trellisRunId,
+      messageId,
+    });
+
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        content: kickoffMessage,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.emitKickoff] addMessage:", err instanceof Error ? err.message : err),
+      );
+  });
 }
 
 /**
@@ -1474,7 +1572,7 @@ export async function reviewOutputsStep(
   question?: string;
 }> {
   "use step";
-
+  return withStepWriter(async () => {
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   if (!teamLead) throw new FatalError("[wdk.review] team has no team lead");
 
@@ -1600,6 +1698,7 @@ export async function reviewOutputsStep(
   // fall through (handled by workflow.ts).
 
   return parsed;
+  });
 }
 
 /**
@@ -1615,7 +1714,7 @@ export async function synthesizeStep(
   context: RunContext,
 ): Promise<void> {
   "use step";
-
+  return withStepWriter(async () => {
   const teamLead = input.team.agents.find((a) => a.isTeamLead);
   if (!teamLead) throw new FatalError("[wdk.synthesize] team has no team lead");
 
@@ -1719,6 +1818,7 @@ export async function synthesizeStep(
     }
     throw err;
   }
+  });
 }
 
 /** Finalize: mark run done + emit final SSE event. */
@@ -1747,67 +1847,66 @@ export async function handleFailureStep(
   completedAgentIds?: string[],
 ): Promise<void> {
   "use step";
+  await withStepWriter(async () => {
+    await workflowModule
+      .setFailureStatus({ runId: input.trellisRunId, reason })
+      .catch((err) =>
+        console.warn("[wdk.handleFailure] setFailureStatus:", err instanceof Error ? err.message : err),
+      );
 
-  await workflowModule
-    .setFailureStatus({ runId: input.trellisRunId, reason })
-    .catch((err) =>
-      console.warn("[wdk.handleFailure] setFailureStatus:", err instanceof Error ? err.message : err),
+    const teamLead = input.team.agents.find((a) => a.isTeamLead);
+    const leadName = teamLead?.name ?? "Team lead";
+
+    const { phaseBlurb, preservedBlurb } = buildFailureBlurbs(
+      failedAtStep,
+      briefs,
+      completedAgentIds,
+      input.team,
     );
+    const body = preservedBlurb
+      ? `Something went wrong ${phaseBlurb}. ${preservedBlurb} I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`
+      : `Something went wrong ${phaseBlurb}. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`;
 
-  const teamLead = input.team.agents.find((a) => a.isTeamLead);
-  const leadName = teamLead?.name ?? "Team lead";
+    const messageId = `failure:${input.trellisRunId}`;
 
-  const { phaseBlurb, preservedBlurb } = buildFailureBlurbs(
-    failedAtStep,
-    briefs,
-    completedAgentIds,
-    input.team,
-  );
-  const body = preservedBlurb
-    ? `Something went wrong ${phaseBlurb}. ${preservedBlurb} I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`
-    : `Something went wrong ${phaseBlurb}. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`;
-
-  // Stage 3.5a: stable messageId for dedup on reconnect replay (same pattern
-  // as emitKickoffStep / synthesizeStep / streamDirectAnswerStep).
-  const messageId = `failure:${input.trellisRunId}`;
-
-  await emitToStream({
-    type: "agent_start",
-    agent: leadName,
-    role: "Team Lead",
-    runId: input.trellisRunId,
-    messageId,
-  });
-  await emitToStream({
-    type: "text",
-    content: body,
-    runId: input.trellisRunId,
-    messageId,
-  });
-  await emitToStream({
-    type: "agent_done",
-    agent: leadName,
-    runId: input.trellisRunId,
-    messageId,
-  });
-
-  await conversationModule
-    .addMessage(input.conversationId, {
-      role: "assistant",
+    await emitToStream({
+      type: "agent_start",
+      agent: leadName,
+      role: "Team Lead",
+      runId: input.trellisRunId,
+      messageId,
+    });
+    await emitToStream({
+      type: "text",
       content: body,
-      workflowRunId: input.trellisRunId,
-    })
-    .catch((err) =>
-      console.warn("[wdk.handleFailure] addMessage:", err instanceof Error ? err.message : err),
-    );
+      runId: input.trellisRunId,
+      messageId,
+    });
+    await emitToStream({
+      type: "agent_done",
+      agent: leadName,
+      runId: input.trellisRunId,
+      messageId,
+    });
 
-  await emitToStream({
-    type: "run_failed",
-    runId: input.trellisRunId,
-    step: failedAtStep,
-    reason,
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        content: body,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.handleFailure] addMessage:", err instanceof Error ? err.message : err),
+      );
+
+    await emitToStream({
+      type: "run_failed",
+      runId: input.trellisRunId,
+      step: failedAtStep,
+      reason,
+    });
+    await emitToStream({ type: "done" });
   });
-  await emitToStream({ type: "done" });
 }
 
 /**

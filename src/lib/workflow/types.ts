@@ -247,6 +247,23 @@ export interface MarkSpecialistDoneInput {
   agentId: string;
 }
 
+/**
+ * Stage 3.5+: each tool call is a two-phase lifecycle on
+ * workflow_tool_activities. `appendToolActivity` inserts with status='running'
+ * and returns the row id; `markToolActivityDone` / `markToolActivityFailed`
+ * stamp the terminal state + completed_at. Powers Execution Theater live
+ * stats and unblocks the Stage 3.5a `tool_activity` SSE done emit.
+ */
+export interface MarkToolActivityDoneInput {
+  toolActivityId: string;
+  resultPreview?: string;
+}
+
+export interface MarkToolActivityFailedInput {
+  toolActivityId: string;
+  reason: string;
+}
+
 export interface SetReviewInput {
   runId: string;
   verdict: ReviewVerdict;
@@ -337,7 +354,14 @@ export interface WorkflowModule {
   setTaskStatus(input: SetTaskStatusInput): Promise<void>;
   appendSpecialistOutput(input: AppendSpecialistOutputInput): Promise<void>;
   updateSpecialistContent(input: UpdateSpecialistContentInput): Promise<void>;
-  addToolActivity(input: AddToolActivityInput): Promise<void>;
+  /**
+   * Create a new workflow_tool_activities row with status='running' and
+   * return its id so the caller can transition it to done/failed when the
+   * tool call finishes. Stage 3.5a+.
+   */
+  addToolActivity(input: AddToolActivityInput): Promise<string>;
+  markToolActivityDone(input: MarkToolActivityDoneInput): Promise<void>;
+  markToolActivityFailed(input: MarkToolActivityFailedInput): Promise<void>;
   addSourceUrl(input: AddSourceUrlInput): Promise<void>;
   markSpecialistDone(input: MarkSpecialistDoneInput): Promise<void>;
   setReview(input: SetReviewInput): Promise<void>;

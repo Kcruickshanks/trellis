@@ -57,14 +57,14 @@ These docs are NOT auto-loaded. Read them when the current task calls for it.
 
 ---
 
-## Current State (2026-04-21)
+## Current State (2026-04-22)
 
-- **Active work**: End-to-end workflow audit — every route kind (direct / single-agent / team / gap / retry / revision / failure) needs a scenario pass before opening beta access. Handoff at `C:\Users\Kyle\.claude\plans\workflow-audit-handoff.md`.
-- **Last shipped**: WDK Stage 3.5a — streaming-reconnect architecture rewrite (self-describing events, stateless dispatcher, wdkIdx-idempotent append), isLoading-stuck fix (cancel-cascade + onTerminal callback), and conversation title detection fix (isFirstDispatch on assistant-role filter not total length) (merged 2026-04-21).
-- **Active gaps**: Single-agent kickoff chat bubble — WDK's `emitKickoffStep` gates on `plan.kind === "team"` and skips single-agent; legacy emitted one for single-agent too. Defer: decide whether to port or drop the expectation (user call). `@workflow/vitest` integration tests (deferred to Stage 3.5 follow-up). Parallel auto-mode dispatch under WDK (Stage 3.5). PCP chat-time updates (Sprint M). Token budget enforcement (Sprint M.5). Conversation summarization (backlog).
+- **Active work**: Beta-readiness cleanup done. Workflow audit sprint shipped to `main` (2026-04-22) — 10 commits covering orchestration hygiene fixes + three root-cause bugs in the streaming layer surfaced during preview testing. Ready to start Stage 3.5 or a wider modular audit (see `docs/roadmap-post-phase11.md` for the call).
+- **Last shipped**: Workflow audit — end-to-end code walk + 10 fix/refactor/test commits. Orchestration hygiene: single-agent kickoff port, `tool_activity` done lifecycle, silent-catch tightening, specialist-retry downstream reset, 409 message split, tool-lifecycle tracker extraction, audit regression pins. Streaming/reconnect root-cause fixes: getWritable race (one writer per step via AsyncLocalStorage), fetch abort on reconnect cancel (AbortController), unified reconnect ownership (all 4 trigger sources now route through `startTrackedReconnect`). Details in `C:\Users\Kyle\.claude\plans\workflow-audit-findings.md`.
+- **Active gaps**: `@workflow/vitest` integration tests covering full workflow scenarios (audit added workflow-module DB-layer + tracker-closure regression pins only; full scenario coverage stays deferred to Stage 3.5). Parallel auto-mode dispatch under WDK (Stage 3.5). PCP chat-time updates (Sprint M). Token budget enforcement (Sprint M.5). Conversation summarization (backlog). Plus six latent risks logged in the audit findings doc for future-sprint triage.
 - **Modules**: 12 active Layer 2 modules.
-- **Tests**: 460 + 16 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
-- **Sprint sequence**: WDK Stage 4 → Stage 3.5 (parallel + integration tests) → Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`.
+- **Tests**: 476 + 16 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
+- **Sprint sequence**: Stage 3.5 (parallel + `@workflow/vitest` integration tests) → Stage 4 (legacy retirement) → Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`. (Sprint order adjusted post-audit: Stage 3.5 before Stage 4 — legacy retirement shouldn't precede parallel-dispatch + integration coverage.)
 
 ---
 
@@ -281,6 +281,39 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 
 When the next sprint ships, the oldest entry rolls to `docs/build-history.md`.
 
+### Workflow audit — end-to-end route-kind code walk + 10 orchestration / streaming fixes — 2026-04-22
+
+Audit driven by the 2026-04-21 handoff at `C:\Users\Kyle\.claude\plans\workflow-audit-handoff.md`: walk every route kind (direct / single-agent / team / gap / retry / revision / failure) against expected behavior before opening beta access. The audit turned up 5 pre-known hygiene gaps + 3 latent root-cause bugs in the Stage 3.5a streaming layer that escaped the prior sprint's test coverage.
+
+Shipped as 10 commits on `sprint/workflow-audit`, squash-merged to main on 2026-04-22. Full findings + scenario matrix at `C:\Users\Kyle\.claude\plans\workflow-audit-findings.md`.
+
+**(a) Single-agent kickoff port.** WDK's `emitKickoffStep` in `workflow.ts:143` gated on `plan.kind === "team"` — dropped single-agent from kickoff parity with legacy `handleMessage`. One-line widening; `emitKickoffStep` itself is agent-agnostic and uses stable `messageId="kickoff:<runId>"` for reconnect dedup.
+
+**(b) `tool_activity` done lifecycle.** Migration 202604210000001 had added `status`/`completed_at`/`result_preview` columns anticipating two-phase lifecycle, but the orchestrator never emitted the `done` phase — rows stayed `status='running'` forever, partial index `idx_wta_running_by_run` matched every row, Execution Theater live-stats query useless. Root cause: Anthropic's stream doesn't emit `server_tool_result` chunks (the type in `agent-execution/types.ts` exists but nothing emits it). Fix: `pendingTool` cursor in dispatch / rerun steps, closed on next-tool-start or loop-exit. `addToolActivity` now returns the row id; new `markToolActivityDone` / `markToolActivityFailed` on the workflow module. Later refactored into `src/lib/orchestrator/tool-lifecycle.ts` (shared by both steps) with 8 direct unit tests.
+
+**(c) Load-bearing silent-catch cleanup.** `appendSpecialistOutput`, `updateSpecialistContent`, `markSpecialistDone` in dispatch + rerun (6 sites) were wrapped in `.catch(warn)` — a DB-unreachable error during a stream would silently drop the specialist's output while the user saw text on screen. Now throw: before text yielded, WDK retries the whole step (UPSERT is idempotent); after text, `hasYieldedText` guard converts to `FatalError` → user-visible failure + retry button. Cosmetic writes (logTokens, setTaskStatus, addToolActivity, addSourceUrl) keep the silent-warn degrade with inline comments explaining each case.
+
+**(d) Specialist retry / revision downstream reset.** When `createSpecialistOutput` UPSERTs onto an existing `(run, agent, revision=0)` row — either WDK step retry after a transient stream error, or `rerunSpecialistStep` for a user/team-lead revision — the attached `workflow_tool_activities` + `workflow_source_urls` rows from the prior attempt are now cleared in the same call (parallel `DELETE`s via `Promise.all`). Without this, retry-attempt tool activities mingled with failed-first-attempt rows under the same `specialist_output_id` — Execution Theater showed doubled tool counts. Mirrors the client-side `resetSpecialistTabForRevision` so DB-hydrated state matches live-stream state. First-time dispatch is a clean no-op (nothing to delete).
+
+**(e) Checkpoint 409 message split.** `api/checkpoint/[runId]/route.ts:79` combined two different states (`!run.checkpoint` vs `run.checkpoint.decision !== null`) into one ambiguous "No pending checkpoint" 409. Now split — "already resolved" case returns copy matching line 111's phrasing so operators tailing logs see both paths identically.
+
+**(f) `getWritable()` race root-cause fix (streaming layer).** Surfaced by Kyle's "kickoff bubble missing" preview test. WDK's `getWritable()` creates a **new transform stream + independent flushable pipe on every call** (see `@workflow/core/dist/step/writable-stream.js`). The prior `emitToStream` helper called `getWritable()` per event — 3 back-to-back emits in `emitKickoffStep` each got their own pipe, the pipes raced, and `text` lost to `agent_done` at the server event log (HAR confirmed: `_wdkIdx=2/3/4` as start/done/text). Client's `agent_done` cleared `currentAgentId` before `text` arrived → text silently dropped. Same latent race in every step with back-to-back emits (handleGapBlockStep, handleFailureStep, dispatchSpecialistStep, rerunSpecialistStep, synthesizeStep, streamDirectAnswerStep, reviewOutputsStep). Fix: `AsyncLocalStorage`-scoped `withStepWriter` wrapper. On first `emitToStream` call inside a wrapped step, acquire one writer; all subsequent calls reuse it; lock released on scope exit. Every multi-emit step body wrapped. Single-emit steps (`emitEventStep`, `emitCheckpointPrepStep`, `resolveCheckpointStep`) don't need it. Matches WDK's own documented pattern (one writer per step).
+
+**(g) Reconnect fetch AbortController (streaming layer).** Surfaced by Kyle's "status messages appear twice" preview test. `openReconnectStream`'s `fetch()` had no `AbortSignal` — the `cancelled = true` boolean only gated the top-of-loop check, so an in-flight HTTP connection kept delivering events to `processEvent` until Vercel's 120s streaming cap. HAR showed 4 concurrent "cancelled" reconnects all at `startIndex=713`, all replaying `wdkIdx=715` "Alex is writing..." to the React state. Fix: per-reconnect `AbortController`, call `abort()` in the cleanup function. Server-side the ReadableStream's `controller.enqueue` throws → catch + finally release the WDK reader lock → stream dies. `AbortError` in the catch path is now explicitly swallowed so normal reconnect rotation doesn't trigger the "Lost connection" toast.
+
+**(h) Unified reconnect ownership (streaming layer).** The AbortController fix still left a split-ownership problem: 4 reconnect trigger sources (`handleSend` continuity, Realtime, mount reconnect, checkpoint-resolve effect) used 2 different tracking mechanisms — the first two shared `activeChainReconnectCleanupRef`; the other two each owned their own useEffect-local lifecycle and had no cross-awareness. When a checkpoint resolved, Realtime fired (workflow_runs `held→running`) + the checkpoint-resolve effect fired, both opened reconnects at near-identical startIndices, neither cancelled the other. HAR confirmed two overlapping streams (`req[8]` + `req[11]`) both delivering `wdkIdx 363–376`. Fix: single `startTrackedReconnect(runId, startIndex, opts)` helper in ChatPanel. All 4 trigger sources route through it. It cancels whatever's in the ref before storing itself; returned cleanup is ref-aware (only clears the ref if the caller is still the current one — a superseding trigger's entry isn't wiped by a late effect cleanup). By construction: at most one reconnect is live per ChatPanel at any time.
+
+**(i) Tool-lifecycle tracker extraction (refactor).** Mid-sprint code-review catch: the `pendingTool` + `closeLatestTool` closure shipped in (b) was duplicated ~30 lines across `dispatchSpecialistStep` + `rerunSpecialistStep`. Extracted to `src/lib/orchestrator/tool-lifecycle.ts` as `createToolLifecycleTracker({ runId, agentId, emit, writes })`. Abstract `ToolLifecycleWrites` interface so tests swap in fakes without touching the workflow-module singleton; `makeToolLifecycleWrites(logPrefix, runId, agentId)` binding in workflow-steps.ts handles the silent-warn degrade. Dropped 162 net lines on workflow-steps.ts. 8 new unit tests for the tracker's closure contract.
+
+**(j) Regression pins.** 8 new tests in `src/lib/workflow/__tests__/audit-regressions.test.ts` at the workflow-module DB layer covering commits (b) + (d): `addToolActivity` returns the new row id, `markToolActivityDone`/`markToolActivityFailed` stamp fields correctly, retry/revision clears prior tool_activities + source_urls, per-specialist isolation (one retry doesn't wipe sibling specialists), first-time dispatch is a no-op.
+
+**What this unlocks:**
+- Stage 3.5 (parallel auto-mode dispatch + `@workflow/vitest` integration tests) — with the streaming layer's ownership now structurally safe, parallel specialists streaming concurrently doesn't risk the same race/overlap class that this audit surfaced.
+- Stage 4 (legacy retirement) — WDK path is now provably safer than before; legacy `handleMessage` can be retired after Stage 3.5 without regressing functionality.
+- Execution Theater — `tool_activity` lifecycle is plumbed end-to-end (DB columns populated, SSE emits carry `status`+`completedAt`+`resultPreview`); live stats queryable without stale-running false positives.
+
+Tests: 460 → 476 (+8 tracker unit tests, +8 audit regression tests). Typecheck clean. ✅
+
 ### WDK Orchestrator Migration Stage 3.5a — Streaming reconnect architecture + three follow-on fixes — 2026-04-21
 
 Primary driver: a 19-second mid-stream "hang" surfaced on the first Stage 3 preview test. HAR at `BitSlowHAR.ha` showed Vercel's ~120s streaming cap cutting the POST mid-specialist; the continuity reconnect's 100 events (12 text + 65 source_url + 1 agent_done + 1 task_status + ...) arrived on the wire but never rendered because the fresh SSE processor had no `currentSpecialistAgentId` to route them — agent_start was pre-startIndex and wasn't replayed. Audit plan lives at `C:\Users\Kyle\.claude\plans\review-handoff-prompt-here-tingly-kernighan.md`.
@@ -334,25 +367,7 @@ The actual cutover: interactive and auto modes now run through a Vercel Workflow
 
 Tests: 381 → 384 (+3 workflow-steps unit tests for the pure helpers; full `@workflow/vitest` integration suite deferred to 3.5). Typecheck clean. ✅
 
-### WDK Orchestrator Migration Stage 2 — 2026-04-19
-
-Behavior-preserving read-path migration. The workflow module now sources `WorkflowRun.specialistOutputs` from the Stage 1 normalized tables instead of parsing the legacy `specialist_outputs` JSONB column. Zero user-visible change — every downstream consumer (TaskPanel, SpecialistTabContent, RunHistoryStrip, MessageBubble, ChatPanel hydration) reads the same nested `SpecialistOutput[]` shape. Dual-write from Stage 1 stays unchanged; JSONB is now a read-only safety net until Stage 4 drops it.
-
-**(a) `getSpecialistOutputsForRun` in `src/lib/workflow/normalized.ts`.** Three indexed SELECTs (one per table) then in-memory join keyed on `specialist_output_id`, sorted `started_at`/`created_at` ASC to preserve insertion order. Dedups by `agent_id` picking highest `revision_index` — Stage 1 only writes revision 0 so it's a no-op today, but the logic is future-safe for Stage 3's revise-specialist step. Maps the normalized `failed` status to the UI's `done` state for Stage 2 (failure UI lands in Stage 3); `failure_reason` stays captured server-side for audit. Optional fields (`archetype`, `endedAt`, `title`, `toolName`) are conditionally spread instead of set to `null` so consumers match the JSONB-parse shape exactly.
-
-**(b) Wired read path via `hydrateRun` helper in `src/lib/workflow/index.ts`.** `getRunById` / `getRunsByConversation` / `getLatestForConversation` all flow through it. Fallback guard triggers on **unique-agent-id shortfall** rather than raw length comparison: the HITL revision path (`rerunSpecialist`) calls `appendSpecialistOutput` a second time for the same agent, which appends a duplicate JSONB entry while the normalized table stays at one row per `(run, agent, revision)` via upsert. A raw length check would mis-fire on every revised run — the unique-agent count correctly captures the real invariant: "every agent that has JSONB output has normalized output." Fallback emits `[workflow.readFallback] run=X normalized=N jsonb_agents=M` when normalized is missing an agent JSONB saw (catches any Stage 1 dual-write that silently dropped its shadow copy under `.catch(warn)`).
-
-**(c) Mock helpers extended.** `createMockWorkflowDb` gained `select` chains on `workflow_tool_activities` and `workflow_source_urls` plus monotonic timestamps on insert so `order by started_at` / `order by created_at` sorts deterministically in back-to-back fixtures (real DB won't hit same-millisecond inserts, but fast JS tests do). No production code depends on the mock.
-
-**Known pre-existing bug surfaced during preview (deferred to follow-up):** sequential team pipelines persist `source_url` to the DB via `workflow.addSourceUrl` but never yield the `source_url` SSE event to the client (`src/lib/orchestrator/index.ts:1745-1755`, existing comment says "sequential path wasn't previously yielding source_url events ... Keeping parity with existing behavior"). Result: during live streaming of a sequential Researcher → Writer run, the "Deep Research" pill renders via the non-expandable count-only fallback (`×N` with no arrow) because `specialistTabs[i].sourceUrls` never populates. Hard refresh rehydrates from the DB → pill becomes expandable. Fix is a single `yield { type: "source_url", url, title, toolName, runId, agentId }` alongside the existing persist. Parallel + `handleSingleAgent` paths already do both — sequential is the lone gap. Will ship in a small companion PR before Stage 3.
-
-Tests: 364 → 380 (+12 normalized-read coverage + workflow fallback / revision-dup / partial-drift paths, plus revision-selection pin for Stage 3). Typecheck clean. ✅
-
-*Older entry (WDK Stage 1 — 2026-04-19) moved to `docs/build-history.md`.*
-
----
-
-*Older entries (Voice & Personality Block + Profile Editor + Supabase Auto-Migration — 2026-04-19) moved to `docs/build-history.md`.*
+*Older entries (WDK Stage 2 — 2026-04-19; WDK Stage 1 + Brief Mirror-Framing — 2026-04-19; Voice & Personality Block + Profile Editor + Supabase Auto-Migration — 2026-04-19) moved to `docs/build-history.md`.*
 
 ---
 

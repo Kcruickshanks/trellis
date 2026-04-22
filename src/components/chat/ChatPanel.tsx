@@ -128,6 +128,20 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       opts: { waitingMessage?: string; label?: string } = {},
     ): (() => void) => {
       let cancelled = false;
+      // 2026-04-22 fix: dedicated AbortController per reconnect. Without
+      // this, setting `cancelled = true` only kills the dispatch loop's
+      // top-of-iteration check — the in-flight fetch keeps streaming and
+      // `reader.read()` keeps resolving, so a "cancelled" reconnect still
+      // delivers events to `processEvent` until the server closes the
+      // connection (which can be 120s on Vercel). Multiple concurrent
+      // triggers (Realtime, continuity, checkpoint-resolve, mount) then
+      // stack up live readers all consuming the same event range — that's
+      // where the duplicated `status` messages in Kyle's 2026-04-22 HAR
+      // came from (four concurrent reconnects at startIndex=713 all
+      // replaying `wdkIdx=715` "Alex is writing..."). Aborting the fetch
+      // on cancel closes the TCP connection; server-side the controller's
+      // enqueue throws and its finally block releases the WDK reader lock.
+      const abort = new AbortController();
       const waitingMessage = opts.waitingMessage;
       const waitingMsgId = waitingMessage ? uuid() : null;
       const logLabel = opts.label ?? "reconnect";
@@ -182,6 +196,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
 
             const res = await fetch(
               `/api/chat/stream?runId=${runId}&startIndex=${currentStartIndex}`,
+              { signal: abort.signal },
             );
             if (!res.ok || !res.body) {
               throw new Error(`HTTP ${res.status}`);
@@ -252,7 +267,15 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
             );
           }
         } catch (err) {
-          fatalError = err;
+          // AbortError is the expected exit when cancel() fires — swallow it
+          // so we don't toast on normal reconnect rotation. Anything else
+          // still flows to the fatalError UX.
+          const isAbort =
+            (err as { name?: string } | null)?.name === "AbortError" ||
+            abort.signal.aborted;
+          if (!isAbort) {
+            fatalError = err;
+          }
         } finally {
           // Stage 3.5a-post-fix: isLoading lifecycle must survive the
           // cancel-cascade pattern where multiple Realtime events at end of
@@ -300,6 +323,18 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
 
       return () => {
         cancelled = true;
+        // Abort the in-flight fetch so its reader stops delivering events
+        // to `processEvent`. Without this, a "cancelled" reconnect keeps
+        // draining its HTTP response for up to 120s (Vercel's streaming
+        // cap) and each chunk hits the processor alongside the replacement
+        // reconnect's own events — the duplicate-delivery mechanism behind
+        // 2026-04-22's doubled status messages.
+        try {
+          abort.abort();
+        } catch {
+          // abort() throws on already-aborted controller in some runtimes;
+          // safe to ignore — idempotent cancellation is the goal.
+        }
         if (waitingMsgId) {
           setMessages((prev) => prev.filter((m) => m.id !== waitingMsgId));
         }
@@ -309,12 +344,52 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
   );
 
   /**
-   * Stage 3.5a-3: tracks a chain-reconnect kicked off from handleSend so
-   * cleanup fires if the user navigates away (conversationId change) or
-   * the component unmounts during the reconnect. Written by handleSend's
-   * finally block; read by the conversation-change effect below.
+   * Single source of truth for "the reconnect currently holding this
+   * ChatPanel's live-stream connection." Every trigger that opens a
+   * reconnect (handleSend continuity, Realtime, checkpoint-resolve effect,
+   * mount-hydrate) routes through `startTrackedReconnect` below, which
+   * cancels whatever was in this ref before storing itself. That
+   * eliminates the previous split-ownership pattern where mount + checkpoint-
+   * resolve used useEffect-local variables and didn't cancel Realtime /
+   * continuity reconnects (and vice versa).
+   *
+   * Previous bug: user clicks Continue at a checkpoint → Realtime fires on
+   * the status=held→running change and opens a reconnect → client processes
+   * the `checkpoint_resolved` event → checkpoint-resolve useEffect fires
+   * and opens a SECOND reconnect because it had its own tracking. Both
+   * streams then delivered post-checkpoint events (synthesis, Writer
+   * dispatch) concurrently. Confirmed in the 2026-04-22 duplicate-writer-
+   * status HAR: req[8] and req[11] both delivered wdkIdx 364–376 with
+   * fully overlapping event sets.
    */
   const activeChainReconnectCleanupRef = useRef<(() => void) | null>(null);
+
+  /**
+   * Open a reconnect and register it as the current active one. Every
+   * trigger source calls this — never `openReconnectStream` directly.
+   * Guarantees: at most one reconnect is live for this ChatPanel at any
+   * time. The returned cleanup aborts the reconnect AND clears the ref
+   * if we're still the one it points at (a superseding trigger may have
+   * already replaced us; we don't want to wipe their entry).
+   */
+  const startTrackedReconnect = useCallback(
+    (
+      runId: string,
+      startIndex: number,
+      opts: { waitingMessage?: string; label?: string } = {},
+    ): (() => void) => {
+      activeChainReconnectCleanupRef.current?.();
+      const cleanup = openReconnectStream(runId, startIndex, opts);
+      activeChainReconnectCleanupRef.current = cleanup;
+      return () => {
+        cleanup();
+        if (activeChainReconnectCleanupRef.current === cleanup) {
+          activeChainReconnectCleanupRef.current = null;
+        }
+      };
+    },
+    [openReconnectStream],
+  );
 
   /**
    * Stage 3.5a-4: browser-side Supabase Realtime trigger. When the server
@@ -339,17 +414,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       );
       const lastIdx = restoreWdkCursor(runId, lastWdkIdxByRunRef.current);
       const startIdx = lastIdx !== undefined ? lastIdx + 1 : 0;
-      // Cancel any in-flight chain-reconnect for this same run — the fresh
-      // readable will cover the same position range and we don't want two
-      // concurrent readers for the same run.
-      activeChainReconnectCleanupRef.current?.();
-      activeChainReconnectCleanupRef.current = openReconnectStream(
-        runId,
-        startIdx,
-        { label: "realtime-trigger" },
-      );
+      // startTrackedReconnect handles the cancel-then-open sequence so this
+      // trigger can't race the checkpoint-resolve or mount-hydrate triggers.
+      startTrackedReconnect(runId, startIdx, { label: "realtime-trigger" });
     },
-    [openReconnectStream],
+    [startTrackedReconnect],
   );
 
   useWorkflowRunRealtimeTrigger(conversationId, handleRealtimeStateChange);
@@ -549,7 +618,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               console.log(
                 `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream startIndex=${resumeIdx}`,
               );
-              reconnectCleanup = openReconnectStream(
+              reconnectCleanup = startTrackedReconnect(
                 latestRun.id,
                 resumeIdx,
                 { label: "mount-reconnect" },
@@ -849,11 +918,8 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
           console.warn(
             `[chat.handleSend] non-terminal close — chain-reconnecting runId=${streamRunId} startIndex=${lastIdx + 1}`,
           );
-          // Cancel any prior chain-reconnect this conversation had in flight
-          // (shouldn't happen in practice — handleSend gates on isLoading —
-          // but defensive).
-          activeChainReconnectCleanupRef.current?.();
-          activeChainReconnectCleanupRef.current = openReconnectStream(
+          // startTrackedReconnect handles cancel-then-open.
+          startTrackedReconnect(
             streamRunId as string,
             (lastIdx as number) + 1,
             { label: "continuity" },
@@ -1081,11 +1147,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       `[chat.reconnect] opening stream runId=${runId} lastIdx=${lastIdx ?? "undefined"} startIndex=${startIndex}`,
     );
 
-    return openReconnectStream(runId, startIndex, {
+    return startTrackedReconnect(runId, startIndex, {
       waitingMessage: "Continuing...",
       label: "reconnect",
     });
-  }, [checkpoint, conversationId, openReconnectStream]);
+  }, [checkpoint, conversationId, startTrackedReconnect]);
 
   const handleAddTeammate = useCallback(() => {
     dismissOnboarding();

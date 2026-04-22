@@ -138,9 +138,16 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
     // still benefits from an early-open panel.
     await emitEventStep({ type: "workspace_open" });
 
-    // Team dispatch gets a kickoff greeting. Single-agent skips it (specialist
-    // dispatch emits its own agent_start/status events).
-    if (plan.kind === "team") {
+    // Both dispatch kinds get a team-lead kickoff greeting. Ports legacy
+    // parity: the pre-WDK `handleMessage` generator emitted a kickoff bubble
+    // for single-agent routes too (src/lib/orchestrator/index.ts:1427-1438),
+    // so users never saw a silent-dispatch UX on single-specialist runs. The
+    // initial Stage 3 cut gated on `plan.kind === "team"` and inadvertently
+    // dropped single-agent kickoff — Kyle flagged it during Stage 3.5a dogfood
+    // ("kickoff missing until refresh"). Resolved in the 2026-04-21 workflow
+    // audit: condition widened to cover both dispatch kinds. `emitKickoffStep`
+    // already uses a stable `messageId=kickoff:<runId>` for reconnect dedup.
+    if (plan.kind === "team" || plan.kind === "single_agent") {
       currentPhase = "emitKickoff";
       await emitKickoffStep(input, kickoffMessage);
     }

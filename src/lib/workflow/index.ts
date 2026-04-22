@@ -16,6 +16,8 @@ import type {
   AppendSpecialistOutputInput,
   UpdateSpecialistContentInput,
   AddToolActivityInput,
+  MarkToolActivityDoneInput,
+  MarkToolActivityFailedInput,
   AddSourceUrlInput,
   MarkSpecialistDoneInput,
   SetReviewInput,
@@ -269,13 +271,37 @@ export function createWorkflowModule(db: Database): WorkflowModule {
       });
     },
 
-    async addToolActivity(input: AddToolActivityInput): Promise<void> {
-      // Stage 3.5: normalized-only.
-      await normalized.appendToolActivity({
+    async addToolActivity(input: AddToolActivityInput): Promise<string> {
+      // Stage 3.5: normalized-only. Stage 3.5a+: returns the new row id so the
+      // caller (dispatchSpecialistStep) can later stamp status='done' when the
+      // tool call finishes. Pre-Stage-3.5a callers that ignored the Promise
+      // return value continue to work — awaiting resolves to a string but is
+      // assignable to `Promise<void>` at awaited call sites.
+      return normalized.appendToolActivity({
         runId: input.runId,
         agentId: input.agentId,
         toolName: input.activity.toolName,
         detail: input.activity.detail,
+      });
+    },
+
+    async markToolActivityDone(input: MarkToolActivityDoneInput): Promise<void> {
+      // Stage 3.5a+: stamp status='done' + completed_at + optional
+      // ~500-char preview. Without this the tool_activity lifecycle stays
+      // perpetually 'running' and the Execution Theater live-stats query
+      // (idx_wta_running_by_run) returns every row regardless of true state.
+      await normalized.markToolActivityDone({
+        toolActivityId: input.toolActivityId,
+        resultPreview: input.resultPreview,
+      });
+    },
+
+    async markToolActivityFailed(input: MarkToolActivityFailedInput): Promise<void> {
+      // Stage 3.5a+: stamp status='failed' + completed_at + reason. Used when
+      // a custom tool's executor throws before returning a usable result.
+      await normalized.markToolActivityFailed({
+        toolActivityId: input.toolActivityId,
+        reason: input.reason,
       });
     },
 

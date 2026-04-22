@@ -234,6 +234,8 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
     title: null as string | null,
     status: "running" as WorkflowRunStatus,
     endedAt: null as Date | null,
+    // Monotonic counter for mock tool-activity ids — see addToolActivity.
+    toolActivitySeq: 0,
   };
 
   /** Captured `setTitle` calls — tests assert against this. */
@@ -296,11 +298,28 @@ export function createMockWorkflow(options?: { runId?: string; priorRuns?: Workf
       );
     },
     addToolActivity: async (input) => {
+      // Stage 3.5a+: return a stable string id so dispatchSpecialistStep can
+      // call markToolActivityDone with it. The mock synthesizes an id from
+      // the call order — tests asserting id equality between start+done emits
+      // can rely on this counter.
+      const activityId = `mock-activity-${++state.toolActivitySeq}`;
       state.specialistOutputs = state.specialistOutputs.map((o) =>
         o.agentId === input.agentId
           ? { ...o, toolActivities: [...o.toolActivities, input.activity] }
           : o,
       );
+      return activityId;
+    },
+    markToolActivityDone: async () => {
+      // Stage 3.5a+: in production stamps status='done' + completed_at +
+      // result_preview on workflow_tool_activities. The mock's in-memory
+      // state shape doesn't track status per activity (toolActivities[] is
+      // just a list of { toolName, detail }) so this is a no-op — tests that
+      // want to assert "done" persistence should read the SSE event stream
+      // via collectEvents instead.
+    },
+    markToolActivityFailed: async () => {
+      // See markToolActivityDone. No-op for the same reason.
     },
     addSourceUrl: async (input) => {
       state.specialistOutputs = state.specialistOutputs.map((o) => {

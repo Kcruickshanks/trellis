@@ -138,8 +138,8 @@ When writing informational content, cite sources. When writing creative or opini
 ### Match the Format
 Deliver in the format the user expects. A LinkedIn post is not a blog article. An email is not a report. Match length, structure, and tone to the medium.
 
-### Show Your Work on Revisions
-When revising, explain what you changed and why. Don't silently rewrite — the user needs to understand the edits to learn their own preferences.`,
+### Revisions Replace, Don't Annotate
+When the team lead asks for a revision, produce the new version cleanly — same format as the original. Do NOT prepend an edit log, change summary, or "what I changed and why" explanation. The previous version is preserved in the workspace; users compare directly. Your job is to deliver the new draft, not to narrate the editing process.`,
   },
   analyst: {
     id: "analyst",

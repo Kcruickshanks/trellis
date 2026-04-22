@@ -1,0 +1,26 @@
+-- WDK Stage 3.5a-4b: enable REPLICA IDENTITY FULL on workflow_runs so
+-- Supabase Realtime can broadcast UPDATE events to browser subscribers
+-- that are filtered by our RLS policy (user_id = auth.uid()).
+--
+-- Why this is needed: under the default REPLICA IDENTITY (primary key
+-- only), Postgres's WAL records for UPDATEs include only the PK columns in
+-- the `old` tuple. Supabase Realtime evaluates the RLS policy against both
+-- `old` and `new` to guard against a leak where a row that was previously
+-- visible to a subscriber but becomes invisible after the update still
+-- emits the post-change row. Since our policy references `user_id` (not
+-- the PK), Postgres can't safely evaluate the policy against the stripped-
+-- down `old` tuple and Realtime SILENTLY DROPS the broadcast.
+--
+-- HAR evidence (HARPostSupabaseRealTime.ha, run 54fa20f0): WebSocket
+-- authenticated and subscribed correctly, heartbeats flowed for 4.6
+-- minutes, but zero `postgres_changes` payloads were ever received even
+-- though the run's status transitioned running → held → running → done
+-- server-side. Setting REPLICA IDENTITY FULL fixes this.
+--
+-- Side effect: UPDATE and DELETE WAL entries now carry the FULL prior row
+-- rather than just the PK. Negligible at our volume (a few dozen columns,
+-- tens of writes per run). Good tradeoff for correct Realtime behavior.
+--
+-- Idempotent by nature — ALTER TABLE REPLICA IDENTITY is idempotent in
+-- Postgres; re-running this migration is a no-op.
+ALTER TABLE workflow_runs REPLICA IDENTITY FULL;

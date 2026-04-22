@@ -9,8 +9,6 @@ import type {
   ReviewVerdict,
   SpecialistOutput,
   TaskStatusMap,
-  ToolActivity,
-  SourceUrl,
   CheckpointRecord,
   CreateRunInput,
   SetBriefsInput,
@@ -23,7 +21,14 @@ import type {
   SetReviewInput,
   FinalizeInput,
   SetCheckpointInput,
+  SetCheckpointAndStatusInput,
   SetRunStatusInput,
+  SetWdkRunIdInput,
+  SetFailureStatusInput,
+  SetInterruptedInput,
+  MarkAwaitingGapInput,
+  FindRetryableRunsInput,
+  CreateRetryRunInput,
 } from "./types";
 import { createNormalizedWrites } from "./normalized";
 
@@ -52,6 +57,11 @@ interface WorkflowRunRow {
   review_feedback: string | null;
   checkpoint?: CheckpointRecord | null;
   gap_archetype?: string | null;
+  // Stage 3 WDK columns (migration 202604200000002). Optional because older
+  // rows don't have them; PostgREST omits missing columns from the response.
+  wdk_run_id?: string | null;
+  retry_of?: string | null;
+  failure_reason?: string | null;
   started_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -68,6 +78,9 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
     templateId: row.template_id,
     triggerSource: row.trigger_source as TriggerSource,
     triggerMetadata: row.trigger_metadata ?? {},
+    wdkRunId: row.wdk_run_id ?? null,
+    retryOf: row.retry_of ?? null,
+    failureReason: row.failure_reason ?? null,
     userMessage: row.user_message,
     kickoffMessage: row.kickoff_message,
     executionMode: row.execution_mode as ExecutionMode,
@@ -90,15 +103,24 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
  * Factory for the Layer 2 workflow module. Depends only on `db` — no other
  * Layer 2 modules imported (modular monolith rule).
  *
- * Stage 1 of the WDK migration adds a dual-write layer: every JSONB-mutation
- * method (appendSpecialistOutput, addToolActivity, addSourceUrl,
- * updateSpecialistContent, markSpecialistDone) fires an equivalent write to
- * the normalized tables (workflow_specialist_outputs /
- * workflow_tool_activities / workflow_source_urls). The UI still reads JSONB
- * until Stage 2; until then the normalized tables are a shadow copy we verify
- * for parity. Normalized writes are non-blocking — a failure warns but does
- * not break the primary JSONB write path (CLAUDE.md: no silent catches, but
- * don't break user-visible behavior on shadow-copy failures).
+ * Stage 3.5 broadcast reduction: the five specialist-output-mutation methods
+ * (appendSpecialistOutput, updateSpecialistContent, addToolActivity,
+ * addSourceUrl, markSpecialistDone) write ONLY to the normalized tables
+ * (workflow_specialist_outputs / workflow_tool_activities /
+ * workflow_source_urls). The legacy JSONB column `specialist_outputs` on
+ * workflow_runs is no longer written by these methods — every write to it
+ * fires a Supabase Realtime broadcast, and we saw 127 "running"-status
+ * broadcasts per run from dual-writes that add no information (normalized
+ * has been source-of-truth since Stage 2's read migration). Dropping the
+ * JSONB writes takes the per-run broadcast count from ~134 to ~15-20.
+ * The hydrateRun fallback below remains for pre-Stage-3.5 runs that still
+ * have JSONB content; new runs leave JSONB empty for these fields.
+ *
+ * State-transition writes (setBriefs, setCheckpoint(AndStatus), setTitle,
+ * setReview, setRunStatus, setTaskStatus, finalize, setFailureStatus,
+ * setInterrupted, markAwaitingGap, setWdkRunId) still write to
+ * workflow_runs — those are the UX-meaningful transitions the browser needs
+ * Realtime broadcasts for (CheckpointBar, status changes, run completion).
  */
 export function createWorkflowModule(db: Database): WorkflowModule {
   const normalized = createNormalizedWrites(db);
@@ -222,116 +244,60 @@ export function createWorkflowModule(db: Database): WorkflowModule {
     },
 
     async appendSpecialistOutput(input: AppendSpecialistOutputInput): Promise<void> {
-      // Primary: existing JSONB write. UI still reads from this until Stage 2.
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: [...(row.specialist_outputs ?? []), input.output],
-      }));
-      // Shadow: normalized-table dual-write (Stage 1 of WDK migration).
-      // Awaited so subsequent addToolActivity / addSourceUrl calls can look up
-      // the newly-created specialist_output_id. Failures log but don't throw —
-      // the primary JSONB write has already succeeded.
-      await normalized
-        .createSpecialistOutput({
-          runId: input.runId,
-          agentId: input.output.agentId,
-          agentName: input.output.agentName,
-          role: input.output.role,
-          archetype: input.output.archetype,
-          revisionIndex: 0,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.createSpecialistOutput]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only write. JSONB no longer mirrored — every
+      // workflow_runs UPDATE fires a Realtime broadcast, and this method runs
+      // 3+ times per run with no UX-meaningful delta to transmit. Stage 2's
+      // getSpecialistOutputsForRun reads from normalized; the hydrateRun
+      // fallback still covers pre-Stage-3.5 runs that have JSONB populated.
+      await normalized.createSpecialistOutput({
+        runId: input.runId,
+        agentId: input.output.agentId,
+        agentName: input.output.agentName,
+        role: input.output.role,
+        archetype: input.output.archetype,
+        revisionIndex: 0,
+      });
     },
 
     async updateSpecialistContent(input: UpdateSpecialistContentInput): Promise<void> {
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) =>
-          o.agentId === input.agentId ? { ...o, content: input.content } : o,
-        ),
-      }));
-      await normalized
-        .updateSpecialistContent({
-          runId: input.runId,
-          agentId: input.agentId,
-          content: input.content,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.updateSpecialistContent]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only. Was ~45 JSONB patches per run (80ms
+      // streaming throttle × 3 specialists).
+      await normalized.updateSpecialistContent({
+        runId: input.runId,
+        agentId: input.agentId,
+        content: input.content,
+      });
     },
 
     async addToolActivity(input: AddToolActivityInput): Promise<void> {
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) =>
-          o.agentId === input.agentId
-            ? { ...o, toolActivities: [...o.toolActivities, input.activity] }
-            : o,
-        ),
-      }));
-      await normalized
-        .appendToolActivity({
-          runId: input.runId,
-          agentId: input.agentId,
-          toolName: input.activity.toolName,
-          detail: input.activity.detail,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.appendToolActivity]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only.
+      await normalized.appendToolActivity({
+        runId: input.runId,
+        agentId: input.agentId,
+        toolName: input.activity.toolName,
+        detail: input.activity.detail,
+      });
     },
 
     async addSourceUrl(input: AddSourceUrlInput): Promise<void> {
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) => {
-          if (o.agentId !== input.agentId) return o;
-          // De-dupe by URL — same pattern as panel-store addSourceUrl
-          if (o.sourceUrls.some((s) => s.url === input.source.url)) return o;
-          return { ...o, sourceUrls: [...o.sourceUrls, input.source] };
-        }),
-      }));
-      await normalized
-        .appendSourceUrl({
-          runId: input.runId,
-          agentId: input.agentId,
-          url: input.source.url,
-          title: input.source.title,
-          toolName: input.source.toolName,
-        })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.appendSourceUrl]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only. URL dedup is handled by the
+      // UNIQUE(specialist_output_id, url) constraint on workflow_source_urls
+      // (via onConflict:ignoreDuplicates in normalized.appendSourceUrl).
+      await normalized.appendSourceUrl({
+        runId: input.runId,
+        agentId: input.agentId,
+        url: input.source.url,
+        title: input.source.title,
+        toolName: input.source.toolName,
+      });
     },
 
     async markSpecialistDone(input: MarkSpecialistDoneInput): Promise<void> {
-      const now = new Date().toISOString();
-      await patchRun(input.runId, (row) => ({
-        specialist_outputs: (row.specialist_outputs ?? []).map((o) =>
-          o.agentId === input.agentId
-            ? { ...o, status: "done" as const, endedAt: now }
-            : o,
-        ),
-      }));
-      await normalized
-        .markSpecialistDone({ runId: input.runId, agentId: input.agentId })
-        .catch((err: unknown) =>
-          console.warn(
-            "[workflow.dualWrite.markSpecialistDone]",
-            err instanceof Error ? err.message : err,
-          ),
-        );
+      // Stage 3.5: normalized-only.
+      await normalized.markSpecialistDone({
+        runId: input.runId,
+        agentId: input.agentId,
+      });
     },
 
     async setReview(input: SetReviewInput): Promise<void> {
@@ -437,6 +403,25 @@ export function createWorkflowModule(db: Database): WorkflowModule {
       return (data ?? []).length;
     },
 
+    async getMostRecentDoneRun({ userId, conversationId, before }): Promise<WorkflowRun | null> {
+      let query = db
+        .from("workflow_runs")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("conversation_id", conversationId)
+        .eq("status", "done");
+      if (before) {
+        query = query.lt("started_at", before.toISOString());
+      }
+      const { data, error } = await query
+        .order("started_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw new Error(`[workflow] getMostRecentDoneRun failed: ${error.message}`);
+      if (!data) return null;
+      return await hydrateRun(data as WorkflowRunRow);
+    },
+
     async findPendingGapRuns({ userId, archetype }): Promise<WorkflowRun[]> {
       // Normalize at the read boundary too — belt-and-suspenders with the
       // lowercase write in createRun. Any legacy row written before the
@@ -464,6 +449,22 @@ export function createWorkflowModule(db: Database): WorkflowModule {
       if (error) throw new Error(`[workflow] setCheckpoint failed: ${error.message}`);
     },
 
+    async setCheckpointAndStatus(input: SetCheckpointAndStatusInput): Promise<void> {
+      // Single UPDATE writing both columns — no partial-state window where
+      // checkpoint is set but status is still 'running' (which would make the
+      // /api/checkpoint/[runId] endpoint reject a Revise with 409 "not held").
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          checkpoint: input.checkpoint as unknown as Record<string, unknown>,
+          status: input.status,
+        })
+        .eq("id", input.runId);
+      if (error) {
+        throw new Error(`[workflow] setCheckpointAndStatus failed: ${error.message}`);
+      }
+    },
+
     async getCheckpoint({ runId }): Promise<CheckpointRecord | null> {
       const { data, error } = await db
         .from("workflow_runs")
@@ -488,6 +489,138 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         .update({ status: input.status })
         .eq("id", input.runId);
       if (error) throw new Error(`[workflow] setRunStatus failed: ${error.message}`);
+    },
+
+    // ── Stage 3: WDK lifecycle methods ────────────────────────────────────
+
+    async setWdkRunId(input: SetWdkRunIdInput): Promise<void> {
+      const { error } = await db
+        .from("workflow_runs")
+        .update({ wdk_run_id: input.wdkRunId })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setWdkRunId failed: ${error.message}`);
+    },
+
+    async setFailureStatus(input: SetFailureStatusInput): Promise<void> {
+      // CHECK constraint already widened in migration 202604200000002
+      // to accept 'failed' — see CLAUDE.md Database invariants.
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          status: "failed",
+          failure_reason: input.reason.slice(0, 500), // short blurb, column is TEXT
+          ended_at: new Date().toISOString(),
+          checkpoint: null, // clear any pending checkpoint — no longer waitable
+        })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setFailureStatus failed: ${error.message}`);
+    },
+
+    async setInterrupted(input: SetInterruptedInput): Promise<void> {
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          status: "interrupted",
+          ended_at: new Date().toISOString(),
+          checkpoint: null,
+        })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] setInterrupted failed: ${error.message}`);
+    },
+
+    async markAwaitingGap(input: MarkAwaitingGapInput): Promise<void> {
+      // Normalize at write boundary to match createRun + findPendingGapRuns.
+      const archetype = input.archetype.trim().toLowerCase();
+      const { error } = await db
+        .from("workflow_runs")
+        .update({
+          status: "awaiting_gap",
+          gap_archetype: archetype,
+        })
+        .eq("id", input.runId);
+      if (error) throw new Error(`[workflow] markAwaitingGap failed: ${error.message}`);
+    },
+
+    async findRetryableRuns({ userId, conversationId }: FindRetryableRunsInput): Promise<WorkflowRun[]> {
+      // A run is "retryable" if:
+      //   - its status is 'failed' (user saw the failure banner), AND
+      //   - no other run references it via retry_of (a retry already exists).
+      // Matches the UX: Retry button disappears once a retry has been kicked
+      // off, so the user can't spawn parallel retries off the same failure.
+      const { data, error } = await db
+        .from("workflow_runs")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("conversation_id", conversationId)
+        .eq("status", "failed")
+        .order("started_at", { ascending: false });
+      if (error) throw new Error(`[workflow] findRetryableRuns failed: ${error.message}`);
+
+      const failedRows = (data ?? []) as WorkflowRunRow[];
+      if (failedRows.length === 0) return [];
+
+      // Check which failed runs have already been retried (any row with
+      // retry_of = that id). One extra query; cheaper than N individual checks.
+      const failedIds = failedRows.map((r) => r.id);
+      const { data: retryData, error: retryErr } = await db
+        .from("workflow_runs")
+        .select("retry_of")
+        .in("retry_of", failedIds);
+      if (retryErr) {
+        throw new Error(`[workflow] findRetryableRuns retry-check failed: ${retryErr.message}`);
+      }
+      const alreadyRetried = new Set(
+        ((retryData ?? []) as Array<{ retry_of: string | null }>)
+          .map((r) => r.retry_of)
+          .filter((id): id is string => id !== null),
+      );
+
+      const retryableRows = failedRows.filter((r) => !alreadyRetried.has(r.id));
+      return await Promise.all(retryableRows.map((r) => hydrateRun(r)));
+    },
+
+    async createRetryRun({ userId, retryOfRunId }: CreateRetryRunInput): Promise<WorkflowRun> {
+      // Load the original run to copy forward the context a retry needs.
+      const { data: originalRow, error: fetchErr } = await db
+        .from("workflow_runs")
+        .select("*")
+        .eq("id", retryOfRunId)
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (fetchErr) {
+        throw new Error(`[workflow] createRetryRun fetch failed: ${fetchErr.message}`);
+      }
+      if (!originalRow) {
+        throw new Error(`[workflow] createRetryRun: original run ${retryOfRunId} not found`);
+      }
+      const original = originalRow as WorkflowRunRow;
+
+      // Insert a fresh run row. retry_of points at the failed run for audit;
+      // briefs + kickoff_message are NOT copied forward because the WDK
+      // orchestrator re-runs loadRunContext + decideRoute fresh (the route
+      // decision may have been what failed — re-deciding is correct).
+      const { data, error } = await db
+        .from("workflow_runs")
+        .insert({
+          user_id: original.user_id,
+          project_id: original.project_id,
+          conversation_id: original.conversation_id,
+          session_id: original.session_id,
+          message_id: original.message_id,
+          user_message: original.user_message,
+          execution_mode: original.execution_mode,
+          trigger_source: original.trigger_source,
+          trigger_metadata: original.trigger_metadata ?? {},
+          template_id: original.template_id ?? null,
+          retry_of: retryOfRunId,
+          // status defaults to 'running' via the table's DEFAULT clause
+        })
+        .select("*")
+        .single();
+      if (error || !data) {
+        throw new Error(`[workflow] createRetryRun failed: ${error?.message ?? "no data"}`);
+      }
+      return rowToRun(data as WorkflowRunRow);
     },
   };
 }

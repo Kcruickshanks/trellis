@@ -422,6 +422,7 @@ export function SpecialistTabContent() {
   const specialistTabs = usePanelStore((s) => s.specialistTabs);
   const activeSpecialistTab = usePanelStore((s) => s.activeSpecialistTab);
   const activeRunId = usePanelStore((s) => s.activeRunId);
+  const runHistory = usePanelStore((s) => s.runHistory);
 
   // Composite (runId, agentId) lookup — multiple runs can coexist in
   // specialistTabs and we only want the active run's tab.
@@ -436,6 +437,12 @@ export function SpecialistTabContent() {
   const isRunning = activeTab.status === "running";
   const isDone = activeTab.status === "done";
 
+  // Stage 3 WDK: if the active run ended in failure, render a banner above
+  // the specialist content so the user knows why the tab looks incomplete +
+  // can kick off a retry without leaving the workspace.
+  const runSummary = runHistory.find((r) => r.id === activeRunId);
+  const runFailed = runSummary?.status === "failed";
+
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
       <Toolbar
@@ -447,6 +454,13 @@ export function SpecialistTabContent() {
       />
 
       <div className="flex-1 overflow-y-auto px-4 py-4">
+        {runFailed && runSummary && (
+          <FailureBanner
+            runId={runSummary.id}
+            failureStep={runSummary.failureStep}
+            failureReason={runSummary.failureReason}
+          />
+        )}
         {activeTab.content ? (
           <div className="prose prose-sm max-w-none text-text-primary streaming-content">
             <Markdown remarkPlugins={remarkPlugins} components={markdownComponents}>
@@ -471,4 +485,96 @@ export function SpecialistTabContent() {
       </div>
     </div>
   );
+}
+
+/**
+ * Stage 3 WDK: failure banner shown on the workspace's active specialist tab
+ * when the run is in status='failed'. Pairs with MessageBubble's inline retry
+ * button — both surfaces let the user restart from the failed step without
+ * leaving the page.
+ */
+function FailureBanner({
+  runId,
+  failureStep,
+  failureReason,
+}: {
+  runId: string;
+  failureStep?: string;
+  failureReason?: string;
+}) {
+  const [retrying, setRetrying] = useState(false);
+  const [showDetail, setShowDetail] = useState(false);
+  const [error, setError] = useState(false);
+
+  async function handleRetry() {
+    setRetrying(true);
+    try {
+      const res = await fetch("/api/chat/retry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ retryOfRunId: runId }),
+      });
+      if (!res.ok) {
+        setError(true);
+        setRetrying(false);
+        return;
+      }
+      window.location.reload();
+    } catch {
+      setError(true);
+      setRetrying(false);
+    }
+  }
+
+  return (
+    <div className="mb-4 rounded-lg border border-energy/40 bg-energy/10 px-4 py-3 space-y-2">
+      <div className="flex items-start gap-2">
+        <div className="flex-1">
+          <p className="text-sm font-medium text-text-primary">
+            This task hit a snag
+            {failureStep ? ` at the ${friendlyStepLabel(failureStep)} step` : ""}.
+          </p>
+          <p className="text-xs text-text-secondary mt-0.5">
+            Retry just this step or start the whole task over.
+          </p>
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          onClick={handleRetry}
+          disabled={retrying}
+          className="inline-flex items-center gap-2 rounded-md bg-accent-primary px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+        >
+          {retrying ? "Retrying…" : "Retry from here"}
+        </button>
+        {failureReason && (
+          <button
+            onClick={() => setShowDetail((s) => !s)}
+            className="text-xs text-text-secondary hover:text-text-primary underline"
+          >
+            {showDetail ? "Hide detail" : "What happened?"}
+          </button>
+        )}
+      </div>
+      {showDetail && failureReason && (
+        <div className="rounded-md border border-border-subtle bg-bg-elevated/60 px-2 py-1.5 text-xs text-text-secondary whitespace-pre-wrap">
+          {failureReason}
+        </div>
+      )}
+      {error && (
+        <p className="text-xs text-energy">Retry didn&apos;t start — try again in a moment.</p>
+      )}
+    </div>
+  );
+}
+
+function friendlyStepLabel(step: string): string {
+  if (step.includes("dispatchSpecialist")) return "specialist";
+  if (step.includes("rerunSpecialist")) return "revision";
+  if (step.includes("reviewOutputs")) return "review";
+  if (step.includes("synthesize")) return "synthesis";
+  if (step.includes("decideRoute")) return "planning";
+  if (step.includes("loadRunContext")) return "setup";
+  return "this";
 }

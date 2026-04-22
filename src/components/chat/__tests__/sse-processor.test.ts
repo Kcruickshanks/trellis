@@ -1,0 +1,501 @@
+/**
+ * Unit tests for sse-processor's terminal-event tracking.
+ *
+ * `getSawTerminal()` lets callers (handleSend, openReconnectStream) detect
+ * when a stream closed WITHOUT any sentinel terminal event. That's the
+ * signal to chain-reconnect — Vercel's infrastructure can cut a streaming
+ * response at ~120s even when the server workflow is still executing, and
+ * we want the client to transparently resume rather than hang.
+ *
+ * Full ChatPanel integration tests require a React test harness that
+ * doesn't exist yet in this repo — covered by preview validation.
+ */
+
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { createSseProcessor, type SseProcessorDeps } from "../sse-processor";
+
+function makeDeps(overrides: Partial<SseProcessorDeps> = {}): SseProcessorDeps {
+  return {
+    setMessages: vi.fn(),
+    setHasStartedResponse: vi.fn(),
+    setActiveSessionId: vi.fn(),
+    setHasWorkflowRuns: vi.fn(),
+    onConversationCreated: vi.fn(),
+    justCreatedConvRef: { current: null },
+    userMessageForContext: "",
+    initialRunId: "run-test",
+    ...overrides,
+  };
+}
+
+describe("sse-processor — getSawTerminal", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("returns false before any events are processed", () => {
+    const proc = createSseProcessor(makeDeps());
+    expect(proc.getSawTerminal()).toBe(false);
+  });
+
+  it("returns false after only non-terminal events (text, source_url, tool_activity, agent_start)", () => {
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({ type: "agent_start", agent: "Maya", agentId: "a1", runId: "run-test", _wdkIdx: 0 });
+    proc.processEvent({ type: "text", content: "hello", runId: "run-test", _wdkIdx: 1 });
+    proc.processEvent({
+      type: "source_url",
+      url: "https://example.com",
+      title: "t",
+      toolName: "web_search",
+      runId: "run-test",
+      _wdkIdx: 2,
+    });
+    proc.processEvent({ type: "tool_activity", toolName: "exa_search", detail: "executing...", runId: "run-test", _wdkIdx: 3 });
+    expect(proc.getSawTerminal()).toBe(false);
+  });
+
+  it("returns true after a `done` event", () => {
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({ type: "text", content: "hi", runId: "run-test", _wdkIdx: 0 });
+    expect(proc.getSawTerminal()).toBe(false);
+    proc.processEvent({ type: "done" });
+    expect(proc.getSawTerminal()).toBe(true);
+  });
+
+  it("returns true after a `checkpoint` event", () => {
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({
+      type: "checkpoint",
+      runId: "run-test",
+      agentId: "a1",
+      agentName: "Maya",
+      phase: "post_specialist",
+      stepIndex: 1,
+      totalSteps: 2,
+      _wdkIdx: 5,
+    });
+    expect(proc.getSawTerminal()).toBe(true);
+  });
+
+  it("returns true after a `run_failed` event", () => {
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({
+      type: "run_failed",
+      runId: "run-test",
+      step: "dispatchSpecialist[0]",
+      reason: "something broke",
+      _wdkIdx: 7,
+    });
+    expect(proc.getSawTerminal()).toBe(true);
+  });
+
+  it("stays true once set (sticky)", () => {
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({ type: "done" });
+    expect(proc.getSawTerminal()).toBe(true);
+    // Processing further events (e.g., rogue post-done events) shouldn't
+    // reset the flag.
+    proc.processEvent({ type: "text", content: "post-done chatter", runId: "run-test", _wdkIdx: 99 });
+    expect(proc.getSawTerminal()).toBe(true);
+  });
+});
+
+describe("sse-processor — agent_start messageId dedup", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  // The dedup reducer is what matters; we pin it by capturing the reducer
+  // function setMessages is called with and running it against a simulated
+  // prior state. That tests the actual dedup logic without needing a React
+  // render tree.
+  function runReducer<T>(
+    setMessages: (updater: (prev: T[]) => T[]) => void,
+    priorMessages: T[],
+  ): T[] {
+    const calls = (setMessages as unknown as { mock: { calls: Array<[(prev: T[]) => T[]]> } }).mock
+      .calls;
+    const lastUpdater = calls[calls.length - 1]?.[0];
+    if (typeof lastUpdater !== "function") {
+      throw new Error("setMessages was not called with a reducer function");
+    }
+    return lastUpdater(priorMessages);
+  }
+
+  it("creates a new bubble on first agent_start with messageId", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Sam",
+      role: "Team Lead",
+      runId: "run-test",
+      messageId: "synthesis:run-test",
+      _wdkIdx: 0,
+    });
+
+    const next = runReducer<{ id: string; role: string }>(setMessages, []);
+    expect(next).toHaveLength(1);
+    expect(next[0].id).toBe("synthesis:run-test");
+  });
+
+  it("does NOT add a duplicate bubble when agent_start replays with the same messageId", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    const existing = [
+      {
+        id: "synthesis:run-test",
+        role: "assistant" as const,
+        content: "already streamed content",
+        agent: "Sam",
+        agentRole: "Team Lead",
+        isStreaming: false,
+      },
+    ];
+
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Sam",
+      role: "Team Lead",
+      runId: "run-test",
+      messageId: "synthesis:run-test",
+      _wdkIdx: 0,
+    });
+
+    // The reducer should leave the existing messages unchanged — no duplicate
+    // bubble appended.
+    const next = runReducer(setMessages, existing);
+    expect(next).toEqual(existing);
+    expect(next).toHaveLength(1);
+  });
+
+  it("falls back to a per-stream uuid when messageId is absent (legacy events)", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Sam",
+      role: "Team Lead",
+      runId: "run-test",
+      _wdkIdx: 0,
+      // messageId intentionally absent
+    });
+
+    const next = runReducer<{ id: string }>(setMessages, []);
+    expect(next).toHaveLength(1);
+    // Legacy uuid is non-deterministic; just confirm it's NOT a stable key.
+    expect(next[0].id).not.toBe("synthesis:run-test");
+    expect(next[0].id).toMatch(/^[0-9a-f-]+$/i);
+  });
+});
+
+describe("sse-processor — Stage 3.5a stateless specialist routing", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    // The processor dispatches to the real panel store via
+    // usePanelStore.getState(). Reset it between tests so prior tabs don't
+    // leak across. Dynamic import so the store is only loaded once per
+    // suite (avoids the persist-middleware init cost).
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.setState({
+      specialistTabs: [],
+      taskStatuses: {},
+      activeSpecialistTab: null,
+      activeRunId: null,
+      briefs: [],
+      runHistory: [],
+      checkpoint: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: false,
+      panelTab: "tasks",
+    });
+  });
+
+  it("routes text events to the correct tab via event.agentId when agent_start was NOT replayed (HAR scenario)", async () => {
+    // This is the primary bug fix: a continuity reconnect creates a fresh
+    // processor. agent_start for the specialist is pre-startIndex and isn't
+    // replayed. Subsequent text events MUST still land in the right tab,
+    // using event.agentId + event._wdkIdx to route without closure state.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Simulate a DB-hydrated tab (mount-reconnect path): tab exists with
+    // partial content from the prior stream, processor has no closure
+    // state from agent_start (that event is before startIndex).
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "agent-maya",
+      agentName: "Maya",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    // Reconnect starts at wdkIdx=257 — no agent_start replayed. Text events
+    // arrive with explicit agentId (post-Commit 2 server emit).
+    proc.processEvent({
+      type: "text",
+      content: "End of Maya's content.",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 257,
+    });
+    proc.processEvent({
+      type: "source_url",
+      url: "https://example.com/source-a",
+      title: "Source A",
+      toolName: "web_search",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 270,
+    });
+    proc.processEvent({
+      type: "agent_done",
+      agent: "Maya",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 334,
+    });
+
+    const tabs = usePanelStore.getState().specialistTabs;
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0].content).toBe("End of Maya's content.");
+    expect(tabs[0].lastAppliedWdkIdx).toBe(257);
+    expect(tabs[0].sourceUrls).toEqual([
+      { url: "https://example.com/source-a", title: "Source A", toolName: "web_search" },
+    ]);
+    expect(tabs[0].status).toBe("done");
+  });
+
+  it("dedups text deltas across overlapping reconnect streams via wdkIdx", async () => {
+    // Scenario: chain-reconnect races a Realtime-triggered reconnect.
+    // Briefly, two readers deliver the same events. wdkIdx dedup prevents
+    // double-application.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "agent-maya",
+      agentName: "Maya",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+    proc.processEvent({
+      type: "text",
+      content: "First chunk. ",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 100,
+    });
+    // Duplicate delivery from second reader
+    proc.processEvent({
+      type: "text",
+      content: "First chunk. ",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 100,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "Second chunk.",
+      runId: "run-test",
+      agentId: "agent-maya",
+      _wdkIdx: 101,
+    });
+
+    expect(usePanelStore.getState().specialistTabs[0].content).toBe("First chunk. Second chunk.");
+  });
+
+  it("routes concurrent-specialist text to correct tabs via explicit agentId (Stage 3.5 parallel-ready)", async () => {
+    // When Stage 3.5 ships parallel dispatch, two specialists' text events
+    // will interleave on the wire. Each must land in its own tab, without
+    // the processor needing to track "current specialist."
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "riley",
+      agentName: "Riley",
+      role: "Researcher",
+    });
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "morgan",
+      agentName: "Morgan",
+      role: "Writer",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+    proc.processEvent({
+      type: "text",
+      content: "Riley 1.",
+      runId: "run-test",
+      agentId: "riley",
+      _wdkIdx: 10,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "Morgan 1.",
+      runId: "run-test",
+      agentId: "morgan",
+      _wdkIdx: 11,
+    });
+    proc.processEvent({
+      type: "text",
+      content: " Riley 2.",
+      runId: "run-test",
+      agentId: "riley",
+      _wdkIdx: 12,
+    });
+
+    const tabs = usePanelStore.getState().specialistTabs;
+    const riley = tabs.find((t) => t.agentId === "riley")!;
+    const morgan = tabs.find((t) => t.agentId === "morgan")!;
+    expect(riley.content).toBe("Riley 1. Riley 2.");
+    expect(morgan.content).toBe("Morgan 1.");
+  });
+
+  it("cold-reconnect of a done specialist: task_status=running reset + deltas rebuild correctly", async () => {
+    // Scenario D from the plan's audit: user opens a still-running
+    // conversation in a fresh browser (no sessionStorage cursor). DB hydrate
+    // populates the tab with persisted content + status='done' for specialist
+    // A. Reconnect starts at startIndex=0 and replays the full event log.
+    //
+    // The MECHANISM that prevents content-doubling in this case: the
+    // task_status=running event for agent A, when replayed, hits the
+    // existing 'done' tab and fires resetSpecialistTabForRevision — clearing
+    // both content and lastAppliedWdkIdx. Subsequent text deltas apply to
+    // a clean tab.
+    //
+    // This test pins the mechanism: without it, Scenario D would produce
+    // doubled content on cold-open-while-running.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Hydrate state: DB shows specialist A as done with 5KB of content.
+    usePanelStore.setState({
+      specialistTabs: [
+        {
+          runId: "run-cold",
+          agentId: "agent-a",
+          agentName: "Maya",
+          role: "Researcher",
+          content: "Full 5KB-worth of hydrated content from prior stream",
+          status: "done",
+          toolActivities: [],
+          sourceUrls: [],
+          lastAppliedWdkIdx: 0,
+        },
+      ],
+      taskStatuses: { "agent-a": "done" },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-cold",
+      activeSpecialistTab: "agent-a",
+      checkpoint: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-cold" }));
+
+    // Replay from 0: task_status=running fires and resets the existing done tab.
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-a",
+      agentName: "Maya",
+      status: "running",
+      runId: "run-cold",
+      _wdkIdx: 2,
+    });
+    // After reset, tab should be empty
+    let tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("");
+    expect(tab.status).toBe("running");
+    expect(tab.lastAppliedWdkIdx).toBe(0);
+
+    // agent_start (idempotent, tab already exists)
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Maya",
+      role: "Researcher",
+      agentId: "agent-a",
+      runId: "run-cold",
+      _wdkIdx: 3,
+    });
+
+    // Replay text deltas — they apply to clean tab
+    proc.processEvent({
+      type: "text",
+      content: "Rebuild ",
+      runId: "run-cold",
+      agentId: "agent-a",
+      _wdkIdx: 4,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "from stream",
+      runId: "run-cold",
+      agentId: "agent-a",
+      _wdkIdx: 5,
+    });
+
+    tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("Rebuild from stream");
+    expect(tab.lastAppliedWdkIdx).toBe(5);
+  });
+
+  it("legacy text events without agentId still flow via closure (fallback preserved)", async () => {
+    // Legacy handleMessage generator emits text events with no agentId.
+    // They must continue to work via the closure-buffer + flushTimer path
+    // until Stage 4 retires legacy.
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "legacy-agent",
+      agentName: "Legacy",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+    // Legacy pattern: agent_start carries agentId (seeds currentSpecialistAgentId),
+    // text events do NOT — they flow through closure buffer.
+    proc.processEvent({
+      type: "agent_start",
+      agent: "Legacy",
+      role: "Researcher",
+      agentId: "legacy-agent",
+      runId: "run-test",
+      _wdkIdx: 0,
+    });
+    proc.processEvent({
+      type: "text",
+      content: "Legacy content",
+      runId: "run-test",
+      _wdkIdx: 1,
+      // no agentId — legacy shape
+    });
+
+    // Legacy flushes on an 80ms timer; the tab should stay empty for now.
+    // We verify routing WAS via closure (not appendSpecialistText) by
+    // checking lastAppliedWdkIdx is still 0 — appendSpecialistText would
+    // have advanced it.
+    const tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.lastAppliedWdkIdx).toBe(0);
+    // The flush timer will eventually write via updateSpecialistTabContent.
+    // We can force a flush by firing agent_done (which triggers stopFlushing).
+    proc.processEvent({
+      type: "agent_done",
+      agent: "Legacy",
+      runId: "run-test",
+      // no agentId — legacy shape; uses closure state to close the tab
+      _wdkIdx: 2,
+    });
+    const tabAfter = usePanelStore.getState().specialistTabs[0];
+    expect(tabAfter.content).toBe("Legacy content");
+    expect(tabAfter.status).toBe("done");
+  });
+});

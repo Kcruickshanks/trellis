@@ -57,14 +57,14 @@ These docs are NOT auto-loaded. Read them when the current task calls for it.
 
 ---
 
-## Current State (2026-04-19)
+## Current State (2026-04-21)
 
-- **Active work**: WDK Orchestrator Migration Stage 3 — rewrite the orchestrator as a Vercel Workflow DevKit workflow behind a feature flag, add `workflow_tool_activities` lifecycle columns for Execution Theater. See `C:\Users\Kyle\.claude\plans\its-fine-i-m-kyle-enchanted-valiant.md` for the full 4-stage plan.
-- **Last shipped**: WDK Stage 2 (UI reads from normalized tables with unique-agent-id JSONB fallback) (merged 2026-04-19).
-- **Active gaps**: Sequential team path doesn't emit `source_url` SSE events — sources only show up after hard refresh. Pre-existing bug surfaced during Stage 2 preview (`src/lib/orchestrator/index.ts:1745-1755`); fix is a one-line `yield` alongside the existing `wfSafe` persist. Tool-call lifecycle columns on `workflow_tool_activities` (status + completed_at for Execution Theater live stats — lands in Stage 3). PCP chat-time updates (Sprint M). Token budget enforcement (Sprint M.5). Conversation summarization (backlog).
+- **Active work**: End-to-end workflow audit — every route kind (direct / single-agent / team / gap / retry / revision / failure) needs a scenario pass before opening beta access. Handoff at `C:\Users\Kyle\.claude\plans\workflow-audit-handoff.md`.
+- **Last shipped**: WDK Stage 3.5a — streaming-reconnect architecture rewrite (self-describing events, stateless dispatcher, wdkIdx-idempotent append), isLoading-stuck fix (cancel-cascade + onTerminal callback), and conversation title detection fix (isFirstDispatch on assistant-role filter not total length) (merged 2026-04-21).
+- **Active gaps**: Single-agent kickoff chat bubble — WDK's `emitKickoffStep` gates on `plan.kind === "team"` and skips single-agent; legacy emitted one for single-agent too. Defer: decide whether to port or drop the expectation (user call). `@workflow/vitest` integration tests (deferred to Stage 3.5 follow-up). Parallel auto-mode dispatch under WDK (Stage 3.5). PCP chat-time updates (Sprint M). Token budget enforcement (Sprint M.5). Conversation summarization (backlog).
 - **Modules**: 12 active Layer 2 modules.
-- **Tests**: 380 + 11 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
-- **Sprint sequence** (WDK pulled ahead of Sprint M): WDK Stage 3 → Stage 4 → Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`.
+- **Tests**: 460 + 16 skipped (routing corpus gated behind `ROUTING_CORPUS=true`).
+- **Sprint sequence**: WDK Stage 4 → Stage 3.5 (parallel + integration tests) → Sprint M → M.5 → Sprint 3 (projects) → Sprint 4 (tool registry) → Sprint 5 (runtime) → Sprint 6 (Drive) → Sprint 7 (write + integrations) → Sprint BM-Core (Brainstorm MVP) → Sprint BM-Graph (conditional Live Task Web UI). Mid-Stream Interrupt removed. See `docs/roadmap-post-phase11.md`.
 
 ---
 
@@ -153,6 +153,7 @@ A fusion of organic warmth, restrained elegance, and energetic trading card desi
 - **Database**: Supabase PostgreSQL via `@supabase/supabase-js` (service role key server-side)
 - **LLM**: Claude Sonnet via `@anthropic-ai/sdk` (Haiku for intent classification, Haiku as automatic fallback when Sonnet is overloaded)
 - **Streaming**: Server-Sent Events (SSE)
+- **Durable workflows**: Vercel Workflow DevKit (`workflow` + `@workflow/next`, GA 2026-04-16) — Stage 3+ orchestrator behind `USE_WDK_ORCHESTRATOR_USER_IDS` flag
 - **Deploy**: Vercel
 
 ## Key Development Rules
@@ -220,6 +221,9 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 - Team lead base prompt prohibits promising to restart/re-dispatch/re-run. The team lead generates text — it can't control execution.
 - Trellis `## Platform Context` section injected into all agent prompts via `compileSystemPrompt()`. Prevents finding Microsoft's unrelated Trellis project.
 - Archetype behavioral protocols injected at runtime — NOT stored in DB. Update `archetypes.ts` and every agent gets it immediately.
+- **Specialists NEVER silently substitute for user-named specifics they can't verify.** Cross-archetype rule in `SPECIALIST_GUARDRAIL` (`prompt-assembler.ts`). If a user names a specific product/term/date/version and tools/knowledge can't confirm it, flag explicitly at top of output ("I couldn't verify X — you may mean Y") — do NOT substitute adjacent/older/generic data. Silent substitution produces plausible-sounding wrong deliverables.
+- **Researcher Freshness Check is always-on, not conditional.** Every research task verifies dates on top sources before finalizing. Fast-moving categories (products, pricing, policy, software versions) get a date-qualified re-search when top hits are older than ~6-12 months. "Latest/current/newest" queries are hard freshness requirements. Living in Researcher's `archetypes.ts` behavioral protocol — don't weaken to "when recency matters" conditional language.
+- **Routing-half of agent↔user verification is ARCHITECTURAL (Sprint V), not a prompt fix.** Prompt guardrails catch the "flag don't substitute" half but can't route the flag back to the user mid-dispatch. Full routing solution is Sprint V (new WDK checkpoint + `ask_user` available to every archetype). Do not attempt to bolt on piecemeal workarounds in the meantime — see `docs/design-decisions.md` `[hitl]` ⭐ entry.
 
 ### Voice
 - **Voice rules live in `src/lib/voice-block.ts` — single source of truth.** Do NOT scatter voice/tone language across prompts (`content-team.ts`, archetype protocols, interview prompts). Add to voice-block.ts; it's appended at six call sites.
@@ -239,6 +243,15 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 - `wfSafe(runId, fn)` serializes workflow writes per run. Prevents JSONB read-modify-write races.
 - `messages.workflow_run_id` stamps specialist messages so pill clicks fetch the exact run.
 - **CHECK constraint gotcha**: When adding a new enum value to a TEXT column with `CHECK IN (...)`, widen the constraint in the SAME migration or writes fail silently under try/catch. Always grep for `CHECK.*IN.*(<column>)` first.
+
+### WDK Orchestrator (Stage 3+)
+- **Checkpoint waits MUST use WDK hooks** (`createHook` + `resumeHook`), never in-process polling. The legacy `awaitCheckpoint` poll loop is retired in Stage 4.
+- **All LLM calls, DB reads, tool calls inside an orchestrator workflow MUST be inside `"use step"` functions** — workflow body is deterministic-only. Violating this breaks replay and can silently produce non-idempotent side effects.
+- **Steps write DB state LAST, compute FIRST**. Ensures failure-before-write means nothing persists → retry is safely idempotent. UNIQUE constraints on `workflow_specialist_outputs (run, agent, revision)` + `workflow_source_urls (output_id, url)` do the natural dedup.
+- **`getWritable()` must never be touched in workflow body** — all stream writes happen inside steps (WDK determinism rule). Workflow body passes the stream implicitly; steps call `getWritable().getWriter().write(event)` and MUST release the lock in a finally block or the request never terminates.
+- **Normalized orchestration tables are the source of truth for specialist output**. JSONB `specialist_outputs` column is legacy (read-only during Stage 3 transition, dropped in Stage 4).
+- **Hook tokens are `checkpoint:<trellisRunId>:<stepIndex>`** — POST `/api/checkpoint/[runId]` reads `checkpoint.stepIndex` from the row and calls `resumeHook` with that exact token.
+- **FatalError inside any step ends the run**. The workflow's top-level catch stamps `status='failed'` + emits `run_failed`. WDK does NOT retry FatalError — use `RetryableError` for transient errors that should retry.
 
 ### Migrations
 - **Migration filenames use 15-digit unique numeric prefixes**: `YYYYMMDD0000NNN_name.sql` (e.g., `202604160000007_users_display_name.sql`). Do NOT use the old `YYYYMMDD_NNN_name.sql` format — Supabase CLI collapses shared date prefixes into one version bucket and can't track them individually.
@@ -268,6 +281,59 @@ Rules agents will break if they forget them. Full rationale + phase/sprint refer
 
 When the next sprint ships, the oldest entry rolls to `docs/build-history.md`.
 
+### WDK Orchestrator Migration Stage 3.5a — Streaming reconnect architecture + three follow-on fixes — 2026-04-21
+
+Primary driver: a 19-second mid-stream "hang" surfaced on the first Stage 3 preview test. HAR at `BitSlowHAR.ha` showed Vercel's ~120s streaming cap cutting the POST mid-specialist; the continuity reconnect's 100 events (12 text + 65 source_url + 1 agent_done + 1 task_status + ...) arrived on the wire but never rendered because the fresh SSE processor had no `currentSpecialistAgentId` to route them — agent_start was pre-startIndex and wasn't replayed. Audit plan lives at `C:\Users\Kyle\.claude\plans\review-handoff-prompt-here-tingly-kernighan.md`.
+
+Shipped as 8 commits on `sprint/wdk-stage-3`, squash-merged on 2026-04-21.
+
+**(a) Self-describing SSE events (`types.ts` + `workflow-steps.ts`).** Optional fields added to the `OrchestratorEvent` union: `text`/`agent_done` gain `agentId`, `tool_activity` gains `agentId` + `toolActivityId` + `status` + `completedAt` + `resultPreview`. Kept additive rather than required because the legacy `handleMessage` generator shares the same type and still emits events without these fields. Every WDK emit site in `dispatchSpecialistStep` + `rerunSpecialistStep` updated to populate `agentId` on text/agent_done/tool_activity/source_url. `emitKickoffStep` + `handleFailureStep` get stable `messageId: "kickoff:<runId>"` / `"failure:<runId>"` to extend Commit 9f985e1's team-lead dedup pattern to every chat-bubble surface.
+
+**(b) wdkIdx-idempotent store action (`panel-store.ts`).** New `appendSpecialistText(runId, agentId, delta, wdkIdx)` appends to the tab iff `wdkIdx > tab.lastAppliedWdkIdx` and advances the cursor on apply. New `lastAppliedWdkIdx` field on `SpecialistTab` defaults to 0 on `addSpecialistTab` / `hydrateFromRun` / `resetSpecialistTabForRevision`. The monotonic content guard on `updateSpecialistTabContent` is KEPT — it still protects the legacy processor-accumulated-buffer flush path. Two append models coexist until Stage 4 retires legacy.
+
+**(c) Stateless dispatcher (`sse-processor.ts`).** `text` / `agent_done` / `tool_activity` / `source_url` handlers prefer event-provided `agentId` when present (route directly to store via the new actions); fall back to closure state (currentSpecialistAgentId, accumulated, flushTimer) only for legacy events without the fields. The DB migration for `content_wdk_idx` originally in the plan was DROPPED during implementation — walking through the reconnect-scenario matrix showed the existing `task_status=running` reset path (which now also clears `lastAppliedWdkIdx` after commit 3) handles the cold-open-with-done-specialist edge case natively.
+
+**(d) isLoading cancel-cascade fix (`ChatPanel.tsx`).** Two-layer defense against the reported "input stuck after run completes" symptom, verified via `BugBHAROnWriterFinish.ha`:
+
+- Layer 1: `openReconnectStream`'s finally block tracks `observedTerminal` in a hoisted flag (processor is loop-scoped; can't be read from finally). When any reconnect in the chain sees a terminal sentinel, clear isLoading regardless of `cancelled` — the terminal is ground truth. Previous guard `if (!cancelled) setIsLoading(false)` meant a reconnect cancelled by a trailing Realtime event skipped the clear, and if the last reconnect in a cascade was also cancelled, isLoading stayed stuck.
+- Layer 2: direct `onTerminal` callback on `SseProcessorDeps` fires synchronously the moment any processor sees `done` / `checkpoint` / `run_failed` (gated on `!sawTerminal` to stay idempotent). ChatPanel wires it to `setIsLoading(false)` at every processor construction site. Bypasses the finally-block logic entirely — catches the narrow window where a reconnect with zero events processed before cancellation has `observedTerminal=false` AND `cancelled=true`.
+
+**(e) Conversation title first-dispatch detection fix (`workflow-steps.ts`).** Separate long-running bug Kyle reported mid-sprint: conversations stuck at "New conversation" in sidebar across multiple prior fix attempts. Root cause: `wdk-runner.ts:88` saves the user message to the messages table BEFORE calling `start(orchestratorWorkflow)` (a prior fix to prevent prompts vanishing on mid-run refresh). `loadRunContext`'s `storedMessages.length === 0` check was therefore never true in the WDK path — the user row was already saved. `isFirstDispatch` stayed false, both `updateTitle` call sites (provisional + Haiku-generated) were gated behind it. Fix: swap length-based detection for assistant-role absence — "first orchestrator dispatch" = "no assistant messages yet in this conversation." Guard also adds `!input.retryOfRunId`. Previous attempt at `cdfefe1` looked correct in isolation but never fired because the detection above it was broken.
+
+**What this unlocks:**
+- Stage 3.5 (parallel auto-mode dispatch) — the architecture is parallel-safe; two specialists streaming concurrently each carry their own agentId; tests pin the routing (`sse-processor.test.ts`: "routes concurrent-specialist text to correct tabs via explicit agentId").
+- Execution Theater's per-tool live stats — status + completedAt + resultPreview are plumbed through the wire (emission deferred; needs a `tool_result` chunk from streamAgent).
+- Mobile backgrounding + multi-tab — no special handling needed; reconnect correctness flows from the architecture.
+- BM-Core's review-phase survival across reconnect — falls out of the stateless-routing design.
+
+**Known follow-up (out of scope for this sprint):** WDK's `emitKickoffStep` gates on `plan.kind === "team"` and SKIPS single-agent (workflow.ts:143). Legacy `handleMessage` emitted a kickoff chat bubble for single-agent too (index.ts:1427). Net effect today: pure-research single-agent runs have no team-lead preamble in chat until the synthesis summary at the end. Kyle observed "kickoff missing until refresh" — what he saw after refresh was actually Maya's research content rendering as a pill, not a kickoff. Decide: port single-agent kickoff to WDK for parity, or accept the no-kickoff behavior for single-agent routes. See handoff for the decision.
+
+Tests: 449 → 460 (+11: 6 panel-store wdkIdx-dedup/parallel/revision scenarios, 4 sse-processor stateless-routing/cold-reconnect, 1 legacy-fallback). Typecheck clean. ✅
+
+### WDK Orchestrator Migration Stage 3 + Sequential source_url fix — 2026-04-21
+
+The actual cutover: interactive and auto modes now run through a Vercel Workflow DevKit workflow when the user's id is on the `USE_WDK_ORCHESTRATOR_USER_IDS` allowlist. Legacy async-generator orchestrator stays behind the flag for one release cycle before Stage 4 retires it. Flag defaults off; zero production behavior change for non-allowlisted users. Shipped in two squash-merged PRs.
+
+**(a) Companion fix — sequential source_url SSE emit (PR #6).** Pre-existing bug surfaced during Stage 2 preview: the sequential team path persisted source URLs to the workflow run but never yielded a `source_url` SSE event to the client. Live streaming of a Researcher → Writer run rendered the "Deep Research" pill via the non-expandable count-only fallback; only hard refresh made it expandable. `handleSingleAgent` and parallel team paths already yielded + persisted — sequential was the lone gap. Fix at `src/lib/orchestrator/index.ts:1745` is a single `yield { type: "source_url", ... }` alongside the existing `wfSafe` persist. Regression test in `orchestrator.test.ts` pins three source URLs flowing through with `runId` envelopes and correct persistence. Shipped BEFORE Stage 3 for a clean blame trail.
+
+**(b) WDK packages + lifecycle migration.** `workflow@^4.2.4` + `@workflow/next@^4.0.5` + `@workflow/vitest@^4.0.5`. `next.config.ts` wrapped with `withWorkflow()`; middleware matcher extended to bypass `/.well-known/workflow/*` (WDK's internal hook/stream endpoints). New migration `202604210000001_workflow_tool_activities_lifecycle.sql` adds `status` (`'pending' | 'running' | 'done' | 'failed'`, default `'running'`), `completed_at`, and `result_preview` columns on `workflow_tool_activities` + a partial index on running rows for Execution Theater live-stats queries. CHECK constraint added in the same migration per the Sprint 2 gotcha.
+
+**(c) WDK workflow + steps.** New `src/lib/orchestrator/workflow.ts` (`orchestratorWorkflow` with `"use workflow"`) composes 13 `"use step"` functions in `src/lib/orchestrator/workflow-steps.ts`: `loadRunContext`, `decideRoute`, `persistBriefsStep`, `handleGapBlockStep`, `streamDirectAnswerStep`, `dispatchSpecialistStep`, `rerunSpecialistStep`, `emitKickoffStep`, `emitCheckpointPrepStep`, `resolveCheckpointStep`, `reviewOutputsStep`, `synthesizeStep`, `finalizeRunStep`, `handleFailureStep`, `emitEventStep`. Every step is idempotent (UNIQUE-constraint upserts, DB writes last), uses `FatalError` for unrecoverable errors so WDK skips retry, and writes events via `getWritable()` inside the step (never in the workflow body — WDK determinism rule). Checkpoint is the big architectural win: `awaitCheckpoint`'s 180s×2 poll loop is gone; the workflow body calls `createHook<CheckpointDecision>({ token: 'checkpoint:<runId>:<stepIdx>' })` and suspends with zero function-time burn. Revisions use the hook's AsyncIterable so a single token handles any number of user Revise → continue cycles (capped at `MAX_REVISIONS=2`).
+
+**(d) Sequential-only for Stage 3.** Parallel auto-mode dispatch (non-researcher+writer teams) is deferred to Stage 3.5 — the existing parallel path stays behind the flag until proven in prod. Sequential covers the default content team (Riley/Morgan/Casey) and interactive mode where checkpoints can't run concurrently anyway.
+
+**(e) Workflow module additions.** New `setWdkRunId`, `setFailureStatus`, `setInterrupted`, `markAwaitingGap`, `findRetryableRuns`, `createRetryRun` methods on the `WorkflowModule` interface. New tool-activity lifecycle methods on `normalized.ts`: `appendToolActivity` now returns the row id (non-breaking — existing callers ignored the return value), plus `markToolActivityDone` / `markToolActivityFailed` for the start/end-of-tool-call lifecycle Execution Theater needs.
+
+**(f) API integration.** `/api/chat/route.ts` gated on `isWdkOrchestratorEnabledForUser(user.id)` (reads `USE_WDK_ORCHESTRATOR_USER_IDS` comma-separated env var). Flag-on users go through new `src/lib/orchestrator/wdk-runner.ts` — sole boundary where `start(orchestratorWorkflow, [input])` is called; pre-creates the trellis workflow_runs row, stamps `wdk_run_id` back, and pipes `run.getReadable()` through a TransformStream into SSE format. Flag-off users stay on the legacy handler. New endpoints: `GET /api/chat/stream?runId=&startIndex=` for mid-run reconnect (pipes `getReadable({ startIndex })` after verifying ownership), `POST /api/chat/retry` with `{ retryOfRunId }` for retry-from-step. Modified `/api/checkpoint/[runId]` calls `resumeHook` when `wdk_run_id` is set — keeps JSONB decision write as audit, returns 409 on benign double-click races ("already resolved").
+
+**(g) Failure UX — both chat bubble and workspace tab.** `handleFailureStep` emits a team-lead-voiced chat message ("Something went wrong while [friendly phase]. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?") BEFORE the `run_failed` SSE event. ChatPanel attaches `failureInfo: { runId, step, reason }` to the last assistant message; MessageBubble's new `RetryFailureActions` component renders inline "Retry from here" button + "What happened?" disclosure. SpecialistTabContent reads the same state from `panel-store.runHistory` and renders a `FailureBanner` at the top of the failed specialist's tab. Both buttons POST to `/api/chat/retry` and reload. Per Kyle's UX call: both locations.
+
+**(h) Reconnect mechanism.** Wired at the endpoint level (`/api/chat/stream`) but ChatPanel's client-side error handling hasn't been updated to actually use it — that lands in Stage 3.5 alongside integration tests. For Stage 3, a mid-run network drop means the user refreshes and the panel rehydrates from DB (existing behavior). The WDK workflow keeps running detached on Vercel's infrastructure.
+
+**(i) Known follow-ups for Stage 3.5 (documented in the plan):** `@workflow/vitest` integration tests (happy path, auto-mode, gap-block, parallel dispatch, failure injection, mid-run reconnect), ChatPanel client-side reconnect-on-drop logic, parallel auto-mode dispatch. None block the Stage 3 dogfood — preview deploy is the primary integration test, matching how Stages 1 and 2 were validated.
+
+Tests: 381 → 384 (+3 workflow-steps unit tests for the pure helpers; full `@workflow/vitest` integration suite deferred to 3.5). Typecheck clean. ✅
+
 ### WDK Orchestrator Migration Stage 2 — 2026-04-19
 
 Behavior-preserving read-path migration. The workflow module now sources `WorkflowRun.specialistOutputs` from the Stage 1 normalized tables instead of parsing the legacy `specialist_outputs` JSONB column. Zero user-visible change — every downstream consumer (TaskPanel, SpecialistTabContent, RunHistoryStrip, MessageBubble, ChatPanel hydration) reads the same nested `SpecialistOutput[]` shape. Dual-write from Stage 1 stays unchanged; JSONB is now a read-only safety net until Stage 4 drops it.
@@ -282,41 +348,11 @@ Behavior-preserving read-path migration. The workflow module now sources `Workfl
 
 Tests: 364 → 380 (+12 normalized-read coverage + workflow fallback / revision-dup / partial-drift paths, plus revision-selection pin for Stage 3). Typecheck clean. ✅
 
-### WDK Orchestrator Migration Stage 1 + Brief Mirror-Framing Fix — 2026-04-19
+*Older entry (WDK Stage 1 — 2026-04-19) moved to `docs/build-history.md`.*
 
-First stage of the Vercel Workflow DevKit orchestrator migration (full 4-stage plan lives at `C:\Users\Kyle\.claude\plans\its-fine-i-m-kyle-enchanted-valiant.md`). Zero user-visible change — lays the data-model groundwork that Stages 2–4 depend on. Plus an unrelated prompt fix that shipped alongside.
+---
 
-**(a) Normalized orchestration tables.** Migrations `202604200000001_workflow_normalized_outputs.sql` and `202604200000002_workflow_runs_wdk_and_status.sql` add three tables replacing the `workflow_runs.specialist_outputs` JSONB blob: `workflow_specialist_outputs` (one row per run/agent/revision, UNIQUE on that triple), `workflow_tool_activities` (append-only, one row per tool invocation), `workflow_source_urls` (UNIQUE on `(specialist_output_id, url)` for dedup). Backfill from existing JSONB uses `NOT EXISTS` guards on tool/source inserts so partial re-runs don't duplicate. Second migration adds `wdk_run_id`, `retry_of`, `failure_reason` columns to `workflow_runs` plus widens the status CHECK to include `'failed'` and `'interrupted'` — in the same migration as the new enum values, per the Sprint 2 CHECK constraint gotcha rule.
-
-**(b) Dual-write module.** New `src/lib/workflow/normalized.ts` exposes `createSpecialistOutput` / `appendToolActivity` / `appendSourceUrl` / `updateSpecialistContent` / `markSpecialistDone` / `markSpecialistFailed`. Every method keys off `(runId, agentId)` at the latest revision (Stage 1 always writes `revisionIndex=0`). `src/lib/workflow/index.ts`'s existing JSONB-mutation methods now dual-write — primary JSONB first (UI still reads it through Stage 2), then normalized shadow with a scope-tagged `.catch(console.warn)` so shadow failures don't break the primary path. Layer 2 isolation preserved (workflow module depends only on `db`). `WorkflowRunStatus` widened to cover the new statuses.
-
-**(c) Brief mirror-framing prompt fix.** Added a "CRITICAL — mirror the user's framing" paragraph to the shared Writing briefs rules in `assembleTeamLeadDecision` (`src/lib/orchestrator/prompt-assembler.ts`). Prevents the team lead from inventing specifics the user never stated (model names, version numbers, proper nouns) which narrow specialist scope and can lock them onto stale facts before their search tools even fire. Applies to every brief field across every archetype; includes five cross-archetype examples so Haiku generalizes the principle rather than pattern-matching only on "research" prompts.
-
-**Known follow-up (documented in the plan for Stage 3):** `workflow_tool_activities` needs `status` + `completed_at` columns for per-tool-call lifecycle. Today the `detail` field is a static `"searching..."` / `"executing..."` string with no completion update — worked when JSONB was opaque, visibly incomplete now that the data is queryable. Ships alongside the WDK orchestrator step rewrite so each tool call becomes its own start/end-memoized step. Required for Execution Theater live stats.
-
-Tests: 355 → 364 (+9 parity tests in `dual-write.test.ts` verify row-for-row parity between JSONB and normalized tables). Typecheck clean. ✅
-
-### Voice & Personality Block + Profile Editor + Supabase Auto-Migration — 2026-04-19
-
-Out-of-band polish prompted by testing feedback that agents still felt "AI-ish." Three connected pieces in one squash-merge from `voice-block` branch.
-
-**(a) Global voice block.** New `src/lib/voice-block.ts` is the single source of truth for how agents talk to the user: greeting rule (uses `users.display_name` when set), tone calibration from PCP `communication_style` (falls back to "warm, direct, concise"), explicit anti-AI-ish rules (no "I'd be happy to" openers, no meta-narration, no fluffy hedging, no emoji-unless-user-used-them-first, no AI em-dash tics), specific identity-question guidance that forbids the parallel-structure enumeration pattern ("You're X. You prefer Y. You value Z." — labeled in-prompt as "the AI profile-dump pattern"), and warmth-from-substance framing ("Being known should feel like talking to someone who gets it, not someone reading your file in front of you").
-
-Injected at SIX call sites — all user-facing: `compileSystemPrompt` (when caller opts in by passing `displayName`), `assembleDirectHandoff`, `assembleReviewHandoff`, `assembleSynthesisHandoff`, `buildTeamLeadInterviewPrompt`, `buildInterviewSystemPrompt`. Specialist dispatch + revision intentionally skip the block — they produce deliverables, not conversation. `displayName` threads via `HandleMessageOptions` → `RoutingContext` → assemblers; chat + interview API routes fetch `userModule.getDisplayName(user.id)` and pass it through, preserving Layer 2 isolation (orchestrator + agent-management don't import the user module).
-
-Consolidation pass: voice/tone rules stripped from `src/lib/templates/content-team.ts` (`buildBaseDirectPrompt`'s "## How to communicate" section removed) and `src/lib/agent-management/interview-prompt.ts` ("## Your Personality" blocks in both team-lead and specialist interviews). Kept in those files: methodology, pacing, routing rules, phase flow. Archetype behavioral protocols in `archetypes.ts` verified clean of voice language — nothing moved.
-
-Protocol accuracy fixes in `archetypes.ts`: Researcher's "Verify Before Elaborating," Writer's "Audience First," and Engineer's "State Environment Assumptions" previously said things like "ask if you're unsure" — but specialists never talk to the user directly (they receive briefs from the team lead). Rewrote to match architectural reality: specialists state assumptions in output; the team lead confirms with the user via review/ask_user.
-
-**(b) Profile editor in Settings.** New "Your profile" section in `/settings` with display-name input + freeform "About you" textarea (4000-char cap). `PATCH /api/user/profile` accepts `{ displayName?, about? }` — display name writes to `users.display_name`, `about` writes to `context_sections.identity` with `source='user'` (auto-applies; Sprint M's `pending_review` path is reserved for agent-initiated proposals). Partial updates via `Promise.allSettled`. Both fields feed the voice block + PCP injection for every agent response.
-
-**(c) Supabase auto-migration via GitHub Actions.** First-test exposed migration drift: remote database had 4 orphan history entries not in local, and 19 local migration files the CLI couldn't track individually because the `YYYYMMDD_NNN_name.sql` naming scheme confused it into per-date version buckets (e.g., all 6 files with `20260404_*` prefix collapsed into one version). Every schema change had been happening via Studio out-of-band.
-
-All 19 migrations renamed to 15-digit unique numeric prefixes (`202604040000001_create_projects.sql`, etc.) — each file now its own trackable version. Remote history reconciled via `supabase migration repair` (reverted the 4 orphan entries, marked the 19 renamed files as applied since schema was already in the DB). New migration `20260419000001_display_name_fix.sql` is idempotent (`ADD COLUMN IF NOT EXISTS`) and ends with `NOTIFY pgrst, 'reload schema'` — fixes the PostgREST schema-cache staleness that produced Kyle's "column not in schema cache" error.
-
-New `.github/workflows/db-migrate.yml` runs `supabase db push` on every push to main that touches `supabase/migrations/` or the workflow itself. Manual trigger available via `workflow_dispatch`. Uses three secrets (`SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, `SUPABASE_PROJECT_ID`). Runs BEFORE Vercel deploys, so schema's ready by the time new code boots.
-
-Tests: 342 → 355 (+13 voice-block tests). Typecheck clean. ✅
+*Older entries (Voice & Personality Block + Profile Editor + Supabase Auto-Migration — 2026-04-19) moved to `docs/build-history.md`.*
 
 ---
 
@@ -340,6 +376,10 @@ Research agents with loosened limits can cost $0.08-0.12 per deep query. Per-ses
 
 Every LLM call sends the full conversation history. Performance degrades as conversations grow long. Prompt caching is already implemented. Next step: auto-summarize older messages after N turns. The session system's `context` field was designed for this.
 
+### 4. Failure error copy leaks internal language — LOW
+
+Stage 3's `handleFailureStep` produces user-facing messages like "Check your .env.local file and restart the server" in some paths. Fine for Kyle-as-operator; breaks trust for non-developer users (internal plumbing shouldn't surface). Friendly rewrite is polish, not blocking beta. Catch in the next failure-UX pass alongside the broader "internal-plumbing-in-user-surface" pattern captured in `docs/design-decisions.md` under `[prompts]`.
+
 ### Related UX vision — PLANNED via Sprint BM-Core
 
 Kyle's side-by-side editor vision (chat left, live deliverable right, inline edits flowing back to agents) is resolved by **Sprint BM-Core (Brainstorm Mode MVP)** — pre-brief clarifying questions + review-then-edit ownership + inline editing + edit-as-signal memory feedback, inside the existing workspace panel. See `docs/roadmap-post-phase11.md`. Scheduled post-integration-wave (position 8) so pre-brief and inline editing land on real work, not toy drafts. Live Task Web / node graph UI is a separate conditional sprint (BM-Graph).
@@ -352,14 +392,19 @@ Kyle's side-by-side editor vision (chat left, live deliverable right, inline edi
 src/
   lib/                    → Backend modules (modular monolith)
     modules.ts            → Composition root (wires everything)
+    feature-flags.ts      → isWdkOrchestratorEnabledForUser (Stage 3 allowlist)
     agent-execution/      → LLM calls via Anthropic SDK (ONLY module touching SDK)
     orchestrator/         → Layer 1: intent routing + handoffs + review
-      types.ts            → OrchestratorEvent (with runId envelope), RoutingContext, HandoffEnvelope, etc.
+      types.ts            → OrchestratorEvent (with runId envelope + run_failed), RoutingContext, HandoffEnvelope, etc.
       prompt-assembler.ts → Handoff envelopes + assembleTeamLeadDecision (merged call)
       memory-selector.ts  → Per-agent archetype-aware memory type filtering + MEMORY_TOKEN_BUDGET
-      index.ts            → createOrchestrator() factory + TEAM_LEAD_DECISION_MODEL const
+      index.ts            → Legacy createOrchestrator() factory (behind WDK flag; retired in Stage 4)
+      workflow.ts         → Stage 3: orchestratorWorkflow ("use workflow") — composes steps into a durable run
+      workflow-steps.ts   → Stage 3: all "use step" functions (dispatch/review/synthesize/checkpoints/failure)
+      wdk-runner.ts       → Stage 3: sole boundary that calls start(), pipes WDK readable to SSE
       __tests__/routing-corpus.json       → 10-entry Haiku validation corpus
       __tests__/routing-corpus.test.ts    → Validation runner (ROUTING_CORPUS=true gated)
+      __tests__/workflow-steps.test.ts    → Unit tests for pure helpers (full @workflow/vitest integration in Stage 3.5)
     templates/            → Hardcoded team/agent configs
       content-team.ts     → Riley, Morgan, Casey + directAnswerPrompt
     shared-types/         → Types shared across modules
@@ -382,10 +427,12 @@ src/
     workspace-store.ts    → Zustand: sidebar/project state (persisted)
     panel-store.ts        → Zustand: workspace panel state (persisted)
   app/                    → Next.js pages + API routes (routes ARE the adapter)
-    api/chat/route.ts     → Chat endpoint — SSE adapter
-    api/interview/        → Interview start, message, finalize
-    api/checkpoint/[runId] → Sprint 1 HITL checkpoint decisions
-    api/workflows/        → Panel rehydration endpoints
+    api/chat/route.ts            → Chat endpoint — SSE adapter (Stage 3: gates on USE_WDK_ORCHESTRATOR_USER_IDS)
+    api/chat/stream/route.ts     → Stage 3: mid-run reconnect via WDK getReadable({ startIndex })
+    api/chat/retry/route.ts      → Stage 3: retry-from-step (requires WDK flag)
+    api/interview/               → Interview start, message, finalize
+    api/checkpoint/[runId]       → Sprint 1 HITL + Stage 3: calls resumeHook when wdk_run_id is set
+    api/workflows/               → Panel rehydration endpoints
     chat/ team/ interview/ settings/ login/   → Pages with error boundaries
   middleware.ts           → Route protection + auth token refresh
   components/

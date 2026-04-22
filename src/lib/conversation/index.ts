@@ -102,6 +102,13 @@ export function createConversationModule(db: Database): ConversationModule {
     conversationId: string,
     msg: NewMessage,
   ): Promise<{ id: string }> {
+    // WDK-era rows go through a partial UNIQUE index on
+    // (conversation_id, workflow_run_id, COALESCE(agent_id,'00…'), role) —
+    // see migration 202604220000001. A duplicate insert under step retry
+    // would violate the constraint. We catch the 23505 (unique_violation)
+    // and fetch the existing row's id so callers always get a valid id and
+    // don't observe retry as a failure. Legacy rows (workflow_run_id NULL)
+    // are unaffected — the partial index excludes them.
     const { data, error } = await db
       .from("messages")
       .insert({
@@ -114,7 +121,38 @@ export function createConversationModule(db: Database): ConversationModule {
       .select("id")
       .single();
 
-    if (error) throw new Error(`Failed to add message: ${error.message}`);
+    let insertedId: string;
+    if (error) {
+      // Postgres unique_violation error code. PostgREST surfaces it as `23505`
+      // in the error code field; the message also contains "duplicate key".
+      const isDupe =
+        (error as { code?: string }).code === "23505" ||
+        /duplicate key|unique constraint/i.test(error.message);
+      if (!isDupe) {
+        throw new Error(`Failed to add message: ${error.message}`);
+      }
+      // Retry landed on the dedup index — fetch the existing row's id.
+      const lookup = await db
+        .from("messages")
+        .select("id")
+        .eq("conversation_id", conversationId)
+        .eq("workflow_run_id", msg.workflowRunId ?? null)
+        .eq("role", msg.role)
+        // agent_id IS NULL for team-lead rows. Use `is` when null, else `eq`.
+        // Postgres treats NULL != NULL, so .eq('agent_id', null) wouldn't match.
+        .filter("agent_id", msg.agentId ? "eq" : "is", msg.agentId ?? null)
+        .limit(1)
+        .maybeSingle();
+      if (!lookup.data) {
+        // Very unlikely — dedup fired but row isn't findable. Re-throw.
+        throw new Error(
+          `Failed to add message and dedup row missing: ${error.message}`,
+        );
+      }
+      insertedId = (lookup.data as { id: string }).id;
+    } else {
+      insertedId = (data as { id: string }).id;
+    }
 
     // Touch the conversation's updated_at
     await db
@@ -122,7 +160,7 @@ export function createConversationModule(db: Database): ConversationModule {
       .update({ updated_at: new Date().toISOString() })
       .eq("id", conversationId);
 
-    return { id: data.id };
+    return { id: insertedId };
   }
 
   async function updateLastAgent(conversationId: string, agentId: string): Promise<void> {

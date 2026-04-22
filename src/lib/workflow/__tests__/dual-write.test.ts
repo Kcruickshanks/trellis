@@ -4,13 +4,23 @@ import { createMockWorkflowDb, makeWorkflowRunRow } from "./helpers";
 import type { SpecialistOutput } from "../types";
 
 /**
- * Stage 1 parity tests — every JSONB-mutation method must also write equivalent
- * rows to the normalized tables introduced in migration 202604200000001.
- * When Stage 2 flips the UI reads to normalized tables and Stage 3 ships the
- * WDK orchestrator, this parity is what guarantees no rehydration gaps.
+ * Stage 3.5 broadcast-reduction behavior tests.
  *
- * These tests deliberately exercise the existing JSONB interface (unchanged);
- * the dual-write behavior is an invisible side-effect we assert on.
+ * Previously (Stages 1–3) these five workflow methods dual-wrote to both the
+ * legacy JSONB column (workflow_runs.specialist_outputs) AND the normalized
+ * tables (workflow_specialist_outputs / workflow_tool_activities /
+ * workflow_source_urls). Stage 2 moved UI reads onto normalized; JSONB was a
+ * read-only safety net. Stage 3.5 drops the JSONB writes entirely because
+ * every workflow_runs UPDATE fires a Supabase Realtime broadcast — 127 pure
+ * append-noise broadcasts per run reduced to 0.
+ *
+ * These tests pin the new contract:
+ *   1. Normalized tables still get the expected rows (behavior preserved).
+ *   2. workflow_runs.specialist_outputs stays untouched (the JSONB invariant
+ *      that drives the broadcast reduction).
+ *
+ * File keeps its historical name (dual-write.test.ts) because it's what
+ * callers cross-reference; the assertions have been updated in-place.
  */
 
 const runId = "run-dual";
@@ -33,11 +43,11 @@ function baseOutput(overrides: Partial<SpecialistOutput> = {}): SpecialistOutput
   };
 }
 
-describe("workflow module dual-write — JSONB parity with normalized tables", () => {
+describe("workflow module — Stage 3.5 normalized-only specialist writes", () => {
   describe("appendSpecialistOutput", () => {
     it("creates a matching workflow_specialist_outputs row", async () => {
       const initial = makeWorkflowRunRow({ id: runId });
-      const { db, rows, normalized } = createMockWorkflowDb([initial]);
+      const { db, normalized } = createMockWorkflowDb([initial]);
       const mod = createWorkflowModule(db);
 
       await mod.appendSpecialistOutput({
@@ -45,11 +55,6 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
         output: baseOutput({ agentName: "Maya", role: "Researcher", archetype: "researcher" }),
       });
 
-      // JSONB: existing behavior preserved
-      expect(rows[0].specialist_outputs).toHaveLength(1);
-      expect((rows[0].specialist_outputs[0] as { agentId: string }).agentId).toBe(agentId);
-
-      // Normalized: Stage 1 dual-write
       expect(normalized.specialistOutputs).toHaveLength(1);
       const wso = normalized.specialistOutputs[0];
       expect(wso.workflow_run_id).toBe(runId);
@@ -59,6 +64,18 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
       expect(wso.archetype).toBe("researcher");
       expect(wso.status).toBe("running");
       expect(wso.revision_index).toBe(0);
+    });
+
+    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
+      const initial = makeWorkflowRunRow({ id: runId });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
+
+      // The JSONB column stays at its initial empty array — no broadcast
+      // fires for this write (normalized table write only).
+      expect(rows[0].specialist_outputs).toEqual([]);
     });
 
     it("does not cross-contaminate multiple agents in the same run", async () => {
@@ -96,6 +113,17 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
       expect(normalized.specialistOutputs).toHaveLength(1);
       expect(normalized.specialistOutputs[0].content).toBe("second pass");
     });
+
+    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
+      const initial = makeWorkflowRunRow({ id: runId });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
+      await mod.updateSpecialistContent({ runId, agentId, content: "streaming text" });
+
+      expect(rows[0].specialist_outputs).toEqual([]);
+    });
   });
 
   describe("addToolActivity", () => {
@@ -131,6 +159,17 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
 
       expect(normalized.toolActivities).toHaveLength(3);
     });
+
+    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
+      const initial = makeWorkflowRunRow({ id: runId });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
+      await mod.addToolActivity({ runId, agentId, activity: { toolName: "web_search" } });
+
+      expect(rows[0].specialist_outputs).toEqual([]);
+    });
   });
 
   describe("addSourceUrl", () => {
@@ -155,7 +194,7 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
       expect(wsu.tool_name).toBe("web_search");
     });
 
-    it("de-dupes duplicate URLs (matches JSONB dedup behavior)", async () => {
+    it("de-dupes duplicate URLs via the normalized UNIQUE(output_id,url) constraint", async () => {
       const initial = makeWorkflowRunRow({ id: runId });
       const { db, normalized } = createMockWorkflowDb([initial]);
       const mod = createWorkflowModule(db);
@@ -166,6 +205,17 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
       await mod.addSourceUrl({ runId, agentId, source: { url: "https://y.com" } });
 
       expect(normalized.sourceUrls).toHaveLength(2);
+    });
+
+    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
+      const initial = makeWorkflowRunRow({ id: runId });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
+      await mod.addSourceUrl({ runId, agentId, source: { url: "https://x.com" } });
+
+      expect(rows[0].specialist_outputs).toEqual([]);
     });
   });
 
@@ -184,15 +234,26 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
       expect(normalized.specialistOutputs[0].status).toBe("done");
       expect(normalized.specialistOutputs[0].ended_at).not.toBeNull();
     });
+
+    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
+      const initial = makeWorkflowRunRow({ id: runId });
+      const { db, rows } = createMockWorkflowDb([initial]);
+      const mod = createWorkflowModule(db);
+
+      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
+      await mod.markSpecialistDone({ runId, agentId });
+
+      expect(rows[0].specialist_outputs).toEqual([]);
+    });
   });
 
-  describe("end-to-end parity", () => {
-    it("full 2-specialist run: every JSONB field mirrored in normalized rows", async () => {
+  describe("end-to-end: full run populates only normalized tables", () => {
+    it("2-specialist run produces zero writes to workflow_runs.specialist_outputs JSONB", async () => {
       const initial = makeWorkflowRunRow({ id: runId });
       const { db, rows, normalized } = createMockWorkflowDb([initial]);
       const mod = createWorkflowModule(db);
 
-      // Two specialists, three tool calls each, two sources each, both complete.
+      // Two specialists, three tool calls between them, three sources, both complete.
       await mod.appendSpecialistOutput({ runId, output: baseOutput({ agentId, agentName: "Maya", role: "Researcher" }) });
       await mod.addToolActivity({ runId, agentId, activity: { toolName: "web_search" } });
       await mod.addToolActivity({ runId, agentId, activity: { toolName: "web_fetch" } });
@@ -207,34 +268,34 @@ describe("workflow module dual-write — JSONB parity with normalized tables", (
       await mod.updateSpecialistContent({ runId, agentId: secondAgentId, content: "polished copy" });
       await mod.markSpecialistDone({ runId, agentId: secondAgentId });
 
-      // JSONB stays intact
-      const jsonbOutputs = rows[0].specialist_outputs as Array<{
-        agentId: string;
-        content: string;
-        status: string;
-        toolActivities: unknown[];
-        sourceUrls: unknown[];
-      }>;
-      expect(jsonbOutputs).toHaveLength(2);
+      // Invariant: every write above landed in normalized, NONE in JSONB.
+      expect(rows[0].specialist_outputs).toEqual([]);
 
-      // Normalized parity
+      // Normalized has the full picture.
       expect(normalized.specialistOutputs).toHaveLength(2);
       expect(normalized.toolActivities).toHaveLength(3); // 2 + 1
       expect(normalized.sourceUrls).toHaveLength(3); // 2 + 1
 
-      // Per-agent parity
-      for (const jsonb of jsonbOutputs) {
-        const wso = normalized.specialistOutputs.find((r) => r.agent_id === jsonb.agentId);
-        expect(wso, `normalized row for ${jsonb.agentId}`).toBeDefined();
-        expect(wso!.content).toBe(jsonb.content);
-        expect(wso!.status).toBe(jsonb.status);
-        expect(
-          normalized.toolActivities.filter((r) => r.specialist_output_id === wso!.id),
-        ).toHaveLength(jsonb.toolActivities.length);
-        expect(
-          normalized.sourceUrls.filter((r) => r.specialist_output_id === wso!.id),
-        ).toHaveLength(jsonb.sourceUrls.length);
-      }
+      const maya = normalized.specialistOutputs.find((r) => r.agent_id === agentId)!;
+      const sam = normalized.specialistOutputs.find((r) => r.agent_id === secondAgentId)!;
+      expect(maya.content).toBe("research findings");
+      expect(maya.status).toBe("done");
+      expect(sam.content).toBe("polished copy");
+      expect(sam.status).toBe("done");
+
+      // Per-agent tool/source counts via the specialist_output_id FK.
+      expect(
+        normalized.toolActivities.filter((r) => r.specialist_output_id === maya.id),
+      ).toHaveLength(2);
+      expect(
+        normalized.toolActivities.filter((r) => r.specialist_output_id === sam.id),
+      ).toHaveLength(1);
+      expect(
+        normalized.sourceUrls.filter((r) => r.specialist_output_id === maya.id),
+      ).toHaveLength(2);
+      expect(
+        normalized.sourceUrls.filter((r) => r.specialist_output_id === sam.id),
+      ).toHaveLength(1);
     });
   });
 });

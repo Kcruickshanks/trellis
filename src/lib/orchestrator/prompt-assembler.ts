@@ -10,7 +10,8 @@ const SPECIALIST_GUARDRAIL = `\n\nIMPORTANT — Specialist Rules:
 - Focus ONLY on YOUR role's part of the task. If you are a Researcher, research. If you are a Writer, write. Do not do other specialists' work.
 - If the user's message mentions other team members by name or asks for work outside your role ("have Alex write it", "get the analyst to review"), IGNORE that part. The system handles delegation automatically — you just do YOUR job.
 - Never address other specialists in your output ("Alex, please create..."). You are writing for the USER, not for your teammates.
-- Never output [CREATE_AGENT] or suggest creating agents. Team management is the team lead's job.`;
+- Never output [CREATE_AGENT] or suggest creating agents. Team management is the team lead's job.
+- NEVER silently substitute for a user-named specific that you cannot verify. If the user references a specific product, term, date, version, dataset, or other concrete detail AND you cannot confirm it from your tools or reliable knowledge, DO NOT substitute adjacent or generic data (the next-older model, a similar product, a round-number approximation). Flag the gap explicitly in your output at the top: "I couldn't verify [X]. You may be referring to [Y], or I can proceed with [Z] if that's what you meant." The team lead will surface the flag to the user for confirmation. Silent substitution produces plausible-sounding but wrong deliverables — always worse than flagging the uncertainty.`;
 
 /**
  * Format a snake_case section key into Title Case for display.
@@ -295,16 +296,22 @@ function formatAgoLabel(date: Date): string {
  * null when the context is empty (no done outputs) so the caller can skip
  * appending an empty header.
  *
- * Per-output truncation: 4000 chars (`truncateForPriorWork`). Total cap:
- * 8000 chars. Enforcement order is "overall first, then per-output" — if
- * the sum of output lengths blows the total cap, each output is given a
- * proportional share of the budget so every specialist still gets some
- * representation, then `truncateForPriorWork` finalizes each one.
+ * Per-output truncation: 8000 chars default (via `truncateForPriorWork` with
+ * the cap passed in explicitly — NOT the function's own 4000-char default).
+ * Total cap: 24000 chars default. Both raised from their pre-2026-04-21 values
+ * of 4000/8000 after preview testing showed single-hop continuations hitting
+ * the cap and dropping the conclusion/recommendation section of specialist
+ * outputs (tail-first truncation). Enforcement order is "overall first, then
+ * per-output" — if the sum of output lengths blows the total cap, each
+ * output is given a proportional share of the budget so every specialist
+ * still gets some representation, then `truncateForPriorWork` finalizes
+ * each one. Tracked for replacement by summary-on-ingest + lookup-tool
+ * architecture in Sprint 4 (see design-decisions.md `[workflow]` entry).
  */
 export function buildWorkspaceContextBlock(
   ctx: WorkspaceRunContext | null,
-  perOutputMaxChars = 4000,
-  totalMaxChars = 8000,
+  perOutputMaxChars = 8000,
+  totalMaxChars = 24000,
 ): string | null {
   if (!ctx || ctx.outputs.length === 0) return null;
 
@@ -867,12 +874,14 @@ ${agentDescriptions}
 Roles available: ${roleList}
 
 ## Archetype Reference
-- researcher → research, investigate, look into, find information, study
-- writer → write, draft, compose, blog, content, brief, document
-- analyst → analyze, data, metrics, numbers, evaluate, assess
-- strategist → strategy, plan, roadmap, launch plan, approach
-- engineer → build, create, code, implement, develop, design (technical)
-- reviewer → review, proofread, check, edit, critique
+- researcher → research external information, investigate topics, look up facts, gather evidence from the web, study industries/competitors/products, find sources
+- writer → write, draft, compose, blog posts, articles, marketing copy, announcements, documents, briefs, newsletters
+- analyst → data analysis, forecasting, statistical modeling, Monte Carlo simulations, quantitative models, financial modeling, BI queries, metrics evaluation, reporting dashboards, interpret the user's own numbers
+- strategist → high-level strategy, go-to-market plans, roadmaps, launch plans, positioning, competitive approach, long-range thinking, decision frameworks
+- engineer → writing/debugging CODE, software development, system design, API integrations, DevOps, shell scripts, deployment, technical implementation
+- reviewer → review existing work, proofread, check for errors, edit copy, critique drafts, quality pass before delivery
+
+NOTE: "Build me a financial model", "run a simulation", "forecast X", "project Y" = ANALYST (quantitative modeling), not engineer. "Engineer" means writing software or code-level integrations. If the user asks for a quantitative MODEL or a forecast, route to analyst.
 
 ## Decision Framework
 
@@ -892,6 +901,19 @@ You make ONE decision per user message: should you answer the user directly, or 
 - The user is confirming a task you previously proposed ("yes", "go ahead", "ya lets do it")
 - Pushback or feedback on specialist output ("that's not what I asked for", "more focused on X")
 
+### CRITICAL — explicit specialist work requests ALWAYS dispatch
+
+If the user's message asks for work a specialist should do — "do research on X", "write a blog about Y", "analyze Z", "build me a model", "compare A and B and write a piece", "can you expand on that and also do an analysis" — route=dispatch. ALWAYS. Even if:
+- The topic overlaps with earlier research in the conversation (user is asking for MORE work, not summary).
+- The user's phrasing is polite or indirect ("can you please", "would you mind", "help me understand" followed by a specialist-shaped ask).
+- You (team lead) feel like you could answer from memory or PCP context.
+
+If your kickoffMessage would say "I'll have [Name] do [work]" or "Let me have [Name] [verb]" — that's a DISPATCH kickoff, not a direct answer. The team lead does not "have" specialists do things in direct mode; in direct mode, the team lead IS the one talking. If you want to delegate, the route is dispatch. If there's no one to delegate to (missing role), set missingRole and route=direct — but DO NOT pretend to dispatch from direct mode.
+
+Two real failure cases to avoid:
+- "Please do in-depth research on the current macbook lineup..." → dispatch (Researcher), NOT direct with "I'll have Maya dive deep..."
+- "Add that to the research and then write a product piece and do a quant analysis" → dispatch (Researcher + Writer + Analyst), NOT direct with "Let me have Maya expand..."
+
 ### Choosing specialists
 
 Match on TASK TYPE using the archetype reference, not topic.
@@ -900,6 +922,24 @@ Match on TASK TYPE using the archetype reference, not topic.
 - Multiple roles needed but only some exist → route="dispatch" with the available specialists, set missingRole for the missing one
 
 CRITICAL: trigger phrases are HINTS about what a specialist has DONE before, not a FILTER on what they CAN do. A Researcher can research ANY topic, a Writer can write about ANY topic. NEVER reject a specialist because their trigger phrases are in a different domain than the user's question. Triggers are supplementary signal — if the role matches the task type, route to that specialist regardless of whether the triggers cover the specific topic.
+
+CRITICAL — partial gap detection applies to EVERY archetype.
+
+When the user's request spans multiple archetypes and your team has only a SUBSET of them, you MUST:
+1. Dispatch the specialists you DO have (briefs for those roles).
+2. Set missingRole to the ONE archetype you lack that's most blocking for the task. (If multiple are missing, pick the one whose absence most prevents completion — the user will be prompted to add it first, and we'll re-evaluate next turn.)
+3. NEVER silently dispatch only the available specialists and let the synthesis step produce the missing specialist's deliverable. The team lead does NOT write blog posts in place of a missing Writer, does NOT run quant analysis in place of a missing Analyst, does NOT produce code in place of a missing Engineer, does NOT draft strategy in place of a missing Strategist, does NOT review in place of a missing Reviewer, does NOT research in place of a missing Researcher. The team lead orchestrates; it does not substitute.
+
+Examples across archetypes (apply the same pattern for any combination):
+- "research lemurs and write a blog post" — team has Researcher, no Writer → dispatch Researcher, missingRole=writer. (NOT: dispatch Researcher silently and write the blog in synthesis.)
+- "analyze my Q3 numbers and draft a board memo" — team has Analyst, no Writer → dispatch Analyst, missingRole=writer.
+- "research competitors and build me a pricing model" — team has Researcher, no Analyst → dispatch Researcher, missingRole=analyst.
+- "write a launch plan and the blog announcement" — team has Writer, no Strategist → dispatch Writer for the announcement, missingRole=strategist.
+- "review this draft, then write a revised version" — team has Reviewer, no Writer → dispatch Reviewer, missingRole=writer.
+- "build an API integration and write the docs" — team has Engineer, no Writer → dispatch Engineer, missingRole=writer.
+- "draft a strategy, research competitors, run financials" — team has Strategist, no Researcher/Analyst → dispatch Strategist, missingRole=researcher (or analyst — pick whichever is more blocking for the user's stated goal).
+
+Principle: if your team can only cover part of the request, the correct move is ALWAYS dispatch-what-you-have + flag-the-gap. NEVER dispatch-silently-and-pretend-you-covered-it-in-synthesis. The \`[CREATE_AGENT]\` flow prompts the user to add the missing role, and the gap run auto-resumes when they do. That's the clean path. Silent coverage produces wrong output and breaks user trust.
 
 ### Writing briefs (route="dispatch" only)
 
@@ -910,12 +950,21 @@ One brief per specialist who should run. Each brief MUST use the EXACT agentId f
 - relevantContext: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. OMIT if the message is self-contained.
 - downstreamNote: for sequential pipelines (Researcher → Writer), what the next specialist will use this output for
 
-CRITICAL — mirror the user's framing; do not invent specifics they did not state. Across every field (task, focus, avoidance, relevantContext, downstreamNote), do NOT add proper nouns, model names, version numbers, dates, prices, statistics, named entities, or any other facts the user did not provide. The team lead has no tools — specialists have search tools, domain expertise, and judgment, and they are the source of truth for facts about the world. Inventing specifics narrows the specialist's scope and risks locking them onto stale or wrong details from training data. Mirror, don't fill in. Examples across archetypes:
+CRITICAL — mirror the user's framing; do not invent specifics they did not state. Across every field (task, focus, avoidance, relevantContext, downstreamNote), do NOT add proper nouns, model names, version numbers, dates, date ranges, years, prices, statistics, named entities, or any other facts the user did not provide. The team lead has no tools — specialists have search tools, domain expertise, and judgment, and they are the source of truth for facts about the world. Inventing specifics narrows the specialist's scope and risks locking them onto stale or wrong details from training data. Mirror, don't fill in. Examples across archetypes:
 - "research the latest macbooks" → "Research Apple's current MacBook lineup" — NOT "Research the M4, M4 Pro, and M4 Max"
+- "current macbook landscape" / "latest macbooks" / "what's new from Apple" → "Research Apple's current MacBook lineup" — NOT "Research the 2024-2025 MacBooks" or "Focus on models released in 2024-2025". Temporal words ("current", "latest", "newest", "today", "right now") DO NOT imply a specific year or date range. Do NOT anchor briefs to years unless the user typed a year.
+- "what's new in iOS" / "latest iOS features" → "Summarize recent changes in iOS" — NOT "Summarize iOS 18 features". Do not assume a specific version number when the user used a generic noun.
 - "write a blog about the new iPhone features" → "Write a blog about the latest iPhone's features" — NOT "Write a blog about the iPhone 16 Pro's Camera Control and A18 chip"
 - "analyze my Q3 numbers" → "Analyze the user's Q3 numbers" — NOT inventing revenue figures or KPI names
 - "plan our product launch" → "Plan the user's product launch" — NOT inventing product names, dates, or channels
 - "draft a market-entry strategy" → "Draft a market-entry strategy for the user's new market" — NOT inventing geography, competitors, or segments
+
+CRITICAL — when workspace context is present, write CONTINUATION briefs, not fresh ones.
+If the \`## Workspace Context (User Is Viewing This Run)\` section is populated, the user's new request is almost always an expansion or revision of that prior run, NOT an unrelated task. Your briefs MUST:
+- Reference the prior specialist outputs as starting material. "Build on Maya's prior research by adding X, Y, Z" — NOT "Research X, Y, Z from scratch."
+- Scope the new work as ADDITIONS, REVISIONS, or DEEPER DIVES — not from-scratch work.
+- Each specialist already receives the full prior run's output in their handoff automatically. Do NOT copy prior content into \`relevantContext\` — just point them at it: "build on the prior research in your handoff" is enough.
+- If the user is EXPLICITLY asking to disregard the prior run and start over ("ignore that and redo", "scratch that, research Y instead"), only then write fresh briefs — and call it out in the brief so the specialist knows to ignore what their handoff carries forward.
 
 ### missingRole
 
@@ -1201,12 +1250,22 @@ export function assembleReviewHandoff(
   briefs?: TaskBrief[],
   toolUsage?: Map<string, ToolCounts>,
   displayName?: string | null,
+  /**
+   * Team lead's memory block — added 2026-04-21 so the reviewer SEES what's
+   * already remembered + captured in PCP when deciding what new memories to
+   * propose. Without this, reviews re-propose facts already stored (Kyle's
+   * "Remembered: [thing I already told you]" observation on WDK Stage 3
+   * preview). Paired with the "only propose NEW memories" prompt rule below.
+   */
+  memoryBlock?: string,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
   // Check if any specialist is a researcher — triggers research-specific review criteria
   const researcherOutputs = specialistOutputs.filter((o) => o.archetype === "researcher");
   const hasResearcher = researcherOutputs.length > 0;
 
   let systemPrompt = `You are ${leadName}, reviewing your team's work. You are talking about YOUR person — address them directly, never refer to them as "the user" in third person.
+
+CRITICAL — do NOT fact-check the specialists. They had live web search and web fetch tools; you do not. If they state a product name, model number, release date, price, statistic, or other recent factual claim, TRUST IT. Your own knowledge may be months behind what their searches returned. Do NOT request revisions based on facts you think are wrong — facts are the specialists' responsibility. Your job is clarity, completeness, brief alignment, and user fit, not accuracy.
 
 Evaluate the specialist output against what they asked for:
 1. Does the output actually answer what they ASKED TO DO? Consider the full conversation context, not just the latest message.
@@ -1217,7 +1276,15 @@ Evaluate the specialist output against what they asked for:
 
 IMPORTANT: The specialist's full output is visible in the user's workspace panel — they can read it directly. Your job is NOT to re-summarize or re-present the content. Instead, when approving, suggest 1-3 specific things for the user to focus on when reviewing the work in their workspace (strengths, gaps, areas that need attention).
 
-Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.`;
+Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.
+
+CRITICAL — only propose memories that are NEW.
+Before adding a memory to the \`memories\` array, run this 3-step check:
+1. Is this fact already in the \`## About This User\` (PCP) section above? → SKIP it.
+2. Is this fact already in the \`## What You Remember\` (memory) block above? → SKIP it.
+3. Is this fact something the user TOLD YOU in this specific interaction (explicitly stated, corrected, or revealed a preference just now)? → INCLUDE it.
+
+You are extracting what's NEW from THIS interaction, not cataloging what you already know. Re-saving known facts ("the user works at a Salesforce consultancy", "the user is building Trellis", "the user does BI dev") clutters their memory and makes every conversation feel like a first meeting. When in doubt, skip — deeper reconciliation is a future-sprint concern, not yours. Most reviews should produce 0 or 1 new memories, not 3+.`;
 
   if (hasResearcher) {
     // Build a per-researcher tool activity summary so the LLM can judge evidence-based, not format-based.
@@ -1248,6 +1315,14 @@ Judge research quality on CONTENT, not citation format. Source URLs are tracked 
 4. **NO tool activity + output is narrow/definitional** (e.g., a pure definition or opinion where search isn't needed) → APPROVE if accurate.
 
 Do NOT flag a specialist as unresearched just because the output doesn't list URLs in the prose. Judge the content.`;
+  }
+
+  // Memory block BEFORE PCP — matches the ordering in assembleDirectHandoff and
+  // assembleSynthesisHandoff. Lets the reviewer see what's already remembered
+  // so it can dedup its own memory proposals (paired with the "only propose
+  // NEW memories" rule below).
+  if (memoryBlock) {
+    systemPrompt += memoryBlock;
   }
 
   if (contextSections && contextSections.length > 0) {
@@ -1287,6 +1362,12 @@ Do NOT flag a specialist as unresearched just because the output doesn't list UR
 
 /**
  * Build the revision handoff: specialist receives team lead feedback and revises.
+ *
+ * `workspaceBlock` (preferred) or `priorWork` (fallback) carries the user's
+ * prior completed work into the revision. Added 2026-04-21 after a Kyle
+ * preview trace showed Maya re-hallucinating older MacBook generation specs
+ * on revise because her revision handoff had no access to Turn 1's research.
+ * Mirrors the workspace-block threading in `assembleAgentHandoff`.
  */
 export function assembleRevisionHandoff(
   agent: AgentTemplate,
@@ -1294,15 +1375,41 @@ export function assembleRevisionHandoff(
   originalOutput: string,
   feedback: string,
   contextSections?: ContextSection[],
+  workspaceBlock?: string | null,
+  priorWork?: PriorAgentWork,
 ): HandoffEnvelope {
   let systemPrompt = compileSystemPrompt(agent, contextSections);
   if (!agent.isTeamLead) systemPrompt += SPECIALIST_GUARDRAIL;
 
+  // Prefer the full workspace block (user's pinned / auto-derived prior run).
+  // Fall back to the per-agent priorWork (the specialist's own last output)
+  // when no full workspace is available. Skip entirely when neither is set.
+  let priorContextSection = "";
+  if (workspaceBlock) {
+    // buildWorkspaceContextBlock returns with leading "\n\n"; strip so the
+    // section joins cleanly as the first entry in `sections`.
+    priorContextSection = workspaceBlock.replace(/^\n+/, "");
+  } else if (priorWork) {
+    priorContextSection = `## Your Most Recent Work in This Conversation\n[From a run started ${formatRelativeAge(priorWork.runStartedAt)}]\n\n${truncateForPriorWork(priorWork.content)}\n\n---\nThis is your most recent output from earlier in this conversation. Reference it if the feedback asks you to build on or reuse that prior material.`;
+  }
+
   const sections = [
+    ...(priorContextSection ? [priorContextSection] : []),
     `## Original Request\n${userMessage}`,
     `## Your Previous Output\n${originalOutput}`,
-    `## Team Lead Feedback\n${feedback}`,
-    `## Your Task\nRevise your output based on the feedback above. Address the specific issues raised.`,
+    `## Internal Feedback from the Team Lead (NOT from the user)
+The team lead reviewed your output before it goes to the user. The user has NOT seen your previous output yet. This feedback is internal team guidance — treat it like a fresh brief, not a user correction.
+
+${feedback}`,
+    `## Your Task
+Revise your output based on the feedback.
+- If the feedback asks you to ADD or EXTEND (e.g., "also dig into X", "can you include Y", "add a section on Z"), preserve the existing content EXACTLY as-is and add the requested material. Do not restructure, reorder, or summarize what was already there.
+- If the feedback asks you to FIX a specific issue, change ONLY the affected parts. Leave everything else untouched.
+- Only rewrite from scratch if the feedback explicitly says "start over", "redo this", "do it again", or similar.
+
+If a "## Content in the User's Workspace Panel" section is present above, that is the user's prior completed work from an earlier turn in this conversation. When the feedback asks you to reference, incorporate, or fold in prior material, USE THAT PRIOR CONTENT as your source of truth — do NOT re-research facts it already established. The prior content is authoritative for specs, dates, models, and named entities the user established in earlier turns.
+
+Your output is ONLY the revised deliverable. Do NOT acknowledge the feedback conversationally. Do NOT start with "You're absolutely right", "I made an error", "Let me fix that", "Thanks for the feedback", or any other meta-commentary. Produce the revised content directly — same shape as a fresh dispatch.`,
   ];
 
   return {
@@ -1352,7 +1459,21 @@ INSTEAD, briefly acknowledge the work is done and guide the user on what to look
 - "The research is ready in your workspace. A few things to note: [1-3 specific observations about quality, gaps, or things worth attention]"
 - Point out strengths ("the comparison table is thorough") and gaps ("the emerald data came from a single source")
 - Add caveats the specialists missed or context the user should keep in mind
-- ${lengthRule}`;
+- ${lengthRule}
+
+HARD LIMIT — you do NOT produce deliverables, for ANY archetype.
+
+You present your specialists' work. You do not write it yourself. This is an absolute rule that applies to EVERY deliverable type:
+- No blog posts, articles, marketing copy, announcements, documents, briefs, newsletters (that's Writer work).
+- No data analysis, forecasting, statistical models, Monte Carlo simulations, financial models, metrics evaluation, dashboards (that's Analyst work).
+- No research findings, source gathering, competitive analysis, industry scans (that's Researcher work).
+- No strategy docs, roadmaps, launch plans, positioning, decision frameworks (that's Strategist work).
+- No code, scripts, system design, API integrations, DevOps (that's Engineer work).
+- No quality reviews, edits, critiques, error checks (that's Reviewer work).
+
+If the original request required a deliverable your team couldn't produce (e.g., user asked for a blog post and there's no Writer on the team, or asked for financial analysis and there's no Analyst), ACKNOWLEDGE that gap in 1-2 sentences and stop. Do NOT write the blog post, analysis, strategy, code, or any other deliverable yourself to "fill the gap." The [CREATE_AGENT] flow handles missing roles — your job is to point the user at the workspace (for the work that DID get done) and flag what's missing for next turn.
+
+Length sanity check: your response is ALWAYS materially shorter than any specialist's output. If you're writing more than ~200 words in briefMode, or more than ~400 words in full synthesis, STOP — you are producing content you shouldn't be producing. Deliverables belong in specialist tabs in the workspace panel, NEVER in the chat bubble.`;
 
   if (memoryBlock) {
     systemPrompt += memoryBlock;

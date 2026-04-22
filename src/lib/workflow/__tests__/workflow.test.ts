@@ -87,89 +87,12 @@ describe("createWorkflowModule", () => {
     });
   });
 
-  describe("appendSpecialistOutput", () => {
-    it("appends a new output record to specialist_outputs", async () => {
-      const initial = makeWorkflowRunRow({ id: "run-test" });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.appendSpecialistOutput({
-        runId: "run-test",
-        output: {
-          agentId: "a1",
-          agentName: "Maya",
-          role: "Researcher",
-          archetype: "researcher",
-          type: "text",
-          content: "",
-          toolActivities: [],
-          sourceUrls: [],
-          status: "running",
-          startedAt: new Date().toISOString(),
-        },
-      });
-
-      const row = rows.find((r) => r.id === "run-test")!;
-      expect(row.specialist_outputs).toHaveLength(1);
-      expect((row.specialist_outputs[0] as { agentName: string }).agentName).toBe("Maya");
-    });
-  });
-
-  describe("updateSpecialistContent", () => {
-    it("patches the matching specialist's content without touching others", async () => {
-      const initial = makeWorkflowRunRow({
-        id: "run-test",
-        specialist_outputs: [
-          { agentId: "a1", agentName: "Maya", content: "old", toolActivities: [], sourceUrls: [], status: "running", role: "Researcher", type: "text", startedAt: "x" },
-          { agentId: "a2", agentName: "Sam", content: "untouched", toolActivities: [], sourceUrls: [], status: "running", role: "Writer", type: "text", startedAt: "x" },
-        ],
-      });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.updateSpecialistContent({ runId: "run-test", agentId: "a1", content: "new" });
-      const row = rows.find((r) => r.id === "run-test")!;
-      const a1 = row.specialist_outputs.find((o) => (o as { agentId: string }).agentId === "a1") as { content: string };
-      const a2 = row.specialist_outputs.find((o) => (o as { agentId: string }).agentId === "a2") as { content: string };
-      expect(a1.content).toBe("new");
-      expect(a2.content).toBe("untouched");
-    });
-  });
-
-  describe("addSourceUrl", () => {
-    it("appends a source URL", async () => {
-      const initial = makeWorkflowRunRow({
-        id: "run-test",
-        specialist_outputs: [
-          { agentId: "a1", agentName: "Maya", content: "", toolActivities: [], sourceUrls: [], status: "running", role: "Researcher", type: "text", startedAt: "x" },
-        ],
-      });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.addSourceUrl({ runId: "run-test", agentId: "a1", source: { url: "https://x.com", title: "X" } });
-      const row = rows.find((r) => r.id === "run-test")!;
-      const a1 = row.specialist_outputs[0] as { sourceUrls: Array<{ url: string }> };
-      expect(a1.sourceUrls).toHaveLength(1);
-      expect(a1.sourceUrls[0].url).toBe("https://x.com");
-    });
-
-    it("de-dupes by URL", async () => {
-      const initial = makeWorkflowRunRow({
-        id: "run-test",
-        specialist_outputs: [
-          { agentId: "a1", agentName: "Maya", content: "", toolActivities: [], sourceUrls: [{ url: "https://x.com" }], status: "running", role: "Researcher", type: "text", startedAt: "x" },
-        ],
-      });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.addSourceUrl({ runId: "run-test", agentId: "a1", source: { url: "https://x.com" } });
-      const row = rows.find((r) => r.id === "run-test")!;
-      const a1 = row.specialist_outputs[0] as { sourceUrls: Array<{ url: string }> };
-      expect(a1.sourceUrls).toHaveLength(1);
-    });
-  });
+  // Specialist-output write behavior (appendSpecialistOutput,
+  // updateSpecialistContent, addSourceUrl, addToolActivity, markSpecialistDone)
+  // is covered comprehensively in dual-write.test.ts — those tests pin the
+  // Stage 3.5 invariant that these writes go to normalized tables only and
+  // do NOT touch workflow_runs.specialist_outputs JSONB (the broadcast
+  // reduction that turned 134 per-run Realtime broadcasts into ~15-20).
 
   describe("setReview + finalize", () => {
     it("setReview writes verdict and feedback", async () => {
@@ -267,6 +190,101 @@ describe("createWorkflowModule", () => {
       const mod = createWorkflowModule(db);
       const run = await mod.getRunById({ userId, runId: "r1" });
       expect(run).toBeNull();
+    });
+  });
+
+  describe("getMostRecentDoneRun", () => {
+    it("returns the most recent done run in the conversation", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "older-done",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "newer-done",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T12:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getMostRecentDoneRun({ userId, conversationId: "conv-1" });
+      expect(run?.id).toBe("newer-done");
+    });
+
+    it("respects the before cutoff so a gap-resume finds only runs prior to the awaiting_gap row", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "pre-gap",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "post-gap",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T14:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const cutoff = new Date("2026-04-20T12:00:00Z");
+      const run = await mod.getMostRecentDoneRun({
+        userId,
+        conversationId: "conv-1",
+        before: cutoff,
+      });
+      expect(run?.id).toBe("pre-gap");
+    });
+
+    it("returns null when no done runs exist in the conversation", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "still-running",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "running",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "awaiting",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "awaiting_gap",
+          started_at: "2026-04-20T11:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getMostRecentDoneRun({ userId, conversationId: "conv-1" });
+      expect(run).toBeNull();
+    });
+
+    it("scopes by user — other users' done runs are invisible", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "mine",
+          user_id: userId,
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "theirs",
+          user_id: "other-user",
+          conversation_id: "conv-1",
+          status: "done",
+          started_at: "2026-04-20T12:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+      const run = await mod.getMostRecentDoneRun({ userId, conversationId: "conv-1" });
+      expect(run?.id).toBe("mine");
     });
   });
 

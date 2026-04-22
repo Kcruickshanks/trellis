@@ -127,6 +127,26 @@ export interface WorkflowRun {
   triggerSource: TriggerSource;
   triggerMetadata: Record<string, unknown>;
 
+  /**
+   * WDK-specific run id (only set when USE_WDK_ORCHESTRATOR is on for the
+   * originating user). Lets the chat route look up the live WDK run for
+   * mid-stream reconnect (/api/chat/stream) and checkpoint resume via
+   * resumeHook. Pre-WDK runs leave this null and fall back to the legacy
+   * poll-based path. Set by setWdkRunId immediately after start() returns.
+   */
+  wdkRunId: string | null;
+
+  /**
+   * Stage 3 retry-from-step: when the user clicks "Retry" on a failed run,
+   * a new workflow_runs row is created with retryOf pointing at the original.
+   * Lets the retry workflow load prior briefs + skip completed specialists
+   * (normalized-table read) instead of re-billing the whole dispatch.
+   */
+  retryOf: string | null;
+
+  /** Short error blurb when status='failed'. Null otherwise. */
+  failureReason: string | null;
+
   userMessage: string;
   kickoffMessage: string | null;
   executionMode: ExecutionMode;
@@ -250,9 +270,58 @@ export interface SetCheckpointInput {
   checkpoint: CheckpointRecord;
 }
 
+export interface SetCheckpointAndStatusInput {
+  runId: string;
+  checkpoint: CheckpointRecord;
+  status: WorkflowRunStatus;
+}
+
 export interface SetRunStatusInput {
   runId: string;
   status: WorkflowRunStatus;
+}
+
+// ─── Stage 3 (WDK migration): lifecycle inputs ──────────────────────────────
+
+/** After start() returns, stamp the WDK run id on the workflow_runs row. */
+export interface SetWdkRunIdInput {
+  runId: string;
+  wdkRunId: string;
+}
+
+/** Fatal failure during the workflow — user sees run_failed + retry UI. */
+export interface SetFailureStatusInput {
+  runId: string;
+  reason: string;
+}
+
+/** User or operator cancelled mid-run (e.g., stop button). */
+export interface SetInterruptedInput {
+  runId: string;
+}
+
+/**
+ * Transition a running run into the `awaiting_gap` holding state when the team
+ * lead detects a missing specialist archetype mid-decision. Stage 3 creates
+ * runs as `running` up front (WDK starts before the route decision), so the
+ * gap case downgrades the row instead of creating one via createRun's
+ * gapArchetype path. The legacy orchestrator keeps using createRun's path.
+ */
+export interface MarkAwaitingGapInput {
+  runId: string;
+  archetype: string;
+}
+
+/** Load the caller's retryable runs for a conversation ('failed' status, not already retried). */
+export interface FindRetryableRunsInput {
+  userId: string;
+  conversationId: string;
+}
+
+/** Create a new run as the retry of an existing failed run. */
+export interface CreateRetryRunInput {
+  userId: string;
+  retryOfRunId: string;
 }
 
 /**
@@ -277,9 +346,24 @@ export interface WorkflowModule {
 
   // Sprint 1: HITL checkpoint methods
   setCheckpoint(input: SetCheckpointInput): Promise<void>;
+  /**
+   * Stage 3 hardening: write checkpoint JSONB + run status atomically. Prevents
+   * the partial-state window where checkpoint is written but status is still
+   * 'running' — which makes the /api/checkpoint/[runId] endpoint's "run is not
+   * held" guard (409) reject the user's Revise submission.
+   */
+  setCheckpointAndStatus(input: SetCheckpointAndStatusInput): Promise<void>;
   getCheckpoint(input: { runId: string }): Promise<CheckpointRecord | null>;
   clearCheckpoint(input: { runId: string }): Promise<void>;
   setRunStatus(input: SetRunStatusInput): Promise<void>;
+
+  // Stage 3: WDK lifecycle methods
+  setWdkRunId(input: SetWdkRunIdInput): Promise<void>;
+  setFailureStatus(input: SetFailureStatusInput): Promise<void>;
+  setInterrupted(input: SetInterruptedInput): Promise<void>;
+  markAwaitingGap(input: MarkAwaitingGapInput): Promise<void>;
+  findRetryableRuns(input: FindRetryableRunsInput): Promise<WorkflowRun[]>;
+  createRetryRun(input: CreateRetryRunInput): Promise<WorkflowRun>;
 
   // Read
   getRunById(input: { userId: string; runId: string }): Promise<WorkflowRun | null>;
@@ -298,6 +382,20 @@ export interface WorkflowModule {
    * uses this to trigger auto-resume when a compatible agent is created.
    */
   findPendingGapRuns(input: FindPendingGapRunsInput): Promise<WorkflowRun[]>;
+
+  /**
+   * Continuity-on-resume: find the most recent `done` run in the conversation
+   * prior to a given timestamp. Used by the WDK orchestrator's loadRunContext
+   * to auto-derive workspaceContext when a gap-resume fires without an
+   * explicitly pinned activeRunId, so the resumed dispatch's specialists see
+   * the prior run's output in their handoffs. Returns null if no done run
+   * exists before the cutoff.
+   */
+  getMostRecentDoneRun(input: {
+    userId: string;
+    conversationId: string;
+    before?: Date;
+  }): Promise<WorkflowRun | null>;
 
   // Cron maintenance — marks `running` runs older than N minutes as `abandoned`
   abandonStaleRunning(input: { olderThanMinutes: number }): Promise<number>;

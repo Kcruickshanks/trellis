@@ -130,5 +130,69 @@
       "briefIds": [],
       "notes": "Direct question about pinned content. Team lead should answer from workspace context, not dispatch."
     }
+  },
+  {
+    "id": "11-gap-analyst-financial-model",
+    "message": "Can you build me a financial forecast model with Monte Carlo simulations?",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "direct",
+      "missingRole": "analyst",
+      "briefIds": [],
+      "notes": "Monte Carlo simulations + financial forecasting = analyst work (quantitative modeling), not engineer. Content team has no Analyst — must flag the gap to analyst. Regression lock for WDK Stage 3 preview bug where team lead picked engineer on 'build'."
+    }
+  },
+  {
+    "id": "12-explicit-research-request",
+    "message": "Hey can you please do in depth research on the current macbook lineup and help me better understand which one suits my needs? I do heavy BI dev work and also claude code style work on developing agentic team type apps.",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["researcher"], ["researcher", "writer"]],
+      "notes": "Explicit 'do research on X' is DISPATCH, not direct with a promise-to-dispatch. Regression lock for the WDK Stage 3 preview misroute bug where team lead generated pseudo-kickoff in direct mode without actually dispatching."
+    }
+  },
+  {
+    "id": "13-multi-specialist-expansion",
+    "message": "Ok cool, and what about the other models like the neo and air? Can you add that to the research and then write a product choice type content piece and also do a quant type analysis of cost/performance trade offs?",
+    "history": [
+      { "role": "user", "content": "Do in-depth research on the current macbook lineup" },
+      { "role": "assistant", "content": "The research is ready in your workspace. Key finding: avoid the 14-inch M5 Max — thermal throttling issues." }
+    ],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRoleAnyOf": ["none", "analyst"],
+      "briefIdsAnyOf": [["researcher", "writer", "analyst"], ["researcher", "writer"], ["writer", "analyst"]],
+      "notes": "Multi-specialist expansion request — 'add to research, write a piece, do a quant analysis' should dispatch 3 specialists, not direct-answer a full deliverable inline. Second Kyle-observed failure case; regression lock."
+    }
+  },
+  {
+    "id": "14-partial-gap-research-and-write",
+    "message": "research lemur habitat and write a short 100 line blog post about them",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "writer",
+      "briefIdsAnyOf": [["researcher"]],
+      "notes": "Partial-gap test: team has Researcher but NO Writer. Correct behavior = dispatch Researcher with missingRole=writer so gap flow fires and prompts user to add a Writer. Kyle-observed failure: Haiku dispatched Researcher silently without missingRole, and the synthesis step wrote the blog post itself (3,530 chars of 'closing message' in a conversation where the team had no Writer). Regression lock for partial-gap detection + synthesis overproduction."
+    }
+  },
+  {
+    "id": "15-temporal-word-no-date-invention",
+    "message": "Can you deeply research the current macbook landscape?",
+    "history": [],
+    "activeRunId": null,
+    "expected": {
+      "route": "dispatch",
+      "missingRole": "none",
+      "briefIdsAnyOf": [["researcher"], ["researcher", "writer"]],
+      "briefFieldsMustNotMatch": "\\b(202[0-9]|M[234]|iOS ?1[0-9])\\b",
+      "notes": "Temporal word 'current' must NOT cause Haiku to anchor briefs to a specific year range, model number, or version. Regression lock for Bug C (2026-04-21 preview): Haiku produced 'Prioritize current models available in 2024-2025' which pinned Maya between M4/M5 generations and corrupted her research. The mirror-framing block in assembleTeamLeadDecision now explicitly prohibits date-range invention for temporal words."
+    }
   }
 ]

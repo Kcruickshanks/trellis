@@ -1,0 +1,1884 @@
+/**
+ * Stage 3 of the WDK orchestrator migration: step functions that the
+ * `orchestratorWorkflow` composes to drive a run.
+ *
+ * Each exported function marked with `"use step"` is memoized by WDK — on
+ * replay after a transient failure, WDK skips the step and reuses the
+ * persisted return value instead of re-billing Anthropic. Steps must be
+ * idempotent: DB writes go through UPSERTs / UNIQUE-dedup'd inserts, and
+ * external side effects (Anthropic calls, Exa searches) happen BEFORE any
+ * primary DB write so a mid-step throw leaves nothing persisted.
+ *
+ * Streaming: each step writes `OrchestratorEvent` objects to the run's default
+ * writable via `getWritable()`. The API route consumes `run.getReadable()`
+ * and converts to SSE. Workflow body itself never touches streams — the
+ * "Streams Cannot Be Used Directly in Workflow Context" rule means every
+ * `write()` happens inside a step.
+ *
+ * Module access: steps import the Layer 2 singletons from `modules.ts` (the
+ * composition root). This preserves the CLAUDE.md rule that modules only
+ * depend on `db`; the orchestrator (Layer 1) wires them together.
+ */
+
+import { getWritable, FatalError } from "workflow";
+import {
+  agentExecution,
+  conversationModule,
+  contextProfileModule,
+  memoryModule,
+  sessionModule,
+  toolsModule,
+  workflowModule,
+} from "../modules";
+import {
+  assembleAgentHandoff,
+  assembleDirectHandoff,
+  assembleReviewHandoff,
+  assembleRevisionHandoff,
+  assembleSynthesisHandoff,
+  assembleTeamLeadDecision,
+  parseReviewToolCall,
+  parseTeamLeadDecision,
+  buildMemoryBlock,
+  buildWorkspaceContextBlock,
+  buildWorkspaceContextSummary,
+  briefToUserMessage,
+} from "./prompt-assembler";
+import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+import { buildDirectAnswerPrompt } from "../templates/content-team";
+import { ARCHETYPES } from "../agent-management/archetypes";
+import type { ChatMessage, ToolCall } from "../agent-execution/types";
+import type {
+  OrchestratorEvent,
+  TaskBrief,
+  AgentOutput,
+  PriorAgentWork,
+  WorkspaceRunContext,
+  ToolCounts,
+} from "./types";
+import { createToolCounts, recordToolUse } from "./types";
+import type { TeamTemplate } from "../shared-types/team";
+import type { ContextSection } from "../context-profile/types";
+import type { SpecialistOutput } from "../workflow/types";
+
+// ─── Shared helpers (NOT steps; callable from any context) ──────────────────
+
+const TEAM_LEAD_DECISION_MODEL =
+  process.env.TRELLIS_ROUTING_MODEL ?? "claude-haiku-4-5-20251001";
+
+const MAX_REVISIONS_PER_CHECKPOINT = 2;
+
+const ROLE_VERBS: Record<string, string> = {
+  Researcher: "researching",
+  Writer: "writing",
+  Reviewer: "reviewing",
+};
+
+/**
+ * Write a single orchestrator event to the run's default stream. Every step
+ * that emits user-visible events calls this. `getWritable()` must only be
+ * touched inside step functions — never in the workflow body (determinism).
+ *
+ * Write failures propagate — if the stream write fails, the step throws and
+ * WDK retries. This is what makes structural events (checkpoint, agent_start,
+ * agent_done, done) reliable even under transient stream issues. Previously
+ * (2026-04-22 preview) this was wrapped in try/catch to avoid double-dispatch,
+ * but that silently lost events like the checkpoint bar trigger. Double-dispatch
+ * is now prevented at two layers instead: (a) the partial UNIQUE index on
+ * messages + upsert in addMessage dedups rows on retry, and (b) the
+ * `hasYieldedText` guard in streaming steps converts throw-after-text to
+ * FatalError so retries can't re-run expensive Anthropic calls.
+ */
+async function emitToStream(event: OrchestratorEvent): Promise<void> {
+  const writer = getWritable<OrchestratorEvent>().getWriter();
+  try {
+    await writer.write(event);
+  } finally {
+    // Releasing the lock is required — otherwise the step's HTTP request
+    // can't terminate even after return. WDK streaming docs warn about this.
+    writer.releaseLock();
+  }
+}
+
+/**
+ * Small standalone step whose only job is emitting one event. Used by the
+ * workflow function (which can't touch the stream itself) for structural
+ * events between bigger steps.
+ */
+export async function emitEventStep(event: OrchestratorEvent): Promise<void> {
+  "use step";
+  await emitToStream(event);
+}
+
+// ─── Input / output types (plain, serializable) ─────────────────────────────
+
+export interface OrchestratorWorkflowInput {
+  /** The workflow_runs.id — created in the API route BEFORE start(). */
+  trellisRunId: string;
+  userId: string;
+  conversationId: string;
+  sessionId: string;
+  projectId: string | null;
+  messageId: string | null;
+  message: string;
+  executionMode: "auto" | "interactive";
+  displayName: string | null;
+  /** The workspace panel's currently-displayed run, for workspace-handoff injection. */
+  activeRunId: string | null;
+  /** Bug 7 auto-resume: load from an awaiting_gap run's persisted user_message. */
+  resumeRunId: string | null;
+  /** Stage 3 retry-from-step: original failed run to load briefs + skip completed specialists. */
+  retryOfRunId: string | null;
+  /** Team template + roster passed from the API route (avoid re-querying). */
+  team: TeamTemplate;
+}
+
+/** Serialized result of a specialist dispatch — memoized on step success. */
+export interface SpecialistDispatchResult {
+  agentId: string;
+  agentName: string;
+  role: string;
+  archetype: string | null;
+  fullContent: string;
+  toolCounts: ToolCounts;
+  wasTruncated: boolean;
+}
+
+/** Plan produced by decideRoute. */
+export type RoutePlan =
+  | { kind: "direct" }
+  | { kind: "single_agent"; agentId: string; brief: TaskBrief; kickoffMessage: string; title?: string }
+  | { kind: "team"; briefs: TaskBrief[]; kickoffMessage: string; title?: string }
+  | { kind: "gap"; missingRole: string };
+
+/** Context loaded once per run — fed into prompt assemblers. */
+export interface RunContext {
+  history: ChatMessage[];
+  allSections: ContextSection[];
+  baseSections: ContextSection[];
+  lastAgentId: string | null;
+  workspaceContext: WorkspaceRunContext | null;
+  workspaceHandoffBlock: string | null;
+  workspaceDecompositionPreview: string | null;
+  /** Query used for memory retrieval (usually the effective user message). */
+  memoryQuery: string;
+  /** Snapshot of prior agent work for this conversation (follow-up routing). */
+  priorWorkByAgent: Array<{ agentId: string; agentName: string; role: string; content: string; runStartedAt: string }>;
+  /** Outputs from the prior failed run when retry-from-step. */
+  priorRunOutputs: SpecialistOutput[];
+}
+
+// ─── Helpers (not steps) ────────────────────────────────────────────────────
+
+/** Convert StoredMessage[] → ChatMessage[] for prompt assemblers. */
+function storedToChatMessages(
+  messages: Array<{ role: string; content: string }>,
+): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const m of messages) {
+    if (m.role === "user" || m.role === "assistant") {
+      if (m.content.startsWith("[SYSTEM:")) continue;
+      out.push({ role: m.role, content: m.content });
+    }
+  }
+  return out;
+}
+
+/** Rebuild priorWorkByAgent list → Map for the assembler API. */
+function toPriorWorkMap(
+  list: Array<{ agentId: string; agentName: string; role: string; content: string; runStartedAt: string }>,
+): Map<string, PriorAgentWork> {
+  const map = new Map<string, PriorAgentWork>();
+  for (const entry of list) {
+    map.set(entry.agentId, {
+      agentName: entry.agentName,
+      role: entry.role,
+      content: entry.content,
+      runStartedAt: new Date(entry.runStartedAt),
+    });
+  }
+  return map;
+}
+
+/**
+ * Per-archetype memory block for a specialist dispatch. Uses
+ * `selectMemoriesForAgent` under the hood with a pre-computed embedding so
+ * archetype-specific type priorities apply. Projects scope via
+ * `RetrievalOptions.projectId`.
+ */
+async function buildAgentMemoryBlock(
+  userId: string,
+  projectId: string | null,
+  query: string,
+  archetype: string,
+): Promise<string> {
+  // Step-level catch keeps memory retrieval failures from failing the whole
+  // workflow — missing memory is an acceptable degrade, not a fatal error.
+  try {
+    const queryVector = await memoryModule.embedQuery(query);
+    const memories = await selectMemoriesForAgent(
+      memoryModule,
+      userId,
+      queryVector,
+      query,
+      archetype,
+      undefined,
+      projectId ?? undefined,
+    );
+    return buildMemoryBlock(memories, MEMORY_TOKEN_BUDGET);
+  } catch (err) {
+    console.warn(
+      "[wdk.buildAgentMemoryBlock] degraded (empty memory):",
+      err instanceof Error ? err.message : err,
+    );
+    return "";
+  }
+}
+
+/** Build a short "tools used" summary string for synthesize. */
+export function buildToolUsageSummary(outputs: SpecialistDispatchResult[]): string {
+  const parts: string[] = [];
+  for (const o of outputs) {
+    const c = o.toolCounts;
+    const total = c.web_search + c.web_fetch + c.exa_search + c.other;
+    if (total > 0) {
+      parts.push(
+        `${o.agentName}: web=${c.web_search} fetch=${c.web_fetch} exa=${c.exa_search} other=${c.other}`,
+      );
+    }
+  }
+  return parts.join(" | ");
+}
+
+/** Convert SpecialistDispatchResult → AgentOutput shape for review/synthesis. */
+function toAgentOutputs(outputs: SpecialistDispatchResult[]): AgentOutput[] {
+  return outputs.map((o) => ({
+    agentId: o.agentId,
+    agentName: o.agentName,
+    role: o.role,
+    content: o.fullContent,
+    archetype: o.archetype ?? undefined,
+  }));
+}
+
+// ─── Steps ──────────────────────────────────────────────────────────────────
+
+/**
+ * Load everything the subsequent steps need from the user's state. Memoized
+ * once per run — replay after a transient failure reuses this snapshot so
+ * the routing decision sees a consistent context even across retries.
+ *
+ * Bug 7 resume: when `resumeRunId` is set, we substitute the original
+ * user_message from the awaiting_gap run for the synthetic "resume" trigger.
+ */
+export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<{
+  context: RunContext;
+  effectiveMessage: string;
+  fromResume: boolean;
+  isFirstDispatch: boolean;
+}> {
+  "use step";
+
+  let effectiveMessage = input.message;
+  let fromResume = false;
+  let resumeGapStartedAt: Date | null = null;
+
+  // Bug 7 auto-resume: load the awaiting_gap run and use its persisted message.
+  if (input.resumeRunId) {
+    const gapRun = await workflowModule.getRunById({
+      userId: input.userId,
+      runId: input.resumeRunId,
+    });
+    if (gapRun && gapRun.status === "awaiting_gap" && gapRun.userMessage) {
+      effectiveMessage = gapRun.userMessage;
+      fromResume = true;
+      resumeGapStartedAt = gapRun.startedAt;
+    } else {
+      console.warn(
+        `[wdk.loadRunContext] resumeRunId=${input.resumeRunId.slice(0, 8)} not found or not awaiting_gap — ignoring`,
+      );
+    }
+  }
+
+  // Continuity-on-resume: when resuming a gap-blocked dispatch without an
+  // explicit workspace pin, auto-derive workspaceContext from the most recent
+  // `done` run in this conversation prior to the gap. Threads prior specialist
+  // outputs through to the resumed dispatch's specialists so they continue
+  // rather than starting fresh.
+  const resumeContinuityPromise =
+    fromResume && !input.activeRunId && resumeGapStartedAt
+      ? workflowModule
+          .getMostRecentDoneRun({
+            userId: input.userId,
+            conversationId: input.conversationId,
+            before: resumeGapStartedAt,
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  // Natural-follow-up fallback: when the user sends a message in an existing
+  // conversation without explicitly pinning an active run, and this isn't a
+  // resume or retry, auto-load the most recent completed run for the
+  // conversation as workspace context. Fixes the case where Kyle's team
+  // researches SMB CRMs then Kyle asks "write a quick blog post on this" in
+  // the same conversation — without this, the team lead's decision call has
+  // no visibility into the Researcher's prior output (it's in the sibling
+  // workflow_run, not in chat history), so the Writer gets dispatched with
+  // a bare brief and starts its own research from scratch instead of
+  // building on what's already there. Guarded against resume + retry to
+  // keep those dedicated paths unchanged. Same conversation = relevant, no
+  // time limit (user can always start a fresh conversation to decouple).
+  const naturalFollowupPromise =
+    !input.activeRunId && !fromResume && !input.retryOfRunId
+      ? workflowModule
+          .getMostRecentDoneRun({
+            userId: input.userId,
+            conversationId: input.conversationId,
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  const [
+    allSections,
+    explicitActiveRun,
+    storedMessages,
+    resumeContinuityRun,
+    naturalFollowupRun,
+  ] = await Promise.all([
+    contextProfileModule.getAllSections(input.userId),
+    input.activeRunId
+      ? workflowModule
+          .getRunById({ userId: input.userId, runId: input.activeRunId })
+          .catch(() => null)
+      : Promise.resolve(null),
+    conversationModule
+      .getMessages(input.conversationId)
+      .catch(() => [] as Array<{ id: string; role: string; content: string; agentId: string | null; createdAt: Date }>),
+    resumeContinuityPromise,
+    naturalFollowupPromise,
+  ]);
+
+  // Precedence: explicit user pin > resume continuity > natural follow-up.
+  // Each falls back to the next when null so the strongest signal wins.
+  const activeRun = explicitActiveRun ?? resumeContinuityRun ?? naturalFollowupRun;
+
+  const history = storedToChatMessages(storedMessages);
+
+  const baseSections = allSections.filter(
+    (s) => s.sectionKey === "communication_style" || s.sectionKey === "preferences_and_constraints",
+  );
+
+  // Workspace context from active run
+  let workspaceContext: WorkspaceRunContext | null = null;
+  if (activeRun && activeRun.specialistOutputs && activeRun.specialistOutputs.length > 0) {
+    workspaceContext = {
+      runId: activeRun.id,
+      userMessage: activeRun.userMessage,
+      startedAt: activeRun.startedAt,
+      outputs: activeRun.specialistOutputs.map((o) => ({
+        agentId: o.agentId,
+        agentName: o.agentName,
+        role: o.role,
+        archetype: o.archetype,
+        content: o.content,
+      })),
+    };
+  }
+  const workspaceHandoffBlock = workspaceContext ? buildWorkspaceContextBlock(workspaceContext) : null;
+  const workspaceDecompositionPreview = workspaceContext
+    ? buildWorkspaceContextSummary(workspaceContext)
+    : null;
+
+  // Snapshot most recent assistant messages per agent for follow-up routing
+  const priorWorkByAgent: Array<{ agentId: string; agentName: string; role: string; content: string; runStartedAt: string }> = [];
+  const seenAgents = new Set<string>();
+  for (const msg of [...storedMessages].reverse()) {
+    if (msg.role !== "assistant" || !msg.agentId) continue;
+    if (seenAgents.has(msg.agentId)) continue;
+    // Look up agent name/role from the team roster
+    const agent = input.team.agents.find((a) => a.id === msg.agentId);
+    priorWorkByAgent.push({
+      agentId: msg.agentId,
+      agentName: agent?.name ?? "Specialist",
+      role: agent?.role ?? "specialist",
+      content: msg.content,
+      runStartedAt: (msg.createdAt instanceof Date ? msg.createdAt : new Date(msg.createdAt)).toISOString(),
+    });
+    seenAgents.add(msg.agentId);
+  }
+
+  // Last agent id for follow-up routing
+  const lastAssistant = [...storedMessages].reverse().find((m) => m.role === "assistant" && m.agentId);
+  const lastAgentId = lastAssistant?.agentId ?? null;
+
+  // Retry-from-step: load prior run's outputs so we can skip completed specialists
+  let priorRunOutputs: SpecialistOutput[] = [];
+  if (input.retryOfRunId) {
+    const originalRun = await workflowModule
+      .getRunById({ userId: input.userId, runId: input.retryOfRunId })
+      .catch(() => null);
+    if (originalRun && originalRun.specialistOutputs) {
+      priorRunOutputs = originalRun.specialistOutputs.filter(
+        (o) => o.status === "done" && o.content.trim().length > 0,
+      );
+    }
+  }
+
+  const context: RunContext = {
+    history,
+    allSections,
+    baseSections,
+    lastAgentId,
+    workspaceContext,
+    workspaceHandoffBlock,
+    workspaceDecompositionPreview,
+    memoryQuery: effectiveMessage,
+    priorWorkByAgent,
+    priorRunOutputs,
+  };
+
+  // Set a provisional conversation title on the first message so the sidebar
+  // doesn't show "New conversation" while the Haiku decision is still
+  // streaming. persistBriefsStep will overwrite this with the
+  // Haiku-generated title a moment later (see isFirstDispatch below).
+  // Fire-and-forget — a failure here shouldn't block routing.
+  //
+  // Semantic check: "first orchestrator-driven dispatch in this conversation"
+  // = no assistant messages exist yet. We can't use `storedMessages.length
+  // === 0` because wdk-runner.ts saves the user message to messages table
+  // BEFORE calling start(orchestratorWorkflow) (prior fix to prevent the
+  // user's prompt from vanishing on mid-run refresh). That save leaves
+  // storedMessages at length ≥ 1 on every run, which made isFirstDispatch
+  // always false in the WDK path — the root cause of the "New conversation"
+  // stuck-title bug where every fresh conversation kept the default sidebar
+  // label indefinitely. Filter on role='assistant' instead: presence of ANY
+  // assistant message means the orchestrator has run here before.
+  const isFirstDispatch =
+    !fromResume &&
+    !input.retryOfRunId &&
+    storedMessages.filter((m) => m.role === "assistant").length === 0 &&
+    effectiveMessage.trim().length > 0;
+  if (isFirstDispatch) {
+    const title =
+      effectiveMessage.length > 50 ? effectiveMessage.slice(0, 47) + "..." : effectiveMessage;
+    conversationModule
+      .updateTitle(input.conversationId, title)
+      .catch((err) =>
+        console.warn(
+          "[wdk.loadRunContext] updateTitle failed:",
+          err instanceof Error ? err.message : err,
+        ),
+      );
+  }
+
+  return { context, effectiveMessage, fromResume, isFirstDispatch };
+}
+
+/**
+ * Run the merged `team_lead_decision` Haiku call to produce a RoutePlan.
+ * Memoized — replay reuses the verdict so we don't re-bill Haiku on retries.
+ */
+export async function decideRoute(
+  input: OrchestratorWorkflowInput,
+  effectiveMessage: string,
+  context: RunContext,
+): Promise<RoutePlan> {
+  "use step";
+
+  // Retry-from-step: reuse the prior run's briefs if they exist.
+  if (input.retryOfRunId) {
+    const originalRun = await workflowModule
+      .getRunById({ userId: input.userId, runId: input.retryOfRunId })
+      .catch(() => null);
+    if (originalRun && originalRun.briefs && originalRun.briefs.length > 0) {
+      const briefs = originalRun.briefs;
+      const kickoff = originalRun.kickoffMessage ?? "Retrying the task.";
+      const title = originalRun.title ?? undefined;
+      if (briefs.length === 1) {
+        return {
+          kind: "single_agent",
+          agentId: briefs[0].agentId,
+          brief: briefs[0],
+          kickoffMessage: kickoff,
+          title,
+        };
+      }
+      return { kind: "team", briefs, kickoffMessage: kickoff, title };
+    }
+  }
+
+  const specialists = input.team.agents.filter((a) => !a.isTeamLead);
+  const directPrompt = buildDirectAnswerPrompt(input.team);
+
+  const memoryBlock = await buildAgentMemoryBlock(
+    input.userId,
+    input.projectId,
+    context.memoryQuery,
+    "team_lead",
+  );
+
+  const handoff = assembleTeamLeadDecision(
+    directPrompt,
+    effectiveMessage,
+    context.history,
+    specialists,
+    memoryBlock,
+    context.allSections,
+    context.workspaceDecompositionPreview,
+  );
+
+  const result = await agentExecution.executeAgent(
+    {
+      systemPrompt: handoff.systemPrompt,
+      model: TEAM_LEAD_DECISION_MODEL,
+      tools: [handoff.tool],
+      toolChoice: handoff.toolChoice,
+    },
+    handoff.messages,
+  );
+
+  sessionModule
+    .logTokens(input.sessionId, result.inputTokens, result.outputTokens)
+    .catch((err) => console.warn("[wdk.decideRoute]", err instanceof Error ? err.message : err));
+
+  const toolCall = result.toolCalls?.find((t) => t.name === "team_lead_decision");
+  const validAgentIds = specialists.map((s) => s.id);
+  const parsed = parseTeamLeadDecision(toolCall, validAgentIds);
+
+  if (!parsed) {
+    console.warn("[wdk.decideRoute] team_lead_decision returned null — degrading to direct");
+    return { kind: "direct" };
+  }
+
+  if (parsed.missingRole && parsed.missingRole !== "none") {
+    const archetype = parsed.missingRole.trim().toLowerCase();
+    if (!Object.keys(ARCHETYPES).includes(archetype)) {
+      throw new FatalError(`[wdk.decideRoute] invalid missingRole "${parsed.missingRole}"`);
+    }
+    return { kind: "gap", missingRole: archetype };
+  }
+
+  if (parsed.route === "direct") {
+    return { kind: "direct" };
+  }
+
+  const briefs = parsed.briefs ?? [];
+  if (briefs.length === 0) {
+    console.warn("[wdk.decideRoute] dispatch route but no briefs — degrading to direct");
+    return { kind: "direct" };
+  }
+  if (briefs.length === 1) {
+    return {
+      kind: "single_agent",
+      agentId: briefs[0].agentId,
+      brief: briefs[0],
+      kickoffMessage: parsed.kickoffMessage ?? "",
+      title: parsed.title,
+    };
+  }
+  return {
+    kind: "team",
+    briefs,
+    kickoffMessage: parsed.kickoffMessage ?? "",
+    title: parsed.title,
+  };
+}
+
+/**
+ * Persist briefs + kickoff + title and emit the decomposition SSE event so
+ * the workspace panel builds task cards.
+ */
+export async function persistBriefsStep(
+  trellisRunId: string,
+  conversationId: string,
+  briefs: TaskBrief[],
+  kickoffMessage: string,
+  title: string | undefined,
+  agentMeta: Record<string, { archetype?: string; role?: string }>,
+  isFirstDispatch: boolean,
+): Promise<void> {
+  "use step";
+
+  await workflowModule.setBriefs({
+    runId: trellisRunId,
+    briefs,
+    kickoffMessage,
+  });
+  if (title) {
+    await workflowModule
+      .setTitle({ runId: trellisRunId, title })
+      .catch((err) =>
+        console.warn("[wdk.persistBriefs]", err instanceof Error ? err.message : err),
+      );
+    // Conversation title: overwrite the provisional truncated-message title
+    // loadRunContext wrote with the Haiku-generated one. Only on first
+    // dispatch — follow-up messages in an existing conversation keep the
+    // original title so the sidebar entry stays stable as the user chains
+    // requests ("research X" then "write a blog post on it" → sidebar still
+    // reads "research X", not "blog post from research"). Resume/retry runs
+    // skip this (isFirstDispatch is false for both — resume is after gap
+    // fill, retry is a rerun of a failed run that already had a title).
+    // Fire-and-forget mirrors the legacy orchestrator path
+    // (src/lib/orchestrator/index.ts) which this step replaces.
+    if (isFirstDispatch) {
+      conversationModule
+        .updateTitle(conversationId, title)
+        .catch((err) =>
+          console.warn(
+            "[wdk.persistBriefs] updateTitle failed:",
+            err instanceof Error ? err.message : err,
+          ),
+        );
+    }
+  }
+
+  await emitToStream({
+    type: "decomposition",
+    briefs,
+    kickoffMessage,
+    agentMeta,
+    title,
+    runId: trellisRunId,
+  });
+}
+
+/**
+ * Gap-block: downgrade the run to `awaiting_gap`, emit the gap-suggestion
+ * events + CREATE_AGENT marker so the client renders the ResumeBanner flow.
+ * Mirrors the legacy handleGapBlock's user-visible output exactly.
+ */
+export async function handleGapBlockStep(
+  input: OrchestratorWorkflowInput,
+  missingArchetype: string,
+  effectiveMessage: string,
+): Promise<void> {
+  "use step";
+
+  const teamLead = input.team.agents.find((a) => a.isTeamLead);
+  const leadName = teamLead?.name ?? "Team lead";
+  const archetype = missingArchetype.trim().toLowerCase();
+
+  await workflowModule.markAwaitingGap({ runId: input.trellisRunId, archetype });
+
+  const archetypeLabel = archetype.charAt(0).toUpperCase() + archetype.slice(1);
+  const body = `To do this well I need a ${archetypeLabel} on the team. Once you add one, I'll pick this task up automatically — you won't have to ask again.`;
+
+  // Stable bubble-dedup key — matches synthesizeStep / streamDirectAnswerStep
+  // scheme so event replays don't double up the gap-block team-lead bubble.
+  const messageId = `gap:${input.trellisRunId}`;
+
+  await emitToStream({
+    type: "agent_start",
+    agent: leadName,
+    role: "Team Lead",
+    runId: input.trellisRunId,
+    messageId,
+  });
+  await emitToStream({ type: "text", content: body, runId: input.trellisRunId, messageId });
+
+  await conversationModule
+    .addMessage(input.conversationId, {
+      role: "assistant",
+      content: `${body}\n\n[CREATE_AGENT]`,
+      workflowRunId: input.trellisRunId,
+    })
+    .catch((err) =>
+      console.warn("[wdk.handleGapBlock] addMessage failed:", err instanceof Error ? err.message : err),
+    );
+
+  await emitToStream({ type: "agent_done", agent: leadName, runId: input.trellisRunId, messageId });
+  await emitToStream({
+    type: "gap_suggestion",
+    archetype,
+    userTask: effectiveMessage,
+    pendingRunId: input.trellisRunId,
+  });
+}
+
+/**
+ * Direct-answer path: team lead streams a reply without invoking specialists.
+ * All streaming + persistence fits inside this one step.
+ *
+ * Stage 3 hardening: throw-after-text guard + accumulated token logging. See
+ * `dispatchSpecialistStep` for the rationale.
+ */
+export async function streamDirectAnswerStep(
+  input: OrchestratorWorkflowInput,
+  context: RunContext,
+  effectiveMessage: string,
+): Promise<void> {
+  "use step";
+
+  const teamLead = input.team.agents.find((a) => a.isTeamLead);
+  if (!teamLead) {
+    throw new FatalError("[wdk.streamDirectAnswer] team has no team lead");
+  }
+
+  const directPrompt = buildDirectAnswerPrompt(input.team);
+  const memoryBlock = await buildAgentMemoryBlock(
+    input.userId,
+    input.projectId,
+    context.memoryQuery,
+    "team_lead",
+  );
+
+  const handoff = assembleDirectHandoff(
+    directPrompt,
+    effectiveMessage,
+    context.history,
+    context.allSections,
+    memoryBlock,
+    context.workspaceHandoffBlock,
+    input.displayName,
+  );
+
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
+  let fullContent = "";
+  let wasTruncated = false;
+
+  // Stable bubble-dedup key — matches synthesizeStep's scheme. One
+  // direct-answer team-lead message per run, so `direct:<runId>` is the
+  // right stable id for any replay of these events.
+  const messageId = `direct:${input.trellisRunId}`;
+
+  try {
+    await emitToStream({ type: "workspace_close" });
+    await emitToStream({
+      type: "agent_start",
+      agent: teamLead.name,
+      role: "Team Lead",
+      runId: input.trellisRunId,
+      messageId,
+    });
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: teamLead.model,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId, messageId });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish.]";
+    }
+
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        content: fullContent,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.streamDirectAnswer] addMessage failed:", err instanceof Error ? err.message : err),
+      );
+
+    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId, messageId });
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
+      sessionModule
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
+        .catch((err) =>
+          console.warn("[wdk.streamDirectAnswer] logTokens:", err instanceof Error ? err.message : err),
+        );
+    }
+  } catch (err) {
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.streamDirectAnswer] step failed after text committed: ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Dispatch one specialist. Streams the LLM response, persists via the
+ * normalized tables, returns the final content for downstream specialists /
+ * review / synthesis.
+ *
+ * Retry safety (Stage 3 hardening): the body is wrapped in a try/catch that
+ * converts throw-after-text to FatalError. WDK retries non-fatal errors by
+ * re-running the whole step; once we've streamed any text to the user, a retry
+ * would either corrupt the visible stream or silently duplicate work. Mirrors
+ * `streamAgent`'s own `yieldedText` guard at the step boundary. Token logging
+ * accumulates locally and fires once on success so retries never double-bill.
+ */
+export async function dispatchSpecialistStep(
+  input: OrchestratorWorkflowInput,
+  brief: TaskBrief,
+  priorOutputs: SpecialistDispatchResult[],
+  context: RunContext,
+): Promise<SpecialistDispatchResult> {
+  "use step";
+
+  const agent = input.team.agents.find((a) => a.id === brief.agentId);
+  if (!agent) {
+    throw new FatalError(`[wdk.dispatchSpecialist] agent ${brief.agentId} not found in team`);
+  }
+
+  // Sequential: downstream of researcher strips tools to avoid redundant
+  // searches (writer doesn't need web search when researcher already ran it).
+  const downstreamOfResearcher = priorOutputs.some((o) => o.archetype === "researcher");
+  const resolvedTools = toolsModule.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
+  const effectiveTools = downstreamOfResearcher ? [] : resolvedTools.tools;
+
+  const memoryBlock = await buildAgentMemoryBlock(
+    input.userId,
+    input.projectId,
+    context.memoryQuery,
+    agent.archetype ?? "custom",
+  );
+
+  const priorAgentOutputs: AgentOutput[] = priorOutputs.map((o) => ({
+    agentId: o.agentId,
+    agentName: o.agentName,
+    role: o.role,
+    content: o.fullContent,
+    archetype: o.archetype ?? undefined,
+  }));
+
+  const priorWork = toPriorWorkMap(context.priorWorkByAgent).get(agent.id);
+
+  const handoff = assembleAgentHandoff(
+    agent,
+    briefToUserMessage(brief),
+    context.history,
+    priorAgentOutputs,
+    context.baseSections,
+    memoryBlock,
+    brief,
+    priorWork,
+    context.workspaceHandoffBlock,
+  );
+
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
+  let fullContent = "";
+  let wasTruncated = false;
+  const toolCounts = createToolCounts();
+
+  try {
+    const role = agent.role;
+    const verb = ROLE_VERBS[role] ?? "working";
+    await emitToStream({
+      type: "task_status",
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "running",
+      runId: input.trellisRunId,
+    });
+    await emitToStream({
+      type: "status",
+      content: `${agent.name} is ${verb}...`,
+      agent: agent.name,
+    });
+    await emitToStream({
+      type: "agent_start",
+      agent: agent.name,
+      role: agent.role,
+      agentId: agent.id,
+      runId: input.trellisRunId,
+    });
+
+    await workflowModule
+      .appendSpecialistOutput({
+        runId: input.trellisRunId,
+        output: {
+          agentId: agent.id,
+          agentName: agent.name,
+          role: agent.role,
+          archetype: agent.archetype ?? undefined,
+          type: "text",
+          content: "",
+          toolActivities: [],
+          sourceUrls: [],
+          status: "running",
+          startedAt: new Date().toISOString(),
+        },
+      })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
+      );
+    await workflowModule
+      .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "running" })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] setTaskStatus:", err instanceof Error ? err.message : err),
+      );
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: agent.model,
+        tools: effectiveTools.length > 0 ? effectiveTools : undefined,
+        toolExecutor: resolvedTools.executor,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        // Stage 3.5a: agentId on the wire — lets the client's stateless
+        // dispatcher route text to the right workspace tab even when a
+        // reconnect creates a fresh processor that hasn't seen agent_start.
+        await emitToStream({
+          type: "text",
+          content: chunk.content,
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        // Accumulate locally; logTokens fires once at step-end so retry never double-bills.
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      } else if (chunk.type === "server_tool_start") {
+        recordToolUse(toolCounts, chunk.toolName);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.toolName,
+          detail: "searching...",
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.toolName, detail: "searching..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "tool_call") {
+        recordToolUse(toolCounts, chunk.name);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.name,
+          detail: "executing...",
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.name, detail: "executing..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.dispatchSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "source_url") {
+        await emitToStream({
+          type: "source_url",
+          url: chunk.url,
+          title: chunk.title,
+          toolName: chunk.toolName,
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+        await workflowModule
+          .addSourceUrl({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+          })
+          .catch((err) =>
+            console.warn("[wdk.dispatchSpecialist] addSourceUrl:", err instanceof Error ? err.message : err),
+          );
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
+    }
+
+    await workflowModule
+      .updateSpecialistContent({
+        runId: input.trellisRunId,
+        agentId: agent.id,
+        content: fullContent,
+      })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
+      );
+    await workflowModule
+      .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
+      );
+
+    // addMessage dedups at the DB layer via the partial UNIQUE index on
+    // (conversation_id, workflow_run_id, agent_id, role) — see migration
+    // 202604220000001. Retry-safe: second call returns the existing row's id.
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        agentId: agent.id,
+        content: fullContent,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] addMessage:", err instanceof Error ? err.message : err),
+      );
+    await conversationModule
+      .updateLastAgent(input.conversationId, agent.id)
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] updateLastAgent:", err instanceof Error ? err.message : err),
+      );
+
+    // Stage 3.5a: agentId on agent_done — so the client's stateless dispatcher
+    // can transition the correct workspace tab to "done" on reconnect even
+    // when the prior agent_start isn't in the replay window.
+    await emitToStream({
+      type: "agent_done",
+      agent: agent.name,
+      runId: input.trellisRunId,
+      agentId: agent.id,
+    });
+    await emitToStream({
+      type: "task_status",
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "done",
+      runId: input.trellisRunId,
+    });
+    await workflowModule
+      .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "done" })
+      .catch((err) =>
+        console.warn("[wdk.dispatchSpecialist] setTaskStatus done:", err instanceof Error ? err.message : err),
+      );
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
+      sessionModule
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
+        .catch((err) =>
+          console.warn("[wdk.dispatchSpecialist] logTokens:", err instanceof Error ? err.message : err),
+        );
+    }
+
+    return {
+      agentId: agent.id,
+      agentName: agent.name,
+      role: agent.role,
+      archetype: agent.archetype ?? null,
+      fullContent,
+      toolCounts,
+      wasTruncated,
+    };
+  } catch (err) {
+    // Throw-after-text: WDK would retry this step and re-run the Anthropic
+    // call, double-billing and producing visible stream corruption. Converting
+    // to FatalError signals WDK not to retry; the workflow's top-level catch
+    // surfaces a user-facing failure, and the user can choose "Retry from here".
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.dispatchSpecialist] step failed after text committed (agent=${agent.name}): ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Revise a specialist's previous output. Takes the prior content + feedback;
+ * streams the revision, persists via normalized tables, returns the result.
+ *
+ * Stage 3 hardening:
+ *   - Same throw-after-text FatalError guard as dispatchSpecialistStep (retries
+ *     would re-bill + double-stream).
+ *   - Persists tool activities + source URLs to the normalized tables (previous
+ *     version emitted SSE events but never persisted — silent data loss on
+ *     panel rehydration).
+ *   - Does NOT write a chat message. Revisions live in the workspace panel;
+ *     the chat bubble stays as the original dispatch. Matches the product
+ *     decision recorded in the 2026-04-22 hardening plan.
+ *   - logTokens accumulated and fired once on success to avoid retry double-bill.
+ */
+export async function rerunSpecialistStep(
+  input: OrchestratorWorkflowInput,
+  brief: TaskBrief,
+  priorContent: string,
+  feedback: string,
+  feedbackSource: "team_lead" | "user",
+  revisionNumber: number,
+  context: RunContext,
+): Promise<SpecialistDispatchResult> {
+  "use step";
+
+  const agent = input.team.agents.find((a) => a.id === brief.agentId);
+  if (!agent) {
+    throw new FatalError(`[wdk.rerunSpecialist] agent ${brief.agentId} not found in team`);
+  }
+
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
+  let fullContent = "";
+  let wasTruncated = false;
+  const toolCounts = createToolCounts();
+
+  try {
+    await emitToStream({
+      type: "revision_feedback",
+      runId: input.trellisRunId,
+      agentId: agent.id,
+      agentName: agent.name,
+      feedback,
+      source: feedbackSource,
+      revisionNumber,
+    });
+    await emitToStream({
+      type: "task_status",
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "running",
+      runId: input.trellisRunId,
+    });
+    // Mirror dispatchSpecialistStep's "task_status:running → status → agent_start"
+    // sequence so the Stage 3.5a SSE processor knows a specialist is actively
+    // streaming. Without agent_start, the processor never sets
+    // currentSpecialistAgentId / starts the 80ms flush timer — text chunks
+    // accumulate server-side into a local buffer but never land in the tab,
+    // leaving the UI on "Working..." until a hard refresh hydrates from DB.
+    // Pre-Stage-3.5a polling didn't surface this because it re-fetched the
+    // finished run from the DB instead of consuming live events.
+    await emitToStream({
+      type: "status",
+      content: `${agent.name} is revising...`,
+      agent: agent.name,
+    });
+    await emitToStream({
+      type: "agent_start",
+      agent: agent.name,
+      role: agent.role,
+      agentId: agent.id,
+      runId: input.trellisRunId,
+    });
+
+    // Thread the workspace block + per-agent priorWork so revisions referencing
+    // prior-turn material ground on that content instead of re-researching
+    // from scratch. Fixes the M4-hallucination-on-revise bug from the 2026-04-21
+    // preview trace.
+    const priorWork = toPriorWorkMap(context.priorWorkByAgent).get(agent.id);
+    const handoff = assembleRevisionHandoff(
+      agent,
+      briefToUserMessage(brief),
+      priorContent,
+      feedback,
+      context.baseSections,
+      context.workspaceHandoffBlock,
+      priorWork,
+    );
+
+    await workflowModule
+      .appendSpecialistOutput({
+        runId: input.trellisRunId,
+        output: {
+          agentId: agent.id,
+          agentName: agent.name,
+          role: agent.role,
+          archetype: agent.archetype ?? undefined,
+          type: "text",
+          content: "",
+          toolActivities: [],
+          sourceUrls: [],
+          status: "running",
+          startedAt: new Date().toISOString(),
+        },
+      })
+      .catch((err) =>
+        console.warn("[wdk.rerunSpecialist] appendSpecialistOutput:", err instanceof Error ? err.message : err),
+      );
+
+    const resolvedTools = toolsModule.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: agent.model,
+        tools: resolvedTools.tools.length > 0 ? resolvedTools.tools : undefined,
+        toolExecutor: resolvedTools.executor,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        await emitToStream({
+          type: "text",
+          content: chunk.content,
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      } else if (chunk.type === "server_tool_start") {
+        recordToolUse(toolCounts, chunk.toolName);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.toolName,
+          detail: "searching...",
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.toolName, detail: "searching..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.rerunSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "tool_call") {
+        recordToolUse(toolCounts, chunk.name);
+        await emitToStream({
+          type: "tool_activity",
+          toolName: chunk.name,
+          detail: "executing...",
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+        await workflowModule
+          .addToolActivity({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            activity: { toolName: chunk.name, detail: "executing..." },
+          })
+          .catch((err) =>
+            console.warn("[wdk.rerunSpecialist] addToolActivity:", err instanceof Error ? err.message : err),
+          );
+      } else if (chunk.type === "source_url") {
+        await emitToStream({
+          type: "source_url",
+          url: chunk.url,
+          title: chunk.title,
+          toolName: chunk.toolName,
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+        await workflowModule
+          .addSourceUrl({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            source: { url: chunk.url, title: chunk.title, toolName: chunk.toolName },
+          })
+          .catch((err) =>
+            console.warn("[wdk.rerunSpecialist] addSourceUrl:", err instanceof Error ? err.message : err),
+          );
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish.]";
+    }
+
+    await workflowModule
+      .updateSpecialistContent({
+        runId: input.trellisRunId,
+        agentId: agent.id,
+        content: fullContent,
+      })
+      .catch((err) =>
+        console.warn("[wdk.rerunSpecialist] updateSpecialistContent:", err instanceof Error ? err.message : err),
+      );
+    await workflowModule
+      .markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id })
+      .catch((err) =>
+        console.warn("[wdk.rerunSpecialist] markSpecialistDone:", err instanceof Error ? err.message : err),
+      );
+
+    // Intentionally NOT writing a new chat message. Revisions update the
+    // workspace panel only; the chat keeps one assistant bubble per original
+    // dispatch. Also avoids colliding with the partial UNIQUE index on
+    // (conversation_id, workflow_run_id, agent_id, role).
+
+    await emitToStream({
+      type: "agent_done",
+      agent: agent.name,
+      runId: input.trellisRunId,
+      agentId: agent.id,
+    });
+    await emitToStream({
+      type: "task_status",
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "done",
+      runId: input.trellisRunId,
+    });
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
+      sessionModule
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
+        .catch((err) =>
+          console.warn("[wdk.rerunSpecialist] logTokens:", err instanceof Error ? err.message : err),
+        );
+    }
+
+    return {
+      agentId: agent.id,
+      agentName: agent.name,
+      role: agent.role,
+      archetype: agent.archetype ?? null,
+      fullContent,
+      toolCounts,
+      wasTruncated,
+    };
+  } catch (err) {
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.rerunSpecialist] step failed after text committed (agent=${agent.name}): ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
+  }
+}
+
+/** Small step: persist + emit a checkpoint bar for the workflow body's hook. */
+export async function emitCheckpointPrepStep(
+  trellisRunId: string,
+  agentId: string,
+  agentName: string,
+  phase: "post_specialist" | "pre_review",
+  stepIndex: number,
+  totalSteps: number,
+): Promise<void> {
+  "use step";
+
+  const checkpointRecord = {
+    agentId,
+    agentName,
+    phase,
+    stepIndex,
+    totalSteps,
+    createdAt: new Date().toISOString(),
+    decision: null,
+  };
+  // Atomic: one UPDATE writes both columns. Previously this was two separate
+  // calls (setCheckpoint, then setRunStatus) — if the second failed, the row
+  // had a non-null checkpoint but status='running', which made the
+  // /api/checkpoint/[runId] endpoint reject the user's Revise with 409
+  // ("run is not held"). Suspected root cause of the Stage 3 "Revise hangs"
+  // bug Kyle observed on 2026-04-21.
+  await workflowModule.setCheckpointAndStatus({
+    runId: trellisRunId,
+    checkpoint: checkpointRecord,
+    status: "held",
+  });
+  await emitToStream({
+    type: "checkpoint",
+    runId: trellisRunId,
+    agentId,
+    agentName,
+    phase,
+    stepIndex,
+    totalSteps,
+  });
+}
+
+/** Small step: clear checkpoint audit + emit resolved event. */
+export async function resolveCheckpointStep(
+  trellisRunId: string,
+  resolution: "continue" | "revise" | "timeout",
+): Promise<void> {
+  "use step";
+  await workflowModule.clearCheckpoint({ runId: trellisRunId });
+  await workflowModule.setRunStatus({ runId: trellisRunId, status: "running" });
+  await emitToStream({ type: "checkpoint_resolved", runId: trellisRunId, resolution });
+}
+
+/** Team lead's kickoff greeting before specialists start. */
+export async function emitKickoffStep(
+  input: OrchestratorWorkflowInput,
+  kickoffMessage: string,
+): Promise<void> {
+  "use step";
+
+  const teamLead = input.team.agents.find((a) => a.isTeamLead);
+  const leadName = teamLead?.name ?? "Trellis";
+
+  // Stage 3.5a: stable messageId so if the kickoff's agent_start/text/agent_done
+  // replay during a reconnect (e.g., fresh mount opening a reconnect from
+  // index 0), the client dedups onto the same chat bubble instead of creating
+  // a duplicate. Same pattern as synthesizeStep / streamDirectAnswerStep
+  // (Commit 9f985e1 extended dedup to team-lead summaries; this extends it
+  // to the kickoff bubble for symmetry).
+  const messageId = `kickoff:${input.trellisRunId}`;
+
+  await emitToStream({
+    type: "agent_start",
+    agent: leadName,
+    role: "Team Lead",
+    runId: input.trellisRunId,
+    messageId,
+  });
+  await emitToStream({
+    type: "text",
+    content: kickoffMessage,
+    runId: input.trellisRunId,
+    messageId,
+  });
+  await emitToStream({
+    type: "agent_done",
+    agent: leadName,
+    runId: input.trellisRunId,
+    messageId,
+  });
+
+  await conversationModule
+    .addMessage(input.conversationId, {
+      role: "assistant",
+      content: kickoffMessage,
+      workflowRunId: input.trellisRunId,
+    })
+    .catch((err) =>
+      console.warn("[wdk.emitKickoff] addMessage:", err instanceof Error ? err.message : err),
+    );
+}
+
+/**
+ * Review step: Haiku examines specialist outputs and returns approve/revise/ask_user.
+ * When verdict is revise with target agent, the workflow body calls rerunSpecialistStep.
+ */
+export async function reviewOutputsStep(
+  input: OrchestratorWorkflowInput,
+  outputs: SpecialistDispatchResult[],
+  briefs: TaskBrief[],
+  context: RunContext,
+): Promise<{
+  verdict: "approve" | "revise" | "ask_user";
+  feedback?: string;
+  target?: string;
+  question?: string;
+}> {
+  "use step";
+
+  const teamLead = input.team.agents.find((a) => a.isTeamLead);
+  if (!teamLead) throw new FatalError("[wdk.review] team has no team lead");
+
+  const agentOutputs = toAgentOutputs(outputs);
+  const toolUsage = new Map<string, ToolCounts>();
+  for (const o of outputs) toolUsage.set(o.agentId, o.toolCounts);
+
+  // Team lead's memory block — lets the reviewer see what's already remembered
+  // so it doesn't re-propose PCP/memory facts as "new" (paired with the
+  // "only propose NEW memories" rule in assembleReviewHandoff's prompt).
+  const memoryBlock = await buildAgentMemoryBlock(
+    input.userId,
+    input.projectId,
+    context.memoryQuery,
+    "team_lead",
+  );
+
+  const handoff = assembleReviewHandoff(
+    teamLead.name,
+    input.message,
+    agentOutputs,
+    context.allSections,
+    context.history,
+    briefs,
+    toolUsage,
+    input.displayName,
+    memoryBlock,
+  );
+
+  const result = await agentExecution.executeAgent(
+    {
+      systemPrompt: handoff.systemPrompt,
+      model: TEAM_LEAD_DECISION_MODEL,
+      tools: [handoff.tool],
+      toolChoice: handoff.toolChoice,
+    },
+    handoff.messages,
+  );
+
+  sessionModule
+    .logTokens(input.sessionId, result.inputTokens, result.outputTokens)
+    .catch((err) => console.warn("[wdk.review]", err instanceof Error ? err.message : err));
+
+  const toolCall: ToolCall | undefined = result.toolCalls?.find((t) => t.name === "submit_review");
+  const parsed = parseReviewToolCall(toolCall);
+
+  await workflowModule
+    .setReview({
+      runId: input.trellisRunId,
+      verdict: parsed.verdict,
+      feedback: parsed.feedback,
+    })
+    .catch((err) => console.warn("[wdk.review] setReview:", err instanceof Error ? err.message : err));
+
+  // Persist extracted memories + emit SSE events. Mirrors the legacy
+  // orchestrator/index.ts:964-999 pattern. Without this, the WDK path silently
+  // drops review-extracted memories — a Stage 4 blocker surfaced during Stage 3
+  // preview (plan: elegant-imagining-puddle.md, Part 2C).
+  if (parsed.memories?.length) {
+    for (const extracted of parsed.memories) {
+      try {
+        // R1: only user_explicit + user_approved auto-save at high confidence.
+        // Everything else lands as `pending` for user confirmation.
+        const isAutoSave =
+          extracted.confidence === "high" &&
+          (extracted.source === "user_explicit" || extracted.source === "user_approved");
+
+        const saved = await memoryModule.saveMemory({
+          userId: input.userId,
+          sessionId: input.sessionId,
+          conversationId: input.conversationId,
+          projectId: input.projectId ?? undefined,
+          type: extracted.type,
+          content: extracted.content,
+          contextQualifier: extracted.contextQualifier,
+          source: extracted.source,
+          confidence: extracted.confidence,
+          status: isAutoSave ? "confirmed" : "pending",
+        });
+
+        if (isAutoSave) {
+          await emitToStream({
+            type: "memory_saved",
+            content: extracted.content,
+            memoryType: extracted.type,
+          });
+        } else {
+          await emitToStream({
+            type: "memory_suggestion",
+            memoryId: saved.id,
+            content: extracted.content,
+            memoryType: extracted.type,
+          });
+        }
+      } catch (err) {
+        // One memory failing should not block the others or the review step.
+        console.warn(
+          "[wdk.review.saveMemory] non-critical:",
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+  }
+
+  // Stage 3 hardening: `ask_user` is an architectural gap (Sprint V adds a
+  // mid-run HITL checkpoint + an `ask_user` surface). Until that ships, Haiku
+  // returning `ask_user` would silently fall through to synthesis — the
+  // question never reaches the user and the synthesis step degrades to a
+  // best-guess deliverable. Degrade to `approve` explicitly so the behavior
+  // is visible in logs and matches the existing approve-path semantics.
+  if (parsed.verdict === "ask_user") {
+    console.warn(
+      `[wdk.review] ask_user verdict received — degrading to approve until HITL ask_user lands (Sprint V). question="${(parsed.question ?? "").slice(0, 120)}"`,
+    );
+    return { ...parsed, verdict: "approve" };
+  }
+
+  // Note: the `target` agent for targeted revision is not currently emitted by
+  // the submit_review tool — the workflow body's "revise + target" branch is
+  // dead code today, surfaced to workflow.ts's conditional which always falls
+  // through to synthesis. Sprint V will wire target into the tool schema and
+  // the revision branch will activate. Until then, `revise` verdicts log and
+  // fall through (handled by workflow.ts).
+
+  return parsed;
+}
+
+/**
+ * Synthesis step: team lead closes the run. Briefly presents specialist work.
+ * Streams to the client as final assistant text.
+ *
+ * Stage 3 hardening: throw-after-text guard + accumulated token logging.
+ */
+export async function synthesizeStep(
+  input: OrchestratorWorkflowInput,
+  outputs: SpecialistDispatchResult[],
+  review: { verdict: "approve" | "revise" | "ask_user"; feedback?: string; question?: string },
+  context: RunContext,
+): Promise<void> {
+  "use step";
+
+  const teamLead = input.team.agents.find((a) => a.isTeamLead);
+  if (!teamLead) throw new FatalError("[wdk.synthesize] team has no team lead");
+
+  const directPrompt = buildDirectAnswerPrompt(input.team);
+  const memoryBlock = await buildAgentMemoryBlock(
+    input.userId,
+    input.projectId,
+    context.memoryQuery,
+    "team_lead",
+  );
+
+  const agentOutputs = toAgentOutputs(outputs);
+
+  // Brief-mode synthesis when the team lead approved a straight pipeline:
+  // mirrors the legacy handleTeam behavior of keeping the team lead out of
+  // re-streaming specialist content when the work is already clean.
+  const briefMode = review.verdict === "approve";
+
+  const handoff = assembleSynthesisHandoff(
+    directPrompt,
+    input.message,
+    context.history,
+    agentOutputs,
+    context.allSections,
+    memoryBlock,
+    briefMode,
+    input.displayName,
+  );
+
+  let hasYieldedText = false;
+  let stepInputTokens = 0;
+  let stepOutputTokens = 0;
+  let fullContent = "";
+  let wasTruncated = false;
+
+  // Stable bubble-dedup key. Synthesis emits one team-lead message per run,
+  // so `synthesis:<runId>` uniquely identifies its bubble client-side. If the
+  // WDK event log replays these events (mid-run reconnect after a hook resume,
+  // a second stream started by Realtime trigger, or a retry of this step),
+  // the client sees the same messageId and updates the existing bubble in
+  // place instead of creating a duplicate.
+  const messageId = `synthesis:${input.trellisRunId}`;
+
+  try {
+    await emitToStream({
+      type: "agent_start",
+      agent: teamLead.name,
+      role: "Team Lead",
+      runId: input.trellisRunId,
+      messageId,
+    });
+
+    for await (const chunk of agentExecution.streamAgent(
+      {
+        systemPrompt: handoff.systemPrompt,
+        model: teamLead.model,
+      },
+      handoff.messages,
+    )) {
+      if (chunk.type === "text") {
+        fullContent += chunk.content;
+        hasYieldedText = true;
+        await emitToStream({ type: "text", content: chunk.content, runId: input.trellisRunId, messageId });
+      } else if (chunk.type === "truncated") {
+        wasTruncated = true;
+      } else if (chunk.type === "usage") {
+        stepInputTokens += chunk.inputTokens;
+        stepOutputTokens += chunk.outputTokens;
+      }
+    }
+
+    if (wasTruncated) {
+      fullContent += "\n\n[Note: This response was cut off before it could finish.]";
+    }
+
+    await conversationModule
+      .addMessage(input.conversationId, {
+        role: "assistant",
+        content: fullContent,
+        workflowRunId: input.trellisRunId,
+      })
+      .catch((err) =>
+        console.warn("[wdk.synthesize] addMessage:", err instanceof Error ? err.message : err),
+      );
+
+    await emitToStream({ type: "agent_done", agent: teamLead.name, runId: input.trellisRunId, messageId });
+
+    if (stepInputTokens > 0 || stepOutputTokens > 0) {
+      sessionModule
+        .logTokens(input.sessionId, stepInputTokens, stepOutputTokens)
+        .catch((err) =>
+          console.warn("[wdk.synthesize] logTokens:", err instanceof Error ? err.message : err),
+        );
+    }
+  } catch (err) {
+    if (hasYieldedText) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new FatalError(
+        `[wdk.synthesize] step failed after text committed: ${reason.slice(0, 200)}`,
+      );
+    }
+    throw err;
+  }
+}
+
+/** Finalize: mark run done + emit final SSE event. */
+export async function finalizeRunStep(
+  trellisRunId: string,
+  status: "done" | "cancelled" | "abandoned",
+): Promise<void> {
+  "use step";
+  await workflowModule.finalize({ runId: trellisRunId, status });
+  await emitToStream({ type: "done" });
+}
+
+/**
+ * Failure step: stamp failure_reason + status='failed' and emit run_failed
+ * SSE event. Called from the workflow's top-level catch.
+ *
+ * The optional `briefs` + `completedAgentIds` arguments let the message name
+ * WHICH specialist failed and reassure the user that prior specialists' work
+ * is preserved. Without them, the message falls back to a generic blurb.
+ */
+export async function handleFailureStep(
+  input: OrchestratorWorkflowInput,
+  reason: string,
+  failedAtStep: string,
+  briefs?: TaskBrief[],
+  completedAgentIds?: string[],
+): Promise<void> {
+  "use step";
+
+  await workflowModule
+    .setFailureStatus({ runId: input.trellisRunId, reason })
+    .catch((err) =>
+      console.warn("[wdk.handleFailure] setFailureStatus:", err instanceof Error ? err.message : err),
+    );
+
+  const teamLead = input.team.agents.find((a) => a.isTeamLead);
+  const leadName = teamLead?.name ?? "Team lead";
+
+  const { phaseBlurb, preservedBlurb } = buildFailureBlurbs(
+    failedAtStep,
+    briefs,
+    completedAgentIds,
+    input.team,
+  );
+  const body = preservedBlurb
+    ? `Something went wrong ${phaseBlurb}. ${preservedBlurb} I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`
+    : `Something went wrong ${phaseBlurb}. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`;
+
+  // Stage 3.5a: stable messageId for dedup on reconnect replay (same pattern
+  // as emitKickoffStep / synthesizeStep / streamDirectAnswerStep).
+  const messageId = `failure:${input.trellisRunId}`;
+
+  await emitToStream({
+    type: "agent_start",
+    agent: leadName,
+    role: "Team Lead",
+    runId: input.trellisRunId,
+    messageId,
+  });
+  await emitToStream({
+    type: "text",
+    content: body,
+    runId: input.trellisRunId,
+    messageId,
+  });
+  await emitToStream({
+    type: "agent_done",
+    agent: leadName,
+    runId: input.trellisRunId,
+    messageId,
+  });
+
+  await conversationModule
+    .addMessage(input.conversationId, {
+      role: "assistant",
+      content: body,
+      workflowRunId: input.trellisRunId,
+    })
+    .catch((err) =>
+      console.warn("[wdk.handleFailure] addMessage:", err instanceof Error ? err.message : err),
+    );
+
+  await emitToStream({
+    type: "run_failed",
+    runId: input.trellisRunId,
+    step: failedAtStep,
+    reason,
+  });
+  await emitToStream({ type: "done" });
+}
+
+/**
+ * Build the phase + preserved-work blurbs for the failure chat message.
+ * Parses failedAtStep into a structured agent name when possible:
+ *   "dispatchSpecialist[0]" → brief 0's agent
+ *   "rerunSpecialist[<agentId>]" → that agent
+ *   "awaitCheckpoint[1]" → brief 1's agent (failure during a checkpoint hook)
+ *
+ * Exported for unit testing — pure function of inputs.
+ */
+export function buildFailureBlurbs(
+  step: string,
+  briefs: TaskBrief[] | undefined,
+  completedAgentIds: string[] | undefined,
+  team: TeamTemplate,
+): { phaseBlurb: string; preservedBlurb: string | null } {
+  // Try to extract the specialist name from structured step tags.
+  const dispatchMatch = /^dispatchSpecialist\[(\d+)\]$/.exec(step);
+  const rerunMatch = /^rerunSpecialist\[([^\]]+)\]$/.exec(step);
+  const checkpointMatch = /^awaitCheckpoint\[(\d+)\]$/.exec(step);
+
+  let failingAgentName: string | null = null;
+  if (dispatchMatch && briefs) {
+    const idx = Number(dispatchMatch[1]);
+    const brief = briefs[idx];
+    if (brief) {
+      const agent = team.agents.find((a) => a.id === brief.agentId);
+      failingAgentName = agent?.name ?? null;
+    }
+  } else if (rerunMatch) {
+    const agentId = rerunMatch[1];
+    const agent = team.agents.find((a) => a.id === agentId);
+    failingAgentName = agent?.name ?? null;
+  } else if (checkpointMatch && briefs) {
+    const idx = Number(checkpointMatch[1]);
+    const brief = briefs[idx];
+    if (brief) {
+      const agent = team.agents.find((a) => a.id === brief.agentId);
+      failingAgentName = agent?.name ?? null;
+    }
+  }
+
+  // Phase blurb.
+  let phaseBlurb: string;
+  if (step.includes("decideRoute")) phaseBlurb = "while planning your task";
+  else if (failingAgentName && step.includes("dispatchSpecialist")) phaseBlurb = `while ${failingAgentName} was working`;
+  else if (failingAgentName && step.includes("rerunSpecialist")) phaseBlurb = `during ${failingAgentName}'s revision`;
+  else if (failingAgentName && step.includes("awaitCheckpoint")) phaseBlurb = `at the checkpoint after ${failingAgentName}'s step`;
+  else if (step.includes("dispatchSpecialist")) phaseBlurb = "while one of the specialists was working";
+  else if (step.includes("rerunSpecialist")) phaseBlurb = "during a revision";
+  else if (step.includes("reviewOutputs")) phaseBlurb = "while reviewing the specialists' work";
+  else if (step.includes("synthesize")) phaseBlurb = "while wrapping up";
+  else if (step.includes("loadRunContext")) phaseBlurb = "while setting up the task";
+  else phaseBlurb = "with the task";
+
+  // Preserved-work blurb: name the specialists whose output is saved so the
+  // user knows retry-from-step won't waste their completed work.
+  let preservedBlurb: string | null = null;
+  if (completedAgentIds && completedAgentIds.length > 0) {
+    const names = completedAgentIds
+      .map((id) => team.agents.find((a) => a.id === id)?.name)
+      .filter((n): n is string => Boolean(n));
+    if (names.length === 1) {
+      preservedBlurb = `${names[0]}'s work is saved.`;
+    } else if (names.length > 1) {
+      preservedBlurb = `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}'s work is saved.`;
+    }
+  }
+
+  return { phaseBlurb, preservedBlurb };
+}
+
+export const MAX_REVISIONS = MAX_REVISIONS_PER_CHECKPOINT;

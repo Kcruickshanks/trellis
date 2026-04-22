@@ -577,3 +577,122 @@ describe("panel-store — composite (runId, agentId) keying", () => {
     expect(tabs[0].content).toBe("Updated version");
   });
 });
+
+describe("panel-store — appendSpecialistText (Stage 3.5a reconnect architecture)", () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  function seedTab(runId: string, agentId: string) {
+    usePanelStore.getState().addSpecialistTab({
+      runId,
+      agentId,
+      agentName: "Riley",
+      role: "Researcher",
+    });
+  }
+
+  it("appends deltas in order, updating lastAppliedWdkIdx", () => {
+    seedTab("run-1", "agent-a");
+    const store = usePanelStore.getState();
+
+    store.appendSpecialistText("run-1", "agent-a", "Hello ", 5);
+    store.appendSpecialistText("run-1", "agent-a", "world", 6);
+
+    const tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("Hello world");
+    expect(tab.lastAppliedWdkIdx).toBe(6);
+  });
+
+  it("dedups a replay: delta with wdkIdx <= lastAppliedWdkIdx is a no-op", () => {
+    // Simulates: initial stream applied events 0..10, reconnect re-delivers
+    // some of them. The store must not double-apply.
+    seedTab("run-1", "agent-a");
+    const store = usePanelStore.getState();
+
+    store.appendSpecialistText("run-1", "agent-a", "first ", 5);
+    store.appendSpecialistText("run-1", "agent-a", "second ", 10);
+    // Replay: these should be skipped
+    store.appendSpecialistText("run-1", "agent-a", "first ", 5);
+    store.appendSpecialistText("run-1", "agent-a", "second ", 10);
+    // Brand-new delta should still apply
+    store.appendSpecialistText("run-1", "agent-a", "third", 11);
+
+    const tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("first second third");
+    expect(tab.lastAppliedWdkIdx).toBe(11);
+  });
+
+  it("routes to the correct tab when two specialists are streaming concurrently", () => {
+    // Validates the architecture is parallel-dispatch ready (Stage 3.5):
+    // text events interleaved from two specialists route independently via
+    // explicit agentId, without processor closure state.
+    seedTab("run-1", "agent-a");
+    seedTab("run-1", "agent-b");
+    const store = usePanelStore.getState();
+
+    store.appendSpecialistText("run-1", "agent-a", "Agent A: 1 ", 5);
+    store.appendSpecialistText("run-1", "agent-b", "Agent B: 1 ", 6);
+    store.appendSpecialistText("run-1", "agent-a", "Agent A: 2", 7);
+    store.appendSpecialistText("run-1", "agent-b", "Agent B: 2", 8);
+
+    const tabs = usePanelStore.getState().specialistTabs;
+    const tabA = tabs.find((t) => t.agentId === "agent-a")!;
+    const tabB = tabs.find((t) => t.agentId === "agent-b")!;
+    expect(tabA.content).toBe("Agent A: 1 Agent A: 2");
+    expect(tabA.lastAppliedWdkIdx).toBe(7);
+    expect(tabB.content).toBe("Agent B: 1 Agent B: 2");
+    expect(tabB.lastAppliedWdkIdx).toBe(8);
+  });
+
+  it("no-ops silently when the target tab does not exist yet", () => {
+    // On reconnect, a text event might arrive before its agent_start replays
+    // (if the client missed agent_start entirely). Dropping the delta is
+    // safer than asserting — the specialist's final content will still be
+    // persisted in the DB and hydrate on next refresh.
+    const store = usePanelStore.getState();
+    store.appendSpecialistText("run-ghost", "agent-nonexistent", "orphan", 5);
+    expect(usePanelStore.getState().specialistTabs).toHaveLength(0);
+  });
+
+  it("resetSpecialistTabForRevision clears lastAppliedWdkIdx so revision deltas re-apply", () => {
+    // First dispatch: agent streams, applies deltas, finishes.
+    seedTab("run-1", "agent-a");
+    const store = usePanelStore.getState();
+    store.appendSpecialistText("run-1", "agent-a", "original", 10);
+    store.setSpecialistTabDone("run-1", "agent-a");
+
+    // User clicks Revise → reset fires before revision deltas stream.
+    store.resetSpecialistTabForRevision("run-1", "agent-a");
+    let tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("");
+    expect(tab.lastAppliedWdkIdx).toBe(0);
+
+    // Revision streams new deltas. These have HIGHER wdkIdx than the original
+    // dispatch (wdkIdx is monotonic within a run), so even without the reset
+    // they'd apply — but also without the reset, lastAppliedWdkIdx=10 would
+    // still block any revision delta with idx<=10. The reset guarantees
+    // revision deltas always take effect regardless of their wdkIdx.
+    store.appendSpecialistText("run-1", "agent-a", "revised", 20);
+    tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe("revised");
+    expect(tab.lastAppliedWdkIdx).toBe(20);
+  });
+
+  it("does not fight the legacy monotonic guard (two append paths coexist)", () => {
+    // updateSpecialistTabContent (legacy flush path) writes full accumulated
+    // content; appendSpecialistText (new WDK path) writes deltas. They
+    // should not corrupt each other when called against the same tab.
+    //
+    // Real-world: this doesn't happen — each emit site uses exactly one path
+    // based on whether event.agentId is present. But the invariant matters.
+    seedTab("run-1", "agent-a");
+    const store = usePanelStore.getState();
+
+    store.appendSpecialistText("run-1", "agent-a", "delta1 ", 5);
+    // Legacy flush arrives with the full accumulated content so far
+    store.updateSpecialistTabContent("run-1", "agent-a", "delta1 full-flush");
+    // Monotonic guard should have allowed this (new length >= existing)
+    expect(usePanelStore.getState().specialistTabs[0].content).toBe("delta1 full-flush");
+  });
+});

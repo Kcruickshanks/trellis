@@ -44,6 +44,22 @@ export interface AppendToolActivityInput {
   detail?: string;
 }
 
+/**
+ * Stage 3: the WDK orchestrator creates a tool activity with status='running'
+ * at call start, gets the row id back, then stamps the row with 'done' or
+ * 'failed' when the call returns. Powers the Execution Theater live-stats row
+ * (e.g., "Riley is searching... (3s elapsed)" → "Found 8 sources").
+ */
+export interface MarkToolActivityDoneInput {
+  toolActivityId: string;
+  resultPreview?: string;
+}
+
+export interface MarkToolActivityFailedInput {
+  toolActivityId: string;
+  reason: string;
+}
+
 export interface AppendSourceUrlInput {
   runId: string;
   agentId: string;
@@ -73,8 +89,18 @@ export interface NormalizedWrites {
   /** Upsert a specialist output row. Returns its id. Idempotent on retry. */
   createSpecialistOutput(input: CreateSpecialistOutputInput): Promise<string>;
 
-  /** Insert a tool activity row linked to the latest specialist output for this agent. */
-  appendToolActivity(input: AppendToolActivityInput): Promise<void>;
+  /**
+   * Insert a tool activity row with status='running'. Returns the new row's
+   * id so WDK steps can subsequently mark it done/failed. Stage 1 callers can
+   * ignore the return value.
+   */
+  appendToolActivity(input: AppendToolActivityInput): Promise<string>;
+
+  /** Stage 3: stamp a tool activity row 'done' + completed_at. */
+  markToolActivityDone(input: MarkToolActivityDoneInput): Promise<void>;
+
+  /** Stage 3: stamp a tool activity row 'failed' + completed_at + reason. */
+  markToolActivityFailed(input: MarkToolActivityFailedInput): Promise<void>;
 
   /** Upsert a source URL (dedup by URL). Linked to the latest specialist output for this agent. */
   appendSourceUrl(input: AppendSourceUrlInput): Promise<void>;
@@ -150,21 +176,62 @@ export function createNormalizedWrites(db: Database): NormalizedWrites {
       return (data as { id: string }).id;
     },
 
-    async appendToolActivity(input): Promise<void> {
+    async appendToolActivity(input): Promise<string> {
       const specialistId = await findLatestSpecialistId(input.runId, input.agentId);
       if (!specialistId) {
         throw new Error(
           `[workflow.normalized] appendToolActivity: no specialist output for run=${input.runId} agent=${input.agentId}`,
         );
       }
-      const { error } = await db.from("workflow_tool_activities").insert({
-        specialist_output_id: specialistId,
-        workflow_run_id: input.runId,
-        tool_name: input.toolName,
-        detail: input.detail ?? null,
-      });
+      const { data, error } = await db
+        .from("workflow_tool_activities")
+        .insert({
+          specialist_output_id: specialistId,
+          workflow_run_id: input.runId,
+          tool_name: input.toolName,
+          detail: input.detail ?? null,
+          // status defaults to 'running' via migration 202604210000001.
+        })
+        .select("id")
+        .single();
+      if (error || !data) {
+        throw new Error(
+          `[workflow.normalized] appendToolActivity failed: ${error?.message ?? "no data"}`,
+        );
+      }
+      return (data as { id: string }).id;
+    },
+
+    async markToolActivityDone(input): Promise<void> {
+      // result_preview is optional — some tool calls (server tools) don't
+      // surface a clean preview. Column is capped at ~200 chars in UI but
+      // DB is unbounded TEXT; clip defensively.
+      const preview = input.resultPreview?.slice(0, 500) ?? null;
+      const { error } = await db
+        .from("workflow_tool_activities")
+        .update({
+          status: "done",
+          completed_at: new Date().toISOString(),
+          result_preview: preview,
+        })
+        .eq("id", input.toolActivityId);
       if (error) {
-        throw new Error(`[workflow.normalized] appendToolActivity failed: ${error.message}`);
+        throw new Error(`[workflow.normalized] markToolActivityDone failed: ${error.message}`);
+      }
+    },
+
+    async markToolActivityFailed(input): Promise<void> {
+      const reason = input.reason.slice(0, 500);
+      const { error } = await db
+        .from("workflow_tool_activities")
+        .update({
+          status: "failed",
+          completed_at: new Date().toISOString(),
+          result_preview: reason,
+        })
+        .eq("id", input.toolActivityId);
+      if (error) {
+        throw new Error(`[workflow.normalized] markToolActivityFailed failed: ${error.message}`);
       }
     },
 

@@ -64,6 +64,11 @@ export interface ToolActivityRow {
   tool_name: string;
   detail: string | null;
   created_at: string;
+  // Stage 3 lifecycle (migration 202604210000001). Row defaults to 'running'
+  // on insert; markToolActivityDone/Failed updates status + completed_at.
+  status: string;
+  completed_at: string | null;
+  result_preview: string | null;
 }
 
 export interface SourceUrlRow {
@@ -145,6 +150,10 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
     const chain = {
       eq: (col: keyof WorkflowRunRow, val: unknown) => {
         const next = (r: WorkflowRunRow) => filter(r) && r[col] === val;
+        return buildSelectChain(next, order);
+      },
+      lt: (col: keyof WorkflowRunRow, val: string) => {
+        const next = (r: WorkflowRunRow) => filter(r) && String(r[col] ?? "") < val;
         return buildSelectChain(next, order);
       },
       order: (col: keyof WorkflowRunRow, opts?: { ascending?: boolean }) =>
@@ -362,26 +371,43 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
 
       if (table === "workflow_tool_activities") {
         const store = normalized.toolActivities;
+        // Stage 3: appendToolActivity now chains .insert().select("id").single()
+        // because the caller needs the row id to later mark it done/failed.
+        const buildAndStore = (data: Partial<ToolActivityRow>): ToolActivityRow => {
+          const row: ToolActivityRow = {
+            id: `wta-${++normalizedIdCounter}`,
+            specialist_output_id: "",
+            workflow_run_id: "",
+            tool_name: "",
+            detail: null,
+            status: "running",
+            completed_at: null,
+            result_preview: null,
+            // Monotonic timestamp so sort-by-created_at is stable even when
+            // inserts happen inside the same millisecond (fast JS tests).
+            created_at: new Date(Date.now() + normalizedIdCounter).toISOString(),
+            ...data,
+          };
+          store.push(row);
+          return row;
+        };
         return {
           // Stage 2 adds select so getSpecialistOutputsForRun can join.
           select: (_cols?: string) => buildGenericSelect(store, () => true),
           insert: (data: Partial<ToolActivityRow>) => ({
+            select: (_cols?: string) => ({
+              single: async () => ({ data: buildAndStore(data), error: null }),
+            }),
+            // Legacy shortcut: still support .insert().then() for any test
+            // that doesn't care about the returned id. Keeps pre-Stage-3
+            // tests green without forced migration.
             then: (cb: (result: { data: null; error: null }) => void) => {
-              const row: ToolActivityRow = {
-                id: `wta-${++normalizedIdCounter}`,
-                specialist_output_id: "",
-                workflow_run_id: "",
-                tool_name: "",
-                detail: null,
-                // Monotonic timestamp so sort-by-created_at is stable even when
-                // inserts happen inside the same millisecond (fast JS tests).
-                created_at: new Date(Date.now() + normalizedIdCounter).toISOString(),
-                ...data,
-              };
-              store.push(row);
+              buildAndStore(data);
               return Promise.resolve({ data: null, error: null }).then(cb);
             },
           }),
+          // Stage 3: markToolActivityDone/Failed go through update().eq('id', ...)
+          update: (data: Partial<ToolActivityRow>) => buildGenericUpdate(store, data),
         };
       }
 

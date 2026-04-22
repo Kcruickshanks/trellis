@@ -131,9 +131,29 @@ export interface DecompositionResult {
 /** Events yielded by the orchestrator for streaming */
 export type OrchestratorEvent =
   | { type: "status"; content: string; agent?: string }
-  | { type: "agent_start"; agent: string; role: string; agentId?: string; runId?: string }
-  | { type: "text"; content: string; runId?: string }
-  | { type: "agent_done"; agent: string; runId?: string }
+  /**
+   * agent_start / agent_done carry an optional `messageId` — the DB id of the
+   * chat-visible assistant message this bubble represents (from
+   * conversationModule.addMessage). Clients key message bubbles on this id
+   * when present so a reconnect-replay (e.g., after a WDK hook resume brings
+   * a new invocation's event log into view) doesn't create a duplicate bubble
+   * for the same persisted message. Legacy events without messageId fall back
+   * to client-generated uuids.
+   */
+  | { type: "agent_start"; agent: string; role: string; agentId?: string; runId?: string; messageId?: string }
+  /**
+   * Stage 3.5a reconnect architecture: text events for specialists carry
+   * `agentId` (the specialist's id — routes to the correct workspace tab
+   * on the client). Team-lead / assistant text events carry `messageId`
+   * (the chat bubble id — routes to the right bubble for dedup across
+   * reconnects). The WDK orchestrator (src/lib/orchestrator/workflow-steps.ts)
+   * always populates one of the two. The legacy `handleMessage` generator
+   * may emit events with neither — the client processor falls back to its
+   * closure state for those (same brittle behavior as before Stage 3.5a,
+   * but legacy retires in Stage 4 so we tolerate it).
+   */
+  | { type: "text"; content: string; runId?: string; agentId?: string; messageId?: string }
+  | { type: "agent_done"; agent: string; runId?: string; agentId?: string; messageId?: string }
   | { type: "done" }
   | { type: "error"; content: string }
   /**
@@ -155,7 +175,30 @@ export type OrchestratorEvent =
   | { type: "workspace_close" }
   | { type: "memory_saved"; content: string; memoryType: string }
   | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string }
-  | { type: "tool_activity"; toolName: string; detail?: string; runId?: string }
+  /**
+   * Stage 3.5a per-tool-call lifecycle: the WDK orchestrator emits a
+   * `tool_activity` event twice per tool call — once with status='running'
+   * when the call starts, once with status='done' (or 'failed') + completedAt
+   * + resultPreview when it finishes. `toolActivityId` is the DB id of the
+   * workflow_tool_activities row (returned by appendToolActivity); the
+   * client's panel-store upsert-keys on it so the start/done pair lands on
+   * the same activity row rather than creating duplicates.
+   *
+   * The legacy `handleMessage` generator still emits the old single-event
+   * shape (no toolActivityId/status/completedAt); the client falls back to
+   * append-only behavior when status is absent. Safe forward-compat.
+   */
+  | {
+      type: "tool_activity";
+      toolName: string;
+      detail?: string;
+      runId?: string;
+      agentId?: string;
+      toolActivityId?: string;
+      status?: "running" | "done" | "failed";
+      completedAt?: string;
+      resultPreview?: string;
+    }
   | { type: "agent_text"; agent: string; content: string; runId?: string }
   /**
    * Code-level capability gap detection — emitted after a response when the router
@@ -240,6 +283,21 @@ export type OrchestratorEvent =
       type: "checkpoint_resolved";
       runId: string;
       resolution: "continue" | "revise" | "timeout";
+    }
+  /**
+   * Stage 3 WDK migration: terminal failure event. Emitted when the workflow
+   * catches a fatal error and ends the run with status='failed'. The client
+   * renders a team-lead-voiced chat message + banner on the failed
+   * specialist's workspace tab with [Retry from here] / [Start over] buttons
+   * (see ChatPanel + SpecialistTabContent). `step` is a coarse phase label
+   * (e.g., "dispatchSpecialist") so the client can surface a friendly blurb;
+   * `reason` is a sanitized short error string.
+   */
+  | {
+      type: "run_failed";
+      runId: string;
+      step: string;
+      reason: string;
     };
 
 /**

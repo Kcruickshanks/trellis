@@ -69,14 +69,31 @@ const MAX_STREAM_RETRIES = 2;
  *     limits than Sonnet so falling back is still useful
  *   - HTTP 5xx server errors (transient backend issues)
  *   - Network-level failures (connection reset, DNS, socket hang-up,
- *     "fetch failed" from undici, aborted connections)
+ *     "fetch failed" from undici, TCP-level aborted connections)
  *
  * Non-transient errors (400s other than 429, authentication, validation,
- * malformed requests) should not retry — they'll just fail again.
+ * malformed requests, deliberate user cancels) should not retry — they'll
+ * just fail again or re-bill the same cancelled request.
+ *
+ * Deliberate user cancel (APIUserAbortError from the Anthropic SDK, or a
+ * native AbortError from fetch-based tools) short-circuits ahead of the
+ * transient-error regex so cancel never triggers retry or fallback. The
+ * network-level regex is narrowed from `aborted` to `ECONNABORTED|connection
+ * aborted` so TCP-level aborts still retry but "Request was aborted" from
+ * the SDK does not leak into the retry path.
  *
  * Exported for unit testing — see __tests__/is-transient-error.test.ts.
  */
 export function isTransientError(err: unknown): boolean {
+  // Deliberate user cancellation — MUST return false BEFORE the regex, or
+  // the "aborted" TCP-level keyword would re-classify a cancel as transient
+  // and trigger a billable retry on an already-cancelled request. See AE-F1
+  // in modular-audit-findings.md § 2.1.
+  if (err instanceof Anthropic.APIUserAbortError) return false;
+  // Native fetch AbortError (Voyage via embedding, Exa race via tools/exa).
+  // Matches DOMException name across Node/undici implementations.
+  if (err instanceof Error && err.name === "AbortError") return false;
+
   const msg = err instanceof Error ? err.message : String(err);
   // Anthropic overloaded
   if (/overload/i.test(msg)) return true;
@@ -87,8 +104,23 @@ export function isTransientError(err: unknown): boolean {
   if (msg.includes("429")) return true;
   // Generic 5xx server errors (500, 502, 503, 504, etc.)
   if (/\b5\d{2}\b/.test(msg)) return true;
-  // Network / transport errors from undici / node:http
-  if (/ECONNRESET|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|socket hang up|fetch failed|aborted/i.test(msg)) return true;
+  // Network / transport errors from undici / node:http. Narrowed from the
+  // original `/aborted/i` (too broad — matched APIUserAbortError's "Request
+  // was aborted" message) to TCP-level abort identifiers only.
+  if (/ECONNRESET|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|socket hang up|fetch failed|ECONNABORTED|connection aborted/i.test(msg)) return true;
+  return false;
+}
+
+/**
+ * Named error check for "user deliberately cancelled the run." Used by the
+ * orchestrator's workflow body to skip the failure UI on cancel and instead
+ * stamp `status='cancelled'`. Kept in this module so Anthropic SDK imports
+ * stay contained — callers (workflow.ts) get a plain boolean.
+ */
+export function isUserAbortError(err: unknown): boolean {
+  if (err instanceof Anthropic.APIUserAbortError) return true;
+  if (err instanceof Error && err.name === "APIUserAbortError") return true;
+  if (err instanceof Error && err.name === "AbortError") return true;
   return false;
 }
 
@@ -136,14 +168,16 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       content: m.content,
     }));
 
+    const reqOptions = config.signal ? { signal: config.signal } : undefined;
+
     let response: Anthropic.Message;
     try {
-      response = await client.messages.create(makeParams(currentMessages));
+      response = await client.messages.create(makeParams(currentMessages), reqOptions);
     } catch (err) {
       if (isTransientError(err) && primaryModel !== FALLBACK_MODEL) {
         const reason = err instanceof Error ? err.message.slice(0, 80) : String(err).slice(0, 80);
         console.warn(`[agent-exec] ${primaryModel} transient error — falling back to ${FALLBACK_MODEL} (${reason})`);
-        response = await client.messages.create(makeParams(currentMessages, FALLBACK_MODEL));
+        response = await client.messages.create(makeParams(currentMessages, FALLBACK_MODEL), reqOptions);
       } else {
         throw err;
       }
@@ -155,7 +189,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         ...currentMessages,
         { role: "assistant" as const, content: response.content },
       ];
-      response = await client.messages.create(makeParams(currentMessages));
+      response = await client.messages.create(makeParams(currentMessages), reqOptions);
     }
 
     const textBlock = response.content.find((b) => b.type === "text");
@@ -234,20 +268,23 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         // instead of hard-failing the dispatch.
         let yieldedText = false;
         try {
-          stream = client.messages.stream({
-            model: activeModel,
-            max_tokens: maxTokens,
-            system: [
-              {
-                type: "text" as const,
-                text: config.systemPrompt,
-                cache_control: { type: "ephemeral" as const },
-              },
-            ],
-            messages: sdkMessages,
-            ...(sdkTools && { tools: sdkTools }),
-            ...(toolChoice && turn === 0 && { tool_choice: toolChoice }),
-          });
+          stream = client.messages.stream(
+            {
+              model: activeModel,
+              max_tokens: maxTokens,
+              system: [
+                {
+                  type: "text" as const,
+                  text: config.systemPrompt,
+                  cache_control: { type: "ephemeral" as const },
+                },
+              ],
+              messages: sdkMessages,
+              ...(sdkTools && { tools: sdkTools }),
+              ...(toolChoice && turn === 0 && { tool_choice: toolChoice }),
+            },
+            config.signal ? { signal: config.signal } : undefined,
+          );
 
           for await (const event of stream) {
             if (event.type === "content_block_start") {
@@ -290,6 +327,15 @@ export function createAgentExecutionModule(): AgentExecutionModule {
           }
           break; // Stream completed successfully
         } catch (err) {
+          // Deliberate user cancel short-circuits everything — don't retry,
+          // don't degrade to `truncated`, just re-throw. Any partial text
+          // already yielded stays with the caller; the workflow's top-level
+          // catch in `workflow.ts` detects APIUserAbortError and finalizes
+          // the run as `cancelled` rather than surfacing a failure UI.
+          if (err instanceof Anthropic.APIUserAbortError) {
+            throw err;
+          }
+
           const transient = isTransientError(err);
 
           // Happy-path retry: error is transient AND no real text has been
@@ -413,7 +459,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
             // Execute custom tool (Exa, etc.)
             console.warn(`[agent-exec] EXECUTING CUSTOM TOOL: ${block.name} | input: ${JSON.stringify(blockInput).slice(0, 200)}`);
             try {
-              const result = await toolExecutor(block.name, blockInput);
+              const result = await toolExecutor(block.name, blockInput, config.signal);
               console.warn(`[agent-exec] TOOL RESULT (${block.name}): ${result.slice(0, 150)}...`);
               toolResults.push({
                 type: "tool_result",

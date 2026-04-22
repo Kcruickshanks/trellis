@@ -32,10 +32,15 @@ export function isServerTool(tool: Tool): tool is ServerTool {
  * Function that executes a custom tool call and returns the result.
  * The agent-execution module calls this when it encounters a tool_use
  * block for a non-server tool during streaming.
+ *
+ * `signal` carries through cancellation so a deliberate abort (user closes
+ * tab, WDK step abandons) interrupts long-running tool fetches (Exa etc.)
+ * instead of letting them run to completion in the background.
  */
 export type ToolExecutor = (
   toolName: string,
   input: Record<string, unknown>,
+  signal?: AbortSignal,
 ) => Promise<string>;
 
 /** Controls which tool (if any) the LLM must use */
@@ -65,6 +70,16 @@ export interface AgentConfig {
   toolChoice?: ToolChoice;
   /** Executor for custom tools — called when the LLM uses a non-server tool */
   toolExecutor?: ToolExecutor;
+  /**
+   * Optional cancellation signal. Forwarded to Anthropic SDK (`messages.create`
+   * and `messages.stream`) and to the custom tool executor. On abort:
+   *   - In-flight HTTP calls to Anthropic / Exa terminate.
+   *   - The generator throws `APIUserAbortError` (Anthropic SDK) or a native
+   *     `AbortError` (fetch-based tools).
+   *   - `isTransientError` returns false for these, so retry logic does NOT
+   *     re-bill on a deliberate cancel.
+   */
+  signal?: AbortSignal;
 }
 
 /** A single message in a conversation */

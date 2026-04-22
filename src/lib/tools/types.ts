@@ -36,10 +36,19 @@ export interface CustomTool {
 /** Union of all tool types the system can pass to the SDK */
 export type AnyTool = ServerTool | CustomTool;
 
-/** Function that executes a custom tool and returns the result string */
+/**
+ * Function that executes a custom tool and returns the result string.
+ *
+ * `signal` propagates from the orchestrator's per-step AbortController so a
+ * cancel (user tab close, WDK step abandoned) races the tool's in-flight
+ * work. exa-js doesn't yet plumb signal to its internal fetch, so the Exa
+ * executor races the promise against the signal via Promise.race — the
+ * caller unblocks even if Exa's HTTP call keeps running to completion.
+ */
 export type ToolExecutor = (
   toolName: string,
   input: Record<string, unknown>,
+  signal?: AbortSignal,
 ) => Promise<string>;
 
 /** Import shared types for local use */

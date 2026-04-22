@@ -7,6 +7,7 @@ import type {
   MemoryStatus,
   MemoryType,
   NewMemory,
+  SaveMemoryOptions,
   ScoredMemory,
   ListOptions,
   RetrievalOptions,
@@ -84,8 +85,8 @@ function computeFinalScore(
 }
 
 export function createMemoryModule(db: Database, embedding: EmbeddingModule): MemoryModule {
-  async function saveMemory(input: NewMemory): Promise<Memory> {
-    const vector = await embedding.embed(input.content);
+  async function saveMemory(input: NewMemory, opts: SaveMemoryOptions = {}): Promise<Memory> {
+    const vector = await embedding.embed(input.content, opts.signal);
 
     // Dedup index on (user_id, conversation_id, type, md5(content)) — migration
     // 202604220000002. WDK step retries re-extract the same memories from the
@@ -147,8 +148,8 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     return rowToMemory(data as MemoryRow);
   }
 
-  async function embedQuery(query: string): Promise<number[]> {
-    return embedding.embed(query);
+  async function embedQuery(query: string, signal?: AbortSignal): Promise<number[]> {
+    return embedding.embed(query, signal);
   }
 
   async function searchWithVector(
@@ -211,7 +212,7 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     query: string,
     opts: RetrievalOptions = {},
   ): Promise<ScoredMemory[]> {
-    const queryVector = await embedQuery(query);
+    const queryVector = await embedQuery(query, opts.signal);
     return searchWithVector(userId, queryVector, query, opts);
   }
 
@@ -283,6 +284,9 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
   }
 
   async function updateMemory(id: string, content: string): Promise<Memory> {
+    // updateMemory has no live callers today (Sprint M will wire it). The
+    // signal-less call keeps the interface minimal; Sprint M can add a
+    // signal-bearing opts arg when the first real caller lands.
     const vector = await embedding.embed(content);
 
     const { data, error } = await db

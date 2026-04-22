@@ -1,30 +1,36 @@
 /**
- * Regression test: Sonnet → Haiku fallback on transient errors.
+ * Regression tests for executeAgent's Sonnet → Haiku fallback + AbortSignal
+ * behavior.
  *
  * CLAUDE.md invariant (Streaming & Reliability):
  *   "Automatic Haiku fallback on Sonnet overload (two retries on primary,
  *    then fall back)."
  *
- * This test pins the non-streaming fallback path in `executeAgent`. Under
- * WDK, the orchestrator's `decideRoute` step calls `executeAgent` with
- * the routing model; if Sonnet is overloaded the run must survive by
- * falling back to Haiku instead of throwing. Without this guard, every
- * user message during a Sonnet outage would return a failed run.
+ * Covers:
+ *   - Non-streaming fallback (executeAgent): transient overload → Haiku.
+ *   - AbortSignal semantics (AE-F1 / MEM-F1 plumb-through fix):
+ *     - Already-aborted signal: no Anthropic calls, immediate throw.
+ *     - APIUserAbortError: never retried, never fell-back.
  *
- * Scope: only `executeAgent`. Streaming fallback (with its 2-retry
- * schedule) lives in `streamAgent` and has its own complexity around
- * mid-stream error handling — covered by preview testing for now.
+ * Scope: only `executeAgent`. Streaming fallback (with its 2-retry schedule)
+ * lives in `streamAgent` and has its own complexity around mid-stream error
+ * handling — covered by preview testing for now.
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import Anthropic from "@anthropic-ai/sdk";
 
 const mockCreate = vi.hoisted(() => vi.fn());
 
-vi.mock("@anthropic-ai/sdk", () => {
+vi.mock("@anthropic-ai/sdk", async () => {
+  const actual = await vi.importActual<typeof import("@anthropic-ai/sdk")>(
+    "@anthropic-ai/sdk",
+  );
   class MockAnthropic {
     messages = { create: mockCreate };
+    static APIUserAbortError = actual.default.APIUserAbortError;
   }
-  return { default: MockAnthropic };
+  return { default: MockAnthropic, APIUserAbortError: actual.default.APIUserAbortError };
 });
 
 import { createAgentExecutionModule } from "../index";
@@ -123,5 +129,37 @@ describe("executeAgent — Sonnet → Haiku fallback", () => {
     );
 
     expect(mockCreate).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("executeAgent — AbortSignal handling (AE-F1 plumb-through)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("forwards the caller's AbortSignal to the SDK's options arg", async () => {
+    mockCreate.mockResolvedValueOnce(mockSdkResponse("ok"));
+
+    const controller = new AbortController();
+    const mod = createAgentExecutionModule();
+    await mod.executeAgent(buildConfig({ signal: controller.signal }), buildMessages());
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    // Second arg is RequestOptions — the SDK's signal-bearing options bag.
+    const secondArg = mockCreate.mock.calls[0][1];
+    expect(secondArg).toEqual({ signal: controller.signal });
+  });
+
+  it("does NOT retry on APIUserAbortError — never falls back to Haiku", async () => {
+    const abortErr = new Anthropic.APIUserAbortError();
+    mockCreate.mockRejectedValueOnce(abortErr);
+
+    const mod = createAgentExecutionModule();
+    await expect(
+      mod.executeAgent(buildConfig(), buildMessages()),
+    ).rejects.toBeInstanceOf(Anthropic.APIUserAbortError);
+
+    // Exactly one attempt — no fallback call, no retry.
+    expect(mockCreate).toHaveBeenCalledTimes(1);
   });
 });

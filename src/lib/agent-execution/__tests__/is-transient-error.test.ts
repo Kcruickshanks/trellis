@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import Anthropic from "@anthropic-ai/sdk";
 import { isTransientError } from "../index";
 
 describe("isTransientError", () => {
@@ -52,11 +53,40 @@ describe("isTransientError", () => {
     it("returns true for 'fetch failed' (undici)", () => {
       expect(isTransientError(new Error("fetch failed"))).toBe(true);
     });
-    it("returns true for aborted connections", () => {
-      expect(isTransientError(new Error("The operation was aborted"))).toBe(true);
+    it("returns true for TCP-level ECONNABORTED", () => {
+      expect(isTransientError(new Error("connect ECONNABORTED 1.2.3.4:443"))).toBe(true);
+    });
+    it("returns true for 'connection aborted' (TCP-level)", () => {
+      expect(isTransientError(new Error("connection aborted"))).toBe(true);
     });
     it("returns true for plain 'socket hang up'", () => {
       expect(isTransientError(new Error("socket hang up"))).toBe(true);
+    });
+  });
+
+  describe("deliberate user cancels (NOT transient — must not retry)", () => {
+    // Regression pin for AE-F1 fix. Before the AbortSignal plumb-through, the
+    // network-transport regex included a bare `aborted` token that classified
+    // APIUserAbortError's "Request was aborted" message as transient — a
+    // deliberate cancel would trigger retry, re-billing the user for work
+    // they explicitly stopped.
+    it("returns false for Anthropic.APIUserAbortError instance", () => {
+      const err = new Anthropic.APIUserAbortError();
+      expect(isTransientError(err)).toBe(false);
+    });
+    it("returns false for native AbortError (name='AbortError')", () => {
+      const err = new Error("The user aborted a request.");
+      err.name = "AbortError";
+      expect(isTransientError(err)).toBe(false);
+    });
+    it("returns false for the SDK's 'Request was aborted' message shape", () => {
+      // Narrowed regex: bare `aborted` no longer matches, so SDK messages
+      // like this one (which don't carry ECONNABORTED or 'connection aborted')
+      // are NOT classified as transient.
+      expect(isTransientError(new Error("Request was aborted"))).toBe(false);
+    });
+    it("returns false for 'The operation was aborted'", () => {
+      expect(isTransientError(new Error("The operation was aborted"))).toBe(false);
     });
   });
 

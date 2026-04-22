@@ -148,6 +148,37 @@ describe("subscribeToWorkflowRunChanges", () => {
     expect(onStateChange).not.toHaveBeenCalled();
   });
 
+  it("delivers terminal status transitions to the callback (the terminal-skip decision lives in the callback, not the helper)", () => {
+    // Regression pin for the 2026-04-22 chat-input-stuck bug. The helper
+    // MUST still deliver running→done (and running→failed/cancelled/
+    // abandoned) to its callback. The decision to skip the reconnect for
+    // those statuses lives in `handleRealtimeStateChange` + the pure
+    // `isTerminalRunStatus` predicate — NOT in this helper.
+    //
+    // Why: after a run finalizes, the client may have missed the in-stream
+    // terminal sentinel (network blip, backgrounded tab, sibling reconnect
+    // cancelled before its `done` arrived). The Realtime terminal
+    // transition is the backstop that lets the client clear `isLoading`
+    // and sync its runHistory — if the helper silently dropped these the
+    // backstop would be gone.
+    subscribeToWorkflowRunChanges(
+      mock.client as never,
+      "conv-1",
+      onStateChange,
+    );
+    const handler = mock.handlers[0];
+    const terminalStatuses = ["done", "failed", "cancelled", "abandoned"] as const;
+    for (const newStatus of terminalStatuses) {
+      onStateChange.mockClear();
+      handler({
+        new: { id: "run-1", status: newStatus, checkpoint: null },
+        old: { id: "run-1", status: "running", checkpoint: null },
+      });
+      expect(onStateChange).toHaveBeenCalledTimes(1);
+      expect(onStateChange).toHaveBeenCalledWith("run-1", newStatus, null);
+    }
+  });
+
   it("fires the callback when checkpoint column goes from null to non-null even if status string is unchanged", () => {
     // Covers the atomic-write race where setCheckpointAndStatus writes both
     // columns at once; we care about ANY meaningful state transition.

@@ -442,8 +442,22 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
   // streaming. persistBriefsStep will overwrite this with the
   // Haiku-generated title a moment later (see isFirstDispatch below).
   // Fire-and-forget — a failure here shouldn't block routing.
+  //
+  // Semantic check: "first orchestrator-driven dispatch in this conversation"
+  // = no assistant messages exist yet. We can't use `storedMessages.length
+  // === 0` because wdk-runner.ts saves the user message to messages table
+  // BEFORE calling start(orchestratorWorkflow) (prior fix to prevent the
+  // user's prompt from vanishing on mid-run refresh). That save leaves
+  // storedMessages at length ≥ 1 on every run, which made isFirstDispatch
+  // always false in the WDK path — the root cause of the "New conversation"
+  // stuck-title bug where every fresh conversation kept the default sidebar
+  // label indefinitely. Filter on role='assistant' instead: presence of ANY
+  // assistant message means the orchestrator has run here before.
   const isFirstDispatch =
-    !fromResume && storedMessages.length === 0 && effectiveMessage.trim().length > 0;
+    !fromResume &&
+    !input.retryOfRunId &&
+    storedMessages.filter((m) => m.role === "assistant").length === 0 &&
+    effectiveMessage.trim().length > 0;
   if (isFirstDispatch) {
     const title =
       effectiveMessage.length > 50 ? effectiveMessage.slice(0, 47) + "..." : effectiveMessage;

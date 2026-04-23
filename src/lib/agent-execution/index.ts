@@ -383,8 +383,24 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       let finalMessage: Anthropic.Message;
       try {
         finalMessage = await stream!.finalMessage();
-      } catch {
-        break;
+      } catch (err) {
+        // AE-F2: finalMessage() throw post-successful-stream means we lose
+        // usage accounting + source URLs for this turn. Emit accumulated
+        // prior-turn tokens (the fall-through `break` path at the bottom of
+        // this function used to do this via line 454) before returning, then
+        // yield `truncated` so the caller marks the specialist output as
+        // incomplete. Silent catch here violates the no-silent-catch invariant
+        // and masked exactly the "Execution Theater shows no sources" class
+        // of bug. See modular-audit-findings.md § 2.1 AE-F2.
+        console.warn(
+          "[agent-exec] finalMessage() failed post-stream — yielding truncated",
+          err instanceof Error ? err.message : err,
+        );
+        if (totalInputTokens > 0 || totalOutputTokens > 0) {
+          yield { type: "usage", inputTokens: totalInputTokens, outputTokens: totalOutputTokens };
+        }
+        yield { type: "truncated" };
+        return;
       }
 
       totalInputTokens += finalMessage.usage.input_tokens;

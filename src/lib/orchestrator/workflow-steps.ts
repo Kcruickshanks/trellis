@@ -608,8 +608,12 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
   if (isFirstDispatch) {
     const title =
       effectiveMessage.length > 50 ? effectiveMessage.slice(0, 47) + "..." : effectiveMessage;
+    // CV-F1 (Chunk 05): provisional title (truncated first user message)
+    // uses onlyIfNull:true so a delayed arrival can't overwrite the
+    // Haiku-generated title written ~1-2s later by persistBriefs. Haiku's
+    // write stays unconditional and always wins the race.
     conversationModule
-      .updateTitle(input.conversationId, title)
+      .updateTitle(input.conversationId, title, { onlyIfNull: true })
       .catch((err) =>
         console.warn(
           "[wdk.loadRunContext] updateTitle failed:",

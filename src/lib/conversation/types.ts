@@ -61,8 +61,19 @@ export interface ConversationModule {
   /** Update the last agent that responded in this conversation. */
   updateLastAgent(conversationId: string, agentId: string): Promise<void>;
 
-  /** Set the conversation title. */
-  updateTitle(conversationId: string, title: string): Promise<void>;
+  /**
+   * Set the conversation title.
+   *
+   * CV-F1 (Chunk 05): `opts.onlyIfNull` makes the UPDATE conditional on the
+   * row's current title being NULL — used by provisional title writes (truncated
+   * first user message) so an out-of-order landing can't overwrite the Haiku-
+   * generated title. Haiku writes stay unconditional and always win the race.
+   */
+  updateTitle(
+    conversationId: string,
+    title: string,
+    opts?: { onlyIfNull?: boolean },
+  ): Promise<void>;
 
   /** Move a conversation to a different project. */
   updateProjectId(conversationId: string, projectId: string): Promise<void>;

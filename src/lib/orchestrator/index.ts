@@ -622,10 +622,15 @@ export function createOrchestrator({
       userMessageId = savedUserMessage?.id ?? null;
     }
 
-    // Set title on first message (truncated to 50 chars) — fire-and-forget
+    // Set title on first message (truncated to 50 chars) — fire-and-forget.
+    // CV-F1 (Chunk 05): onlyIfNull:true prevents a delayed arrival from
+    // overwriting the Haiku-generated title written shortly after. Haiku's
+    // write stays unconditional elsewhere in this function and always wins
+    // the race. Stage 4 retires this legacy orchestrator entirely; the fix
+    // carries forward cleanly.
     if (storedMessages.length === 0) {
       const title = effectiveMessage.length > 50 ? effectiveMessage.slice(0, 47) + "..." : effectiveMessage;
-      conversation.updateTitle(conversationId, title).catch(err => console.warn('[orchestrator]', err?.message ?? err));
+      conversation.updateTitle(conversationId, title, { onlyIfNull: true }).catch(err => console.warn('[orchestrator]', err?.message ?? err));
     }
 
     yield { type: "status", content: "Thinking..." };

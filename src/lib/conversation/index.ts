@@ -170,11 +170,25 @@ export function createConversationModule(db: Database): ConversationModule {
       .eq("id", conversationId);
   }
 
-  async function updateTitle(conversationId: string, title: string): Promise<void> {
-    await db
+  async function updateTitle(
+    conversationId: string,
+    title: string,
+    opts?: { onlyIfNull?: boolean },
+  ): Promise<void> {
+    // CV-F1 (Chunk 05): provisional title writes (truncated first user message
+    // from loadRunContext + legacy orchestrator) pass onlyIfNull:true so a
+    // delayed provisional call arriving after the Haiku-generated title can't
+    // overwrite it. Haiku's title-write stays unconditional. Net: whichever
+    // writer lands second, Haiku always wins.
+    let query = db
       .from("conversations")
       .update({ title, updated_at: new Date().toISOString() })
       .eq("id", conversationId);
+    if (opts?.onlyIfNull) {
+      query = query.is("title", null);
+    }
+    const { error } = await query;
+    if (error) console.warn("[conversation] updateTitle failed:", error.message);
   }
 
   async function updateProjectId(conversationId: string, projectId: string): Promise<void> {

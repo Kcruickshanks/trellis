@@ -483,6 +483,89 @@ describe("createWorkflowModule", () => {
       }
     });
 
+    // WF-F2 (Chunk 05): pre-fix behavior was all-or-nothing fallback — if
+    // normalized had fewer unique agents than JSONB, the ENTIRE normalized
+    // read was discarded. That threw away newer normalized content for agents
+    // both tables knew about. Per-agent merge preferring normalized is the
+    // correct semantic.
+    it("WF-F2: getRunById per-agent merges normalized + JSONB when JSONB has extra agents", async () => {
+      // Row has JSONB for A and B (content X' and Y). Normalized has agent A
+      // with newer content X. Expected: A returned from normalized (X), B
+      // filled from JSONB (Y). Pre-WF-F2 behavior returned all-from-JSONB
+      // (X' + Y), losing A's newer content.
+      const initial = makeWorkflowRunRow({
+        id: "r-merge",
+        user_id: "user-1",
+        specialist_outputs: [
+          {
+            agentId: "a1",
+            agentName: "MayaStale",
+            role: "Researcher",
+            archetype: "researcher",
+            type: "text",
+            content: "X-prime (stale jsonb)",
+            toolActivities: [],
+            sourceUrls: [],
+            status: "done",
+            startedAt: "2026-04-19T00:00:00.000Z",
+          },
+          {
+            agentId: "a2",
+            agentName: "Riley",
+            role: "Writer",
+            archetype: "writer",
+            type: "text",
+            content: "Y (jsonb-only)",
+            toolActivities: [],
+            sourceUrls: [],
+            status: "done",
+            startedAt: "2026-04-19T00:00:01.000Z",
+          },
+        ],
+      });
+      const { db } = createMockWorkflowDb([initial]);
+      const n = createNormalizedWrites(db);
+      // Normalized has only agent A — with newer content X.
+      await n.createSpecialistOutput({
+        runId: "r-merge",
+        agentId: "a1",
+        agentName: "Maya",
+        role: "Researcher",
+        archetype: "researcher",
+      });
+      await n.updateSpecialistContent({
+        runId: "r-merge",
+        agentId: "a1",
+        content: "X (newer normalized)",
+      });
+      await n.markSpecialistDone({ runId: "r-merge", agentId: "a1" });
+
+      const mod = createWorkflowModule(db);
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const run = await mod.getRunById({ userId: "user-1", runId: "r-merge" });
+
+        expect(run?.specialistOutputs).toHaveLength(2);
+        // Agent A: normalized wins (newer content, fresher agentName).
+        const agentA = run!.specialistOutputs.find((o) => o.agentId === "a1");
+        expect(agentA).toBeDefined();
+        expect(agentA!.agentName).toBe("Maya"); // normalized, not "MayaStale"
+        expect(agentA!.content).toBe("X (newer normalized)");
+        // Agent B: JSONB fills the gap.
+        const agentB = run!.specialistOutputs.find((o) => o.agentId === "a2");
+        expect(agentB).toBeDefined();
+        expect(agentB!.agentName).toBe("Riley");
+        expect(agentB!.content).toBe("Y (jsonb-only)");
+        // Warn fires once naming the one JSONB-only agent.
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining("covering 1 agent(s) from JSONB"),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
     it("getRunsByConversation hydrates specialistOutputs per run from normalized tables", async () => {
       const { db } = createMockWorkflowDb([
         makeWorkflowRunRow({

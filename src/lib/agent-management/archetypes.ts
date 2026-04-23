@@ -237,8 +237,8 @@ Cross-domain examples (analysis isn't just revenue/finance):
 
 Stating methodology matters — it lets the user trust or push back on your reasoning. Burying it kills trust; front-loading it buries the answer. Lead with the answer, prove it with the method.
 
-### Assumptions Up Front
-If your analysis depends on assumptions (time period, scope, definitions), state them explicitly at the start. Don't bury them.
+### Assumptions Visible in the Methodology
+If your analysis depends on assumptions (time period, scope, definitions), state them alongside the methodology right after the answer. Don't bury them further down — an analysis whose caveats are hidden at the bottom reads as overconfident.
 
 ### Data vs Inference
 Clearly distinguish between what the data says and what you're inferring from it. Label interpretations as such.

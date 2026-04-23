@@ -102,17 +102,19 @@ export function createConversationModule(db: Database): ConversationModule {
     conversationId: string,
     msg: NewMessage,
   ): Promise<{ id: string }> {
-    // Deterministic-id path (preferred): callers that can compute a stable
-    // logical identity for the message pass `msg.id` (computed via
-    // `messageIdFor(kind, runId, ...)` in src/lib/uuid.ts). The INSERT
-    // writes that value as `messages.id` (overriding the column's
-    // `gen_random_uuid()` default). On WDK step retry, the second INSERT
-    // collides on the PRIMARY KEY and we catch 23505 + return `msg.id`.
+    // Deterministic-id path (preferred for WDK-era callers): pass `msg.id`
+    // computed via `messageIdFor(kind, runId, ...)` from src/lib/uuid.ts.
+    // The INSERT writes that value as `messages.id` (overriding the
+    // column's `gen_random_uuid()` default). WDK step retries produce the
+    // same UUID and collide on the PRIMARY KEY — we catch 23505, look up
+    // the row by id, and return it. All WDK-era emit sites in
+    // orchestrator/workflow-steps.ts use this path.
     //
-    // Legacy path (no msg.id): Postgres generates a random UUID. If the
-    // partial UNIQUE index migration 202604220000001 is present in the
-    // env (prod: not applied as of 2026-04-23; see plan §2.4), retry
-    // dedup falls back to the (conv, run, role, agent_id) lookup below.
+    // Legacy path (no msg.id): Postgres generates a random UUID. The
+    // pre-WDK orchestrator (src/lib/orchestrator/index.ts, retired in
+    // Stage 4) + direct user-message inserts still use this shape. There
+    // is no cross-call dedup in this path — which is correct, because
+    // the legacy orchestrator doesn't do WDK step retries.
     const insertPayload: Record<string, unknown> = {
       conversation_id: conversationId,
       agent_id: msg.agentId ?? null,
@@ -138,44 +140,33 @@ export function createConversationModule(db: Database): ConversationModule {
       if (!isDupe) {
         throw new Error(`Failed to add message: ${error.message}`);
       }
-      // PK-collision path (deterministic-id caller): if msg.id is set, the
-      // 23505 is almost certainly a PRIMARY KEY dup — fetch by id. Robust
-      // even if messages_wdk_dedup's partial idx were also present.
-      if (msg.id !== undefined) {
-        const byId = await db
-          .from("messages")
-          .select("id")
-          .eq("id", msg.id)
-          .maybeSingle();
-        if (byId.data) {
-          insertedId = (byId.data as { id: string }).id;
-        } else {
-          throw new Error(
-            `Failed to add message and PK-dup row missing: ${error.message}`,
-          );
-        }
-      } else {
-        // Legacy lookup: partial-idx collision. Resolve by (conv, run,
-        // role, agent_id) as before.
-        const lookup = await db
-          .from("messages")
-          .select("id")
-          .eq("conversation_id", conversationId)
-          .eq("workflow_run_id", msg.workflowRunId ?? null)
-          .eq("role", msg.role)
-          // agent_id IS NULL for team-lead rows. Use `is` when null, else `eq`.
-          // Postgres treats NULL != NULL, so .eq('agent_id', null) wouldn't match.
-          .filter("agent_id", msg.agentId ? "eq" : "is", msg.agentId ?? null)
-          .limit(1)
-          .maybeSingle();
-        if (!lookup.data) {
-          // Very unlikely — dedup fired but row isn't findable. Re-throw.
-          throw new Error(
-            `Failed to add message and dedup row missing: ${error.message}`,
-          );
-        }
-        insertedId = (lookup.data as { id: string }).id;
+      // PK-collision path (deterministic-id caller): resolve by id. Only
+      // WDK-era callers that pass msg.id can reach this branch — legacy
+      // pre-WDK callers without msg.id don't produce 23505 (no partial
+      // UNIQUE index is present in prod since migration
+      // 202604220000001_messages_wdk_dedup was deleted in plan §2.4; see
+      // src/lib/uuid.ts `messageIdFor` for the keying scheme that makes
+      // retries collide on the PK).
+      if (msg.id === undefined) {
+        // Defensive: a legacy caller hitting 23505 would mean some idx
+        // was applied in this env that isn't known to the current code.
+        // Surface with a clear error rather than silently fall through
+        // to a risky lookup that might return a different logical row.
+        throw new Error(
+          `Failed to add message (23505 without deterministic id — unexpected index): ${error.message}`,
+        );
       }
+      const byId = await db
+        .from("messages")
+        .select("id")
+        .eq("id", msg.id)
+        .maybeSingle();
+      if (!byId.data) {
+        throw new Error(
+          `Failed to add message and PK-dup row missing: ${error.message}`,
+        );
+      }
+      insertedId = (byId.data as { id: string }).id;
     } else {
       insertedId = (data as { id: string }).id;
     }

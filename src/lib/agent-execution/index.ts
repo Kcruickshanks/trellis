@@ -313,8 +313,18 @@ export function createAgentExecutionModule(): AgentExecutionModule {
                 yield { type: "tool_call", name: currentToolName, input };
                 // Also NOT setting yieldedText — custom tool calls are
                 // idempotent signals and the caller handles duplicates.
-              } catch {
-                // Malformed tool JSON — skip
+              } catch (err) {
+                // AE-F3: silent skip here drops tool calls without trace. If an
+                // LLM hallucinates non-parseable tool arguments, the Execution
+                // Theater never sees a tool_call event — the specialist
+                // produces a deliverable referencing research that never ran.
+                // Log the tool name + raw JSON prefix so operators can grep for
+                // misbehaving tools. See modular-audit-findings.md § 2.1 AE-F3.
+                console.warn(
+                  `[agent-exec] malformed tool JSON — skipping tool_use for ${currentToolName}`,
+                  err instanceof Error ? err.message : err,
+                  `raw: ${currentToolJson.slice(0, 200)}`,
+                );
               }
               currentToolName = null;
               currentToolJson = "";

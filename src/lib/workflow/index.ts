@@ -612,6 +612,16 @@ export function createWorkflowModule(db: Database): WorkflowModule {
       // briefs + kickoff_message are NOT copied forward because the WDK
       // orchestrator re-runs loadRunContext + decideRoute fresh (the route
       // decision may have been what failed — re-deciding is correct).
+      //
+      // WF-F3 (Chunk 05): a partial UNIQUE INDEX on workflow_runs(retry_of)
+      // WHERE retry_of IS NOT NULL (migration 202604230000002) turns a race
+      // of two concurrent INSERTs with the same retry_of into a 23505 on
+      // the loser. Catch that, re-SELECT the winner's row, and return it.
+      // Pattern matches saveMemory's 23505-dedup path (memory/index.ts).
+      // Do NOT reintroduce a pre-check "is there already a retry?" read
+      // before the INSERT — that would race with a concurrent caller the
+      // same way findRetryableRuns does; the DB constraint is the
+      // coordination point.
       const { data, error } = await db
         .from("workflow_runs")
         .insert({
@@ -630,8 +640,30 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         })
         .select("*")
         .single();
-      if (error || !data) {
-        throw new Error(`[workflow] createRetryRun failed: ${error?.message ?? "no data"}`);
+      if (error) {
+        const isDupe =
+          (error as { code?: string }).code === "23505" ||
+          /duplicate key|unique constraint/i.test(error.message);
+        if (!isDupe) {
+          throw new Error(`[workflow] createRetryRun failed: ${error.message}`);
+        }
+        // Race: another concurrent call already created the retry for this
+        // retryOfRunId. Fetch and return that row — user sees one retry,
+        // no double-billing, caller gets the winner's run shape.
+        const { data: existing, error: lookupErr } = await db
+          .from("workflow_runs")
+          .select("*")
+          .eq("retry_of", retryOfRunId)
+          .maybeSingle();
+        if (lookupErr || !existing) {
+          throw new Error(
+            `[workflow] createRetryRun 23505 dedup lookup failed: ${lookupErr?.message ?? "row missing"}`,
+          );
+        }
+        return rowToRun(existing as WorkflowRunRow);
+      }
+      if (!data) {
+        throw new Error(`[workflow] createRetryRun failed: no row returned`);
       }
       return rowToRun(data as WorkflowRunRow);
     },

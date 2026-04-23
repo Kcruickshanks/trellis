@@ -35,6 +35,9 @@ export interface WorkflowRunRow {
   specialist_outputs: Array<Record<string, unknown>>;
   review_verdict: string | null;
   review_feedback: string | null;
+  // WF-F3: track retry_of so the partial UNIQUE INDEX (migration
+  // 202604230000002) can be simulated on concurrent createRetryRun calls.
+  retry_of: string | null;
   started_at: string;
   updated_at: string;
   ended_at: string | null;
@@ -110,6 +113,7 @@ export function makeWorkflowRunRow(overrides: Partial<WorkflowRunRow> = {}): Wor
     specialist_outputs: [],
     review_verdict: null,
     review_feedback: null,
+    retry_of: null,
     started_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     ended_at: null,
@@ -342,6 +346,25 @@ export function createMockWorkflowDb(initial: WorkflowRunRow[] = []): {
           insert: (data: Partial<WorkflowRunRow>) => ({
             select: (_cols?: string) => ({
               single: async () => {
+                // WF-F3: simulate the partial UNIQUE INDEX on retry_of
+                // (migration 202604230000002). A second INSERT with the
+                // same non-null retry_of hits 23505 so createRetryRun's
+                // dedup catch can exercise the fallback read. NULL
+                // retry_of values never collide (partial index semantics).
+                const incomingRetryOf = (data as Partial<WorkflowRunRow>).retry_of;
+                if (
+                  incomingRetryOf &&
+                  rows.some((r) => r.retry_of === incomingRetryOf)
+                ) {
+                  return {
+                    data: null,
+                    error: {
+                      code: "23505",
+                      message:
+                        'duplicate key value violates unique constraint "workflow_runs_retry_of_unique"',
+                    },
+                  };
+                }
                 const row = makeWorkflowRunRow({ ...data, id: `run-${++idCounter}` });
                 rows.push(row);
                 return { data: row, error: null };

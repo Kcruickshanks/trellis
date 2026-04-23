@@ -728,4 +728,69 @@ describe("createWorkflowModule", () => {
       expect(run?.specialistOutputs[0].agentName).toBe("Latest");
     });
   });
+
+  // WF-F3 (Chunk 05): a partial UNIQUE INDEX on workflow_runs(retry_of)
+  // prevents duplicate retries from a rapid double-click on the Retry
+  // button. The TS caller catches 23505 and re-SELECTs the winner so the
+  // loser's call returns the winner's row instead of throwing.
+  describe("createRetryRun (WF-F3: dedup on retry_of via partial UNIQUE INDEX)", () => {
+    it("creates a retry row pointing at the failed original run", async () => {
+      const original = makeWorkflowRunRow({
+        id: "r-failed",
+        user_id: "user-1",
+        status: "failed",
+        user_message: "try that again",
+      });
+      const { db, rows } = createMockWorkflowDb([original]);
+      const mod = createWorkflowModule(db);
+
+      const retry = await mod.createRetryRun({
+        userId: "user-1",
+        retryOfRunId: "r-failed",
+      });
+
+      expect(retry.id).not.toBe("r-failed");
+      expect(retry.retryOf).toBe("r-failed");
+      expect(retry.userMessage).toBe("try that again");
+      // Both rows are in the store — the failed original + the fresh retry.
+      expect(rows).toHaveLength(2);
+    });
+
+    it("concurrent retry attempts return the same winner row (23505 dedup)", async () => {
+      const original = makeWorkflowRunRow({
+        id: "r-failed-race",
+        user_id: "user-1",
+        status: "failed",
+        user_message: "the original message",
+      });
+      const { db, rows } = createMockWorkflowDb([original]);
+      const mod = createWorkflowModule(db);
+
+      // Fire both in the same tick — the second one hits the simulated
+      // 23505 from the partial UNIQUE INDEX and falls through to the
+      // re-SELECT path.
+      const [a, b] = await Promise.all([
+        mod.createRetryRun({ userId: "user-1", retryOfRunId: "r-failed-race" }),
+        mod.createRetryRun({ userId: "user-1", retryOfRunId: "r-failed-race" }),
+      ]);
+
+      // Both calls resolve with the SAME retry row (the winner). No
+      // double-billing, no duplicate workspace tabs.
+      expect(a.id).toBe(b.id);
+      expect(a.retryOf).toBe("r-failed-race");
+      expect(b.retryOf).toBe("r-failed-race");
+      // Only one retry row exists in the store for this retry_of.
+      const retries = rows.filter((r) => r.retry_of === "r-failed-race");
+      expect(retries).toHaveLength(1);
+    });
+
+    it("throws clearly when the original run doesn't exist", async () => {
+      const { db } = createMockWorkflowDb([]);
+      const mod = createWorkflowModule(db);
+
+      await expect(
+        mod.createRetryRun({ userId: "user-1", retryOfRunId: "r-missing" }),
+      ).rejects.toThrow(/original run r-missing not found/);
+    });
+  });
 });

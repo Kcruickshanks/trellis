@@ -191,6 +191,64 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
           }
         });
       }
+      if (fn === "supersede_memory") {
+        // MEM-F2: mirror the migration 202604230000001 Postgres function
+        // semantics. INSERT a new row with metadata copied from old, then
+        // UPDATE old to status='superseded' pointing at new. Returns the
+        // new row shape (matching PL/pgSQL `RETURNS memories`).
+        const oldId = args.p_old_id as string;
+        const newContent = args.p_new_content as string;
+        const newEmbedding = args.p_new_embedding as string;
+        const oldRow = memories.find((m) => m.id === oldId);
+        if (!oldRow) {
+          return { data: null, error: { message: `Memory ${oldId} not found` } };
+        }
+
+        // Dedup-index collision path (ON CONFLICT DO NOTHING + fallback lookup).
+        // Match the real Postgres behavior: if an existing row collides on
+        // (user_id, conversation_id, type, md5(content)), reuse it as the
+        // winner instead of inserting a duplicate.
+        const existing = memories.find(
+          (m) =>
+            m.user_id === oldRow.user_id &&
+            m.type === oldRow.type &&
+            m.content === newContent &&
+            (m.conversation_id ?? null) === (oldRow.conversation_id ?? null),
+        );
+
+        let newRow;
+        if (existing) {
+          newRow = existing;
+        } else {
+          newRow = makeMemoryRow({
+            id: `mem-${++idCounter}`,
+            user_id: oldRow.user_id,
+            agent_id: oldRow.agent_id,
+            session_id: oldRow.session_id,
+            conversation_id: oldRow.conversation_id,
+            project_id: oldRow.project_id,
+            type: oldRow.type,
+            content: newContent,
+            context_qualifier: oldRow.context_qualifier,
+            source: oldRow.source,
+            source_message: oldRow.source_message,
+            confidence: oldRow.confidence,
+            status: "confirmed",
+            embedding: newEmbedding,
+          });
+          memories.push(newRow);
+        }
+
+        // Atomic flip of the old row — this is what makes MEM-F2 a real fix:
+        // a hybrid_memory_search running in parallel with the RPC can only
+        // observe (both rows pre-transaction) or (old superseded + new
+        // confirmed post-transaction), never the mixed state.
+        oldRow.status = "superseded";
+        oldRow.superseded_by = newRow.id;
+        oldRow.updated_at = new Date().toISOString();
+
+        return { data: newRow, error: null };
+      }
       return { data: null, error: null };
     },
   } as unknown as Database;

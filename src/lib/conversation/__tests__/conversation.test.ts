@@ -157,3 +157,176 @@ describe("conversation.updateTitle — CV-F1 onlyIfNull opt", () => {
     }
   });
 });
+
+/**
+ * Chunk 05 step 2.2: addMessage accepts an optional deterministic `id`.
+ * When set, it's written as messages.id (overriding Postgres's
+ * gen_random_uuid default). On a subsequent retry, the INSERT collides
+ * on the PRIMARY KEY (23505) and addMessage's fetch-by-id path returns
+ * the existing row's id. This sets up the full root-cause fix for sym 3
+ * (kickoff messageId ↔ DB id convergence) plus future WDK-retry dedup
+ * without depending on a table-wide partial UNIQUE index.
+ */
+describe("addMessage — deterministic id (PK-collision retry)", () => {
+  type MessageRow = {
+    id: string;
+    conversation_id: string;
+    agent_id: string | null;
+    role: string;
+    content: string;
+    workflow_run_id: string | null;
+  };
+
+  function mockMessagesDb(initial: MessageRow[] = []): {
+    db: Database;
+    rows: MessageRow[];
+    inserts: Array<Record<string, unknown>>;
+  } {
+    const rows = [...initial];
+    const inserts: Array<Record<string, unknown>> = [];
+
+    const makeSelectChain = (predicates: Array<(r: MessageRow) => boolean>) => {
+      const chain: Record<string, unknown> = {};
+      chain.eq = (col: keyof MessageRow, val: unknown) =>
+        makeSelectChain([...predicates, (r) => r[col] === val]);
+      chain.filter = (col: keyof MessageRow, op: string, val: unknown) => {
+        if (op === "is") {
+          return makeSelectChain([
+            ...predicates,
+            (r) => r[col] === val,
+          ]);
+        }
+        return makeSelectChain([...predicates, (r) => r[col] === val]);
+      };
+      chain.limit = () => chain;
+      chain.maybeSingle = async () => {
+        const found = rows.find((r) => predicates.every((p) => p(r)));
+        return { data: found ?? null, error: null };
+      };
+      chain.single = async () => {
+        const found = rows.find((r) => predicates.every((p) => p(r)));
+        if (!found) return { data: null, error: { message: "no row" } };
+        return { data: found, error: null };
+      };
+      return chain;
+    };
+
+    const db = {
+      from: (table: string) => {
+        if (table === "conversations") {
+          return {
+            update: () => ({
+              eq: () => Promise.resolve({ data: null, error: null }),
+            }),
+          };
+        }
+        if (table !== "messages") {
+          throw new Error(`Unexpected table: ${table}`);
+        }
+        return {
+          insert: (payload: Record<string, unknown>) => {
+            inserts.push(payload);
+            // Simulate PRIMARY KEY collision: if id is provided and a row
+            // with that id already exists, return 23505 error (no insert).
+            if (typeof payload.id === "string") {
+              const existing = rows.find((r) => r.id === payload.id);
+              if (existing) {
+                return {
+                  select: () => ({
+                    single: async () => ({
+                      data: null,
+                      error: {
+                        code: "23505",
+                        message: `duplicate key value violates unique constraint "messages_pkey"`,
+                      },
+                    }),
+                  }),
+                };
+              }
+            }
+            const newRow: MessageRow = {
+              id:
+                (payload.id as string | undefined) ??
+                `generated-${Math.random().toString(36).slice(2)}`,
+              conversation_id: payload.conversation_id as string,
+              agent_id: (payload.agent_id as string | null) ?? null,
+              role: payload.role as string,
+              content: payload.content as string,
+              workflow_run_id:
+                (payload.workflow_run_id as string | null) ?? null,
+            };
+            rows.push(newRow);
+            return {
+              select: () => ({
+                single: async () => ({
+                  data: { id: newRow.id },
+                  error: null,
+                }),
+              }),
+            };
+          },
+          select: () => makeSelectChain([]),
+        };
+      },
+    } as unknown as Database;
+
+    return { db, rows, inserts };
+  }
+
+  it("writes the supplied id to messages.id when provided", async () => {
+    const { db, rows, inserts } = mockMessagesDb();
+    const mod = createConversationModule(db);
+
+    const result = await mod.addMessage("conv-1", {
+      id: "fixed-id-abc",
+      role: "assistant",
+      content: "hello",
+      workflowRunId: "run-1",
+    });
+
+    expect(result.id).toBe("fixed-id-abc");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].id).toBe("fixed-id-abc");
+    // The INSERT payload carries the id.
+    expect(inserts[0].id).toBe("fixed-id-abc");
+  });
+
+  it("does NOT pass id to INSERT when omitted (relies on gen_random_uuid default)", async () => {
+    const { db, inserts } = mockMessagesDb();
+    const mod = createConversationModule(db);
+
+    await mod.addMessage("conv-1", {
+      role: "user",
+      content: "user message",
+    });
+
+    expect(inserts[0].id).toBeUndefined();
+  });
+
+  it("PK-collision retry: second addMessage with same id returns the existing row's id", async () => {
+    const { db, rows, inserts } = mockMessagesDb();
+    const mod = createConversationModule(db);
+
+    const first = await mod.addMessage("conv-1", {
+      id: "kickoff-id-xyz",
+      role: "assistant",
+      content: "kickoff greeting",
+      workflowRunId: "run-1",
+    });
+    // Second insert attempt (simulates WDK step retry) should collide on
+    // messages_pkey and return the existing row's id — NOT create a
+    // duplicate.
+    const second = await mod.addMessage("conv-1", {
+      id: "kickoff-id-xyz",
+      role: "assistant",
+      content: "kickoff greeting",
+      workflowRunId: "run-1",
+    });
+
+    expect(first.id).toBe("kickoff-id-xyz");
+    expect(second.id).toBe("kickoff-id-xyz");
+    expect(rows).toHaveLength(1);
+    // Two INSERT attempts were made — the second hit the PK collision.
+    expect(inserts).toHaveLength(2);
+  });
+});

@@ -102,22 +102,29 @@ export function createConversationModule(db: Database): ConversationModule {
     conversationId: string,
     msg: NewMessage,
   ): Promise<{ id: string }> {
-    // WDK-era rows go through a partial UNIQUE index on
-    // (conversation_id, workflow_run_id, COALESCE(agent_id,'00…'), role) —
-    // see migration 202604220000001. A duplicate insert under step retry
-    // would violate the constraint. We catch the 23505 (unique_violation)
-    // and fetch the existing row's id so callers always get a valid id and
-    // don't observe retry as a failure. Legacy rows (workflow_run_id NULL)
-    // are unaffected — the partial index excludes them.
+    // Deterministic-id path (preferred): callers that can compute a stable
+    // logical identity for the message pass `msg.id` (computed via
+    // `messageIdFor(kind, runId, ...)` in src/lib/uuid.ts). The INSERT
+    // writes that value as `messages.id` (overriding the column's
+    // `gen_random_uuid()` default). On WDK step retry, the second INSERT
+    // collides on the PRIMARY KEY and we catch 23505 + return `msg.id`.
+    //
+    // Legacy path (no msg.id): Postgres generates a random UUID. If the
+    // partial UNIQUE index migration 202604220000001 is present in the
+    // env (prod: not applied as of 2026-04-23; see plan §2.4), retry
+    // dedup falls back to the (conv, run, role, agent_id) lookup below.
+    const insertPayload: Record<string, unknown> = {
+      conversation_id: conversationId,
+      agent_id: msg.agentId ?? null,
+      role: msg.role,
+      content: msg.content,
+      workflow_run_id: msg.workflowRunId ?? null,
+    };
+    if (msg.id !== undefined) insertPayload.id = msg.id;
+
     const { data, error } = await db
       .from("messages")
-      .insert({
-        conversation_id: conversationId,
-        agent_id: msg.agentId ?? null,
-        role: msg.role,
-        content: msg.content,
-        workflow_run_id: msg.workflowRunId ?? null,
-      })
+      .insert(insertPayload)
       .select("id")
       .single();
 
@@ -131,25 +138,44 @@ export function createConversationModule(db: Database): ConversationModule {
       if (!isDupe) {
         throw new Error(`Failed to add message: ${error.message}`);
       }
-      // Retry landed on the dedup index — fetch the existing row's id.
-      const lookup = await db
-        .from("messages")
-        .select("id")
-        .eq("conversation_id", conversationId)
-        .eq("workflow_run_id", msg.workflowRunId ?? null)
-        .eq("role", msg.role)
-        // agent_id IS NULL for team-lead rows. Use `is` when null, else `eq`.
-        // Postgres treats NULL != NULL, so .eq('agent_id', null) wouldn't match.
-        .filter("agent_id", msg.agentId ? "eq" : "is", msg.agentId ?? null)
-        .limit(1)
-        .maybeSingle();
-      if (!lookup.data) {
-        // Very unlikely — dedup fired but row isn't findable. Re-throw.
-        throw new Error(
-          `Failed to add message and dedup row missing: ${error.message}`,
-        );
+      // PK-collision path (deterministic-id caller): if msg.id is set, the
+      // 23505 is almost certainly a PRIMARY KEY dup — fetch by id. Robust
+      // even if messages_wdk_dedup's partial idx were also present.
+      if (msg.id !== undefined) {
+        const byId = await db
+          .from("messages")
+          .select("id")
+          .eq("id", msg.id)
+          .maybeSingle();
+        if (byId.data) {
+          insertedId = (byId.data as { id: string }).id;
+        } else {
+          throw new Error(
+            `Failed to add message and PK-dup row missing: ${error.message}`,
+          );
+        }
+      } else {
+        // Legacy lookup: partial-idx collision. Resolve by (conv, run,
+        // role, agent_id) as before.
+        const lookup = await db
+          .from("messages")
+          .select("id")
+          .eq("conversation_id", conversationId)
+          .eq("workflow_run_id", msg.workflowRunId ?? null)
+          .eq("role", msg.role)
+          // agent_id IS NULL for team-lead rows. Use `is` when null, else `eq`.
+          // Postgres treats NULL != NULL, so .eq('agent_id', null) wouldn't match.
+          .filter("agent_id", msg.agentId ? "eq" : "is", msg.agentId ?? null)
+          .limit(1)
+          .maybeSingle();
+        if (!lookup.data) {
+          // Very unlikely — dedup fired but row isn't findable. Re-throw.
+          throw new Error(
+            `Failed to add message and dedup row missing: ${error.message}`,
+          );
+        }
+        insertedId = (lookup.data as { id: string }).id;
       }
-      insertedId = (lookup.data as { id: string }).id;
     } else {
       insertedId = (data as { id: string }).id;
     }

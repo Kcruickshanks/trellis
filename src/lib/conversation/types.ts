@@ -12,6 +12,20 @@ export interface StoredMessage {
 }
 
 export interface NewMessage {
+  /** Optional deterministic row id. Pass a value computed via
+   *  `messageIdFor(kind, runId, ...)` (src/lib/uuid.ts) when the message
+   *  has a stable logical identity (kickoff, synthesis, direct-answer,
+   *  gap-block, failure, specialist dispatch). addMessage uses it as
+   *  `messages.id` on INSERT so:
+   *    - WDK step retries collide on the PRIMARY KEY (23505) and return
+   *      the existing row instead of creating a duplicate.
+   *    - The SSE event's `messageId` (which should equal this value) and
+   *      the DB row's `id` are the same — so client-side mount-hydrate
+   *      and SSE replay dedup against the same identifier.
+   *  If omitted (or undefined), Postgres assigns a random UUID via the
+   *  column's `gen_random_uuid()` default (legacy behavior for user
+   *  messages, non-WDK paths, etc.). */
+  id?: string;
   agentId?: string;
   role: "user" | "assistant";
   content: string;

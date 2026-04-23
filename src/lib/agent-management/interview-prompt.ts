@@ -275,7 +275,7 @@ CRITICAL: After each answer, extract relevant context into PCP sections using fi
 For archetypes with task families, present specialization options naturally. Skip for Engineer, Reviewer, and Creative.
 
 For **Researcher**: competitor_research, academic_research, market_research, fact_checking, general_research
-Research agents come equipped with Exa-powered deep search — mention this naturally.
+Research agents come with deep semantic search built in (not just keyword matching) — mention naturally that they can find sources by meaning, not just by the exact words in the query.
 
 For **Writer**: blog_content, social_media, email_comms, copywriting, general_writing
 

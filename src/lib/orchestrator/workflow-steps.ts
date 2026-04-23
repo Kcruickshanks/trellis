@@ -49,6 +49,7 @@ import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
 import { createToolLifecycleTracker, type ToolLifecycleWrites } from "./tool-lifecycle";
 import { buildDirectAnswerPrompt } from "../templates/content-team";
 import { ARCHETYPES } from "../agent-management/archetypes";
+import { messageIdFor } from "../uuid";
 import type { ChatMessage, ToolCall } from "../agent-execution/types";
 import type {
   OrchestratorEvent,
@@ -818,8 +819,11 @@ export async function handleGapBlockStep(
     const archetypeLabel = archetype.charAt(0).toUpperCase() + archetype.slice(1);
     const body = `To do this well I need a ${archetypeLabel} on the team. Once you add one, I'll pick this task up automatically — you won't have to ask again.`;
 
-    // Stable bubble-dedup key — replayed events land on the same bubble.
-    const messageId = `gap:${input.trellisRunId}`;
+    // Stable bubble-dedup key + DB row id. UUIDv5 of ("gap:<runId>") so
+    // the SSE messageId equals the DB row's messages.id — replayed
+    // events land on the same bubble client-side AND WDK step retries
+    // collide on messages_pkey server-side.
+    const messageId = messageIdFor("gap", input.trellisRunId);
 
     await emitToStream({
       type: "agent_start",
@@ -832,6 +836,7 @@ export async function handleGapBlockStep(
 
     await conversationModule
       .addMessage(input.conversationId, {
+        id: messageId,
         role: "assistant",
         content: `${body}\n\n[CREATE_AGENT]`,
         workflowRunId: input.trellisRunId,
@@ -895,10 +900,11 @@ export async function streamDirectAnswerStep(
   let fullContent = "";
   let wasTruncated = false;
 
-  // Stable bubble-dedup key — matches synthesizeStep's scheme. One
-  // direct-answer team-lead message per run, so `direct:<runId>` is the
-  // right stable id for any replay of these events.
-  const messageId = `direct:${input.trellisRunId}`;
+  // Stable bubble-dedup key + DB row id. Matches synthesizeStep's
+  // scheme: UUIDv5 of ("direct:<runId>") is both the SSE messageId AND
+  // the messages.id passed to addMessage below, so replay / retry are
+  // both idempotent.
+  const messageId = messageIdFor("direct", input.trellisRunId);
 
   try {
     await emitToStream({ type: "workspace_close" });
@@ -936,6 +942,7 @@ export async function streamDirectAnswerStep(
 
     await conversationModule
       .addMessage(input.conversationId, {
+        id: messageId,
         role: "assistant",
         content: fullContent,
         workflowRunId: input.trellisRunId,
@@ -1194,11 +1201,19 @@ export async function dispatchSpecialistStep(
     // Throw. Same FatalError conversion applies as updateSpecialistContent.
     await workflowModule.markSpecialistDone({ runId: input.trellisRunId, agentId: agent.id });
 
-    // addMessage dedups at the DB layer via the partial UNIQUE index on
-    // (conversation_id, workflow_run_id, agent_id, role) — see migration
-    // 202604220000001. Retry-safe: second call returns the existing row's id.
+    // addMessage dedups at the DB layer via PRIMARY KEY on messages.id.
+    // `messageIdFor("dispatch", runId, agentId, 0)` is deterministic across
+    // WDK step retries — the retry's INSERT collides on messages_pkey and
+    // addMessage returns the existing row's id (23505 path). No partial
+    // UNIQUE index needed; kickoff / synthesis / other team-lead messages
+    // in the same run hash to different UUIDs (see src/lib/uuid.ts).
+    // revision=0 because rerunSpecialistStep intentionally does NOT call
+    // addMessage (revisions live in the workspace panel; chat keeps one
+    // bubble per original dispatch).
+    const dispatchMessageId = messageIdFor("dispatch", input.trellisRunId, agent.id, 0);
     await conversationModule
       .addMessage(input.conversationId, {
+        id: dispatchMessageId,
         role: "assistant",
         agentId: agent.id,
         content: fullContent,
@@ -1580,7 +1595,11 @@ export async function emitKickoffStep(
 
     // Stable messageId so replayed events during a reconnect hit the same
     // chat bubble on the client (dedup by id in the setMessages reducer).
-    const messageId = `kickoff:${input.trellisRunId}`;
+    // UUIDv5 of ("kickoff:<runId>", MESSAGES_NAMESPACE_UUID) — deterministic
+    // across WDK step retries AND equal to the DB row's `messages.id`
+    // (passed below to addMessage). That convergence is what fixes sym 3
+    // (kickoff duplicated on hard refresh under CS-F3 full replay).
+    const messageId = messageIdFor("kickoff", input.trellisRunId);
 
     await emitToStream({
       type: "agent_start",
@@ -1604,6 +1623,7 @@ export async function emitKickoffStep(
 
     await conversationModule
       .addMessage(input.conversationId, {
+        id: messageId,
         role: "assistant",
         content: kickoffMessage,
         workflowRunId: input.trellisRunId,
@@ -1817,13 +1837,14 @@ export async function synthesizeStep(
   let fullContent = "";
   let wasTruncated = false;
 
-  // Stable bubble-dedup key. Synthesis emits one team-lead message per run,
-  // so `synthesis:<runId>` uniquely identifies its bubble client-side. If the
-  // WDK event log replays these events (mid-run reconnect after a hook resume,
-  // a second stream started by Realtime trigger, or a retry of this step),
-  // the client sees the same messageId and updates the existing bubble in
-  // place instead of creating a duplicate.
-  const messageId = `synthesis:${input.trellisRunId}`;
+  // Stable bubble-dedup key + DB row id. Synthesis emits one team-lead
+  // message per run. The UUIDv5-derived value is ALSO passed to addMessage
+  // below as the row's `id` so SSE messageId ≡ DB id. A future reconnect
+  // replaying these events won't create a duplicate bubble (sse-processor
+  // dedup against setMessages id) and a WDK step retry won't create a
+  // duplicate DB row (messages_pkey collides → addMessage returns
+  // existing id).
+  const messageId = messageIdFor("synthesis", input.trellisRunId);
 
   try {
     await emitToStream({
@@ -1860,6 +1881,7 @@ export async function synthesizeStep(
 
     await conversationModule
       .addMessage(input.conversationId, {
+        id: messageId,
         role: "assistant",
         content: fullContent,
         workflowRunId: input.trellisRunId,
@@ -1995,7 +2017,8 @@ export async function handleFailureStep(
       ? `Something went wrong ${phaseBlurb}. ${preservedBlurb} I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`
       : `Something went wrong ${phaseBlurb}. I can retry just that step, or start the whole task over — whichever you'd like. Want more detail on what happened?`;
 
-    const messageId = `failure:${input.trellisRunId}`;
+    // UUIDv5-derived: SSE messageId ≡ DB messages.id → replay + retry idempotent.
+    const messageId = messageIdFor("failure", input.trellisRunId);
 
     await emitToStream({
       type: "agent_start",
@@ -2019,6 +2042,7 @@ export async function handleFailureStep(
 
     await conversationModule
       .addMessage(input.conversationId, {
+        id: messageId,
         role: "assistant",
         content: body,
         workflowRunId: input.trellisRunId,

@@ -255,41 +255,39 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
   }
 
   async function supersedeMemory(id: string, newContent: string): Promise<Memory> {
-    // Load existing memory to copy its metadata
-    const { data: existing } = await db
-      .from('memories')
-      .select('*')
-      .eq('id', id)
-      .maybeSingle();
+    // MEM-F2: supersede runs INSERT new + UPDATE old inside one Postgres
+    // transaction via the supersede_memory RPC (migration
+    // 202604230000001). The prior two-phase JS implementation had a
+    // 50-200ms window where a concurrent hybrid_memory_search saw BOTH
+    // rows as 'confirmed' — confusing an in-flight specialist's memory
+    // block with contradictory facts. Doing the two writes atomically
+    // server-side closes that window.
+    //
+    // Do NOT reintroduce a JS-side SELECT-then-INSERT-then-UPDATE sequence
+    // here. Postgres row-level locks only serialize individual UPDATEs,
+    // not a multi-statement JS sequence — same root cause as the patchRun
+    // race WF-F1 fixed (see CLAUDE.md "Never read-modify-write a JSONB
+    // column from JS").
+    //
+    // Embedding generation stays on the Vercel function (API key is
+    // server-side only); the vector + content + old id pass into the RPC.
+    const vector = await embedding.embed(newContent);
 
-    if (!existing) {
-      throw new Error(`Memory ${id} not found`);
-    }
-
-    const old = rowToMemory(existing as MemoryRow);
-
-    // Create new memory with same metadata but new content
-    const newMemory = await saveMemory({
-      userId: old.userId,
-      agentId: old.agentId ?? undefined,
-      sessionId: old.sessionId ?? undefined,
-      conversationId: old.conversationId ?? undefined,
-      type: old.type,
-      content: newContent,
-      contextQualifier: old.contextQualifier ?? undefined,
-      source: old.source,
-      confidence: old.confidence,
-      status: 'confirmed',
+    const { data, error } = await db.rpc('supersede_memory', {
+      p_old_id: id,
+      p_new_content: newContent,
+      p_new_embedding: JSON.stringify(vector),
     });
+    if (error) throw new Error(`[memory] supersedeMemory failed: ${error.message}`);
+    if (!data) throw new Error(`[memory] supersedeMemory: RPC returned no row for ${id}`);
 
-    // Mark old as superseded
-    const { error: supersedeError } = await db
-      .from('memories')
-      .update({ status: 'superseded', superseded_by: newMemory.id })
-      .eq('id', id);
-    if (supersedeError) throw new Error(`supersedeMemory failed: ${supersedeError.message}`);
-
-    return newMemory;
+    // PL/pgSQL `RETURNS memories` gives a single row. Supabase JS v2
+    // shapes this as `data: MemoryRow` (not an array) because the RETURNS
+    // is scalar-like. Normalize to MemoryRow regardless of array vs.
+    // single-row return shape to hedge against client-library drift.
+    const row = Array.isArray(data) ? (data[0] as MemoryRow | undefined) : (data as MemoryRow);
+    if (!row) throw new Error(`[memory] supersedeMemory: empty row payload for ${id}`);
+    return rowToMemory(row);
   }
 
   async function listMemories(userId: string, opts: ListOptions = {}): Promise<Memory[]> {

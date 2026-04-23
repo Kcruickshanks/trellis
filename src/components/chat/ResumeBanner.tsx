@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 
 /**
@@ -27,20 +27,28 @@ interface ResumeBannerProps {
 
 export function ResumeBanner({ runId, onResume, onCancel }: ResumeBannerProps) {
   const [secondsLeft, setSecondsLeft] = useState(COUNTDOWN_SECONDS);
+  // CS-F2: React's setState updaters MUST be pure — firing `onResume` inside
+  // the functional updater violates the contract and under strict-mode /
+  // concurrent rendering double-invoke, the side effect can fire twice.
+  // Split into: (1) a tick effect that updates state only, (2) a side-effect
+  // effect that reacts to the state transition. `firedRef` is a belt-and-
+  // suspenders guard against React 19+ concurrent re-runs of the same
+  // effect body delivering the side effect more than once.
+  const firedRef = useRef(false);
 
   useEffect(() => {
     const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          onResume(runId);
-          return 0;
-        }
-        return prev - 1;
-      });
+      setSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
     return () => clearInterval(timer);
-  }, [runId, onResume]);
+  }, []);
+
+  useEffect(() => {
+    if (secondsLeft === 0 && !firedRef.current) {
+      firedRef.current = true;
+      onResume(runId);
+    }
+  }, [secondsLeft, onResume, runId]);
 
   return (
     <AnimatePresence>

@@ -35,6 +35,11 @@ export function CheckpointBar() {
   useEffect(() => {
     isSendingRef.current = isSending;
   }, [isSending]);
+  // CS-F2: guard against React's strict-mode / concurrent-rendering running
+  // the side-effect effect body more than once for the same `secondsLeft === 0`
+  // transition. Reset whenever a new checkpoint arrives so the auto-continue
+  // can fire once per checkpoint.
+  const firedRef = useRef(false);
 
   // Reset state when checkpoint changes
   useEffect(() => {
@@ -43,6 +48,7 @@ export function CheckpointBar() {
       setFeedback("");
       setSecondsLeft(COUNTDOWN_SECONDS);
       setIsSending(false);
+      firedRef.current = false;
     }
   }, [checkpoint?.agentId, checkpoint?.stepIndex]);
 
@@ -104,32 +110,38 @@ export function CheckpointBar() {
     [checkpoint, clearCheckpoint],
   );
 
-  // Countdown timer. Uses the ref above so the interval callback sees live
-  // `isSending` / `handleDecision` values instead of stale-closure copies.
+  // CS-F2: countdown effect is now TWO effects so the setState updater stays
+  // pure (React contract: updaters MUST NOT have side effects). Effect 1
+  // ticks the counter; Effect 2 fires the auto-continue when the counter
+  // reaches zero. `firedRef` + `isSendingRef` guard against double-fire.
+
+  // Effect 1: pure tick.
   useEffect(() => {
     if (!checkpoint) return;
     const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          countdownIntervalRef.current = null;
-          // Auto-continue on expiration — but only if the user hasn't already
-          // submitted something (in which case isSendingRef is true and the
-          // handleDecision early-return will bail).
-          if (!isSendingRef.current) {
-            handleDecision("continue");
-          }
-          return 0;
-        }
-        return prev - 1;
-      });
+      setSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
     countdownIntervalRef.current = timer;
     return () => {
       clearInterval(timer);
       countdownIntervalRef.current = null;
     };
-  }, [checkpoint?.agentId, checkpoint?.stepIndex, handleDecision]);
+  }, [checkpoint?.agentId, checkpoint?.stepIndex]);
+
+  // Effect 2: side effect on hit-zero. Fires handleDecision once per
+  // checkpoint when the countdown hits zero and the user hasn't submitted.
+  useEffect(() => {
+    if (!checkpoint) return;
+    if (secondsLeft !== 0) return;
+    if (firedRef.current || isSendingRef.current) return;
+    firedRef.current = true;
+    // Stop the ticking — we've hit zero and are firing the decision now.
+    if (countdownIntervalRef.current) {
+      clearInterval(countdownIntervalRef.current);
+      countdownIntervalRef.current = null;
+    }
+    handleDecision("continue");
+  }, [secondsLeft, checkpoint, handleDecision]);
 
   // Focus textarea when revise mode opens
   useEffect(() => {

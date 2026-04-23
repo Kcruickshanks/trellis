@@ -56,6 +56,21 @@ export interface SseProcessorDeps {
    * defensive).
    */
   onTerminal?: () => void;
+  /**
+   * SSE-F2 (sym 2): set to true by the checkpoint-resolve reconnect in
+   * ChatPanel to make a replayed `checkpoint` event a true no-op. The
+   * checkpoint-resolve useEffect opens its reconnect at cursor+1 which
+   * can land on the old checkpoint event's wdkIdx (the cursor was saved
+   * at or just before that event). Without this flag, the replayed
+   * event would call `fireTerminal()` (closing the outer reconnect
+   * loop) AND `setCheckpoint(...)` (re-showing the shelf the user JUST
+   * resolved) — that's the "flicker, need 2 clicks" symptom. Default
+   * false preserves the terminal + set-state behavior for every other
+   * reconnect context (initial stream, mount-reconnect, Realtime-held
+   * trigger) where a `checkpoint` event genuinely represents "workflow
+   * is suspended, user decision pending."
+   */
+  skipCheckpointReplay?: boolean;
 }
 
 export interface SseProcessor {
@@ -623,15 +638,27 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           });
         }
       } else if (json.type === "checkpoint") {
-        fireTerminal();
-        usePanelStore.getState().setCheckpoint({
-          runId: json.runId as string,
-          agentId: json.agentId as string,
-          agentName: json.agentName as string,
-          phase: json.phase as "post_specialist" | "pre_review",
-          stepIndex: json.stepIndex as number,
-          totalSteps: json.totalSteps as number,
-        });
+        // SSE-F2: when the caller is the checkpoint-resolve reconnect
+        // (a reconnect opened because `checkpoint` just transitioned
+        // from non-null to null — i.e., the user already resolved it),
+        // a replayed `checkpoint` event at the old cursor position is
+        // stale history. Skip both fireTerminal and setCheckpoint so
+        // the outer reconnect loop keeps going to the next event
+        // (`checkpoint_resolved` + whatever comes after). Any other
+        // reconnect context treats `checkpoint` as genuinely terminal.
+        if (deps.skipCheckpointReplay) {
+          // no-op: stream continues, outer chain-reconnect fires on EOF.
+        } else {
+          fireTerminal();
+          usePanelStore.getState().setCheckpoint({
+            runId: json.runId as string,
+            agentId: json.agentId as string,
+            agentName: json.agentName as string,
+            phase: json.phase as "post_specialist" | "pre_review",
+            stepIndex: json.stepIndex as number,
+            totalSteps: json.totalSteps as number,
+          });
+        }
       } else if (json.type === "checkpoint_resolved") {
         usePanelStore.getState().clearCheckpoint();
       } else if (json.type === "done") {

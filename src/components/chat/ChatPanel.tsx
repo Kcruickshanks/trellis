@@ -126,7 +126,15 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     (
       runId: string,
       startIndex: number,
-      opts: { waitingMessage?: string; label?: string } = {},
+      opts: {
+        waitingMessage?: string;
+        label?: string;
+        /** SSE-F2: pass true for the checkpoint-resolve reconnect so a
+         *  replayed stale `checkpoint` event at cursor+1 becomes a no-op
+         *  (doesn't fireTerminal, doesn't re-set the shelf). See
+         *  sse-processor.ts. */
+        skipCheckpointReplay?: boolean;
+      } = {},
     ): (() => void) => {
       let cancelled = false;
       // 2026-04-22 fix: dedicated AbortController per reconnect. Without
@@ -193,6 +201,9 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               // the ground-truth terminal event and clears isLoading
               // immediately.
               onTerminal: () => setIsLoading(false),
+              // SSE-F2: threaded from the caller. Only the checkpoint-
+              // resolve useEffect sets this to true.
+              skipCheckpointReplay: opts.skipCheckpointReplay,
             });
 
             const res = await fetch(
@@ -390,7 +401,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     (
       runId: string,
       startIndex: number,
-      opts: { waitingMessage?: string; label?: string } = {},
+      opts: {
+        waitingMessage?: string;
+        label?: string;
+        skipCheckpointReplay?: boolean;
+      } = {},
     ): (() => void) => {
       activeChainReconnectCleanupRef.current?.();
       const cleanup = openReconnectStream(runId, startIndex, opts);
@@ -1207,6 +1222,15 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     return startTrackedReconnect(runId, startIndex, {
       waitingMessage: "Continuing...",
       label: "reconnect",
+      // SSE-F2: this reconnect fires BECAUSE the user resolved the
+      // checkpoint (non-null → null transition above). If the cursor
+      // landed at or before the checkpoint event's wdkIdx, the server's
+      // replay will deliver that stale event first. Without this flag
+      // the sse-processor would treat it as terminal + re-set the shelf
+      // — the "flicker + 2 clicks" symptom. With the flag, the replay
+      // becomes a no-op and the outer chain-reconnect pulls
+      // `checkpoint_resolved` + the synthesis stream next.
+      skipCheckpointReplay: true,
     });
   }, [checkpoint, conversationId, startTrackedReconnect]);
 

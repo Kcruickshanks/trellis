@@ -630,3 +630,181 @@ describe("sse-processor — Stage 3.5a stateless specialist routing", () => {
     expect(tab.lastAppliedWdkIdx).toBe(50);
   });
 });
+
+/**
+ * SSE-F1: the `task_status=running` event handler must only mutate the
+ * checkpoint state on genuine revision transitions (existing tab was
+ * 'done', now re-running). Pre-fix, clearCheckpoint fired unconditionally
+ * outside the revision guard — so a replayed task_status=running event
+ * from the original dispatch (under CS-F3's startIndex=0 mount-replay)
+ * would wipe any checkpoint set earlier in the same replay stream.
+ *
+ * These tests pin the three distinct cases: no existing tab, existing
+ * already-running tab (non-revision replay), and existing done tab
+ * (genuine revision).
+ */
+describe("sse-processor — SSE-F1 task_status=running checkpoint semantics", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("does NOT clear checkpoint when task_status=running replays for an already-running specialist (CS-F3 scenario)", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Seed panel state that mirrors mid-stream refresh under CS-F3:
+    // checkpoint already set (by a replayed checkpoint event earlier in
+    // the stream) + specialist tab already running.
+    usePanelStore.setState({
+      specialistTabs: [
+        {
+          runId: "run-test",
+          agentId: "agent-a",
+          agentName: "Alice",
+          role: "Writer",
+          content: "partial content so far",
+          status: "running",
+          toolActivities: [],
+          sourceUrls: [],
+          lastAppliedWdkIdx: 5,
+        },
+      ],
+      taskStatuses: { "agent-a": "running" },
+      checkpoint: {
+        runId: "run-test",
+        agentId: "agent-a",
+        agentName: "Alice",
+        phase: "post_specialist",
+        stepIndex: 1,
+        totalSteps: 2,
+      },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: "agent-a",
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    // Replay a task_status=running event (as would happen during CS-F3
+    // full-replay from startIndex=0).
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-a",
+      agentName: "Alice",
+      status: "running",
+      runId: "run-test",
+      _wdkIdx: 3,
+    });
+
+    // Checkpoint must still be set. Pre-fix, line 588's unconditional
+    // clearCheckpoint would have set this to null and the shelf would
+    // disappear under the user — sym 1.
+    expect(usePanelStore.getState().checkpoint).not.toBeNull();
+    expect(usePanelStore.getState().checkpoint?.agentId).toBe("agent-a");
+    // Tab content must NOT have been reset (the existing content guard).
+    expect(usePanelStore.getState().specialistTabs[0].content).toBe("partial content so far");
+  });
+
+  it("DOES clear checkpoint when task_status=running arrives for a tab previously marked 'done' (genuine revision)", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Revision scenario: a specialist finished ('done'), a checkpoint was
+    // set, the user clicked Revise, the team lead redispatches — the
+    // incoming task_status=running legitimately clears the pending
+    // decision AND resets the tab for fresh content.
+    usePanelStore.setState({
+      specialistTabs: [
+        {
+          runId: "run-test",
+          agentId: "agent-a",
+          agentName: "Alice",
+          role: "Writer",
+          content: "completed prior output",
+          status: "done",
+          toolActivities: [],
+          sourceUrls: [],
+          lastAppliedWdkIdx: 100,
+        },
+      ],
+      taskStatuses: { "agent-a": "done" },
+      checkpoint: {
+        runId: "run-test",
+        agentId: "agent-a",
+        agentName: "Alice",
+        phase: "post_specialist",
+        stepIndex: 1,
+        totalSteps: 2,
+      },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: "agent-a",
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-a",
+      agentName: "Alice",
+      status: "running",
+      runId: "run-test",
+      _wdkIdx: 101,
+    });
+
+    // Revision path: checkpoint legitimately cleared + tab reset for
+    // fresh content.
+    expect(usePanelStore.getState().checkpoint).toBeNull();
+    expect(usePanelStore.getState().specialistTabs[0].content).toBe("");
+    expect(usePanelStore.getState().specialistTabs[0].status).toBe("running");
+  });
+
+  it("does NOT clear checkpoint when task_status=running arrives for a specialist with no existing tab (first dispatch)", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // First-dispatch scenario: no tab exists yet for agent-b. A replay
+    // that hits task_status=running before agent_start should not touch
+    // the checkpoint — this is not a revision, there's nothing to reset.
+    usePanelStore.setState({
+      specialistTabs: [],
+      taskStatuses: {},
+      checkpoint: {
+        runId: "run-test",
+        agentId: "agent-a",
+        agentName: "Alice",
+        phase: "post_specialist",
+        stepIndex: 1,
+        totalSteps: 2,
+      },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-b",
+      agentName: "Bob",
+      status: "running",
+      runId: "run-test",
+      _wdkIdx: 2,
+    });
+
+    expect(usePanelStore.getState().checkpoint).not.toBeNull();
+  });
+});

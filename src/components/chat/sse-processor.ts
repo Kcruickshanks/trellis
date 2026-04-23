@@ -575,17 +575,33 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           const existing = tabs.find(
             (t) => t.runId === currentRunId && t.agentId === statusAgentId,
           );
-          // Reset ONLY on a genuine revision transition: the tab already
-          // exists AND is currently 'done'. Reset on an already-running tab
-          // would wipe content hydrated from the DB on page refresh — the
-          // replayed task_status=running event from the original dispatch
-          // (not a revision) should be a no-op since the tab is already
-          // running. This bug left workspace tabs stuck on the empty
-          // "Working..." placeholder after a soft-refresh mid-stream.
+          // Revision-only side effects: the tab already exists AND is
+          // currently 'done'. Two state mutations belong inside this
+          // guard — resetting tab content AND clearing the checkpoint —
+          // both are only correct on a genuine revision transition:
+          //
+          //   1. resetSpecialistTabForRevision: on an already-running tab
+          //      this would wipe content hydrated from the DB on refresh.
+          //      The replayed task_status=running event from the original
+          //      dispatch (not a revision) must be a no-op since the tab
+          //      is already running. Bug pre-fix: workspace tabs stuck on
+          //      the empty "Working..." placeholder after soft-refresh.
+          //
+          //   2. clearCheckpoint: a revision dispatch legitimately clears
+          //      any pending checkpoint (the specialist is starting fresh
+          //      work, any prior decision shelf is stale). But a REPLAYED
+          //      task_status=running from the original dispatch must NOT
+          //      clear the checkpoint — the checkpoint event that set
+          //      the shelf may have been delivered earlier in the same
+          //      replay stream. Bug pre-fix (SSE-F1): this call was
+          //      OUTSIDE the guard at line 588; under CS-F3's replay-
+          //      from-0, every task_status=running event (many of them
+          //      early in the event log, before the checkpoint event)
+          //      wiped the checkpoint, so the shelf never stabilized.
           if (existing && existing.status === "done") {
             usePanelStore.getState().resetSpecialistTabForRevision(currentRunId, statusAgentId);
+            usePanelStore.getState().clearCheckpoint();
           }
-          usePanelStore.getState().clearCheckpoint();
         }
       } else if (json.type === "source_url") {
         const targetId = (json.agentId as string | undefined) ?? currentSpecialistAgentId;

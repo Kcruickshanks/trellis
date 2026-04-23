@@ -642,18 +642,27 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               !latestRun.checkpoint &&
               latestRun.wdkRunId
             ) {
-              // Stage 3.5a-3: prefer the sessionStorage cursor over a full
-              // replay from index 0 — survives hard refresh within the tab
-              // and skips past the events we already processed before the
-              // refresh. Full replay is still safe (processor dedups) but
-              // wastes bandwidth.
-              const restored = restoreWdkCursor(
-                latestRun.id,
-                lastWdkIdxByRunRef.current,
-              );
-              const resumeIdx = restored !== undefined ? restored + 1 : 0;
+              // CS-F3: mount-reconnect ALWAYS replays from startIndex=0.
+              //
+              // Why not use the sessionStorage cursor here (like the other
+              // three reconnect triggers do)? Because the DB doesn't persist
+              // mid-stream specialist content — `updateSpecialistContent` is
+              // called only at end-of-stream (workflow-steps.ts ~L1137). So
+              // on mount-hydrate the tab has `content: ""` + cursor=N, and
+              // resuming at N+1 would skip deltas 1..N forever (they're
+              // neither in the DB nor in the cursor-resume replay). Full
+              // replay from 0 rebuilds the tab correctly; wdkIdx dedup in
+              // panel-store.appendSpecialistText prevents double-applying
+              // any events the processor already flushed pre-refresh
+              // (harmless on a fresh processor with cursor=0).
+              //
+              // Other reconnect triggers (handleSend continuity, Realtime,
+              // checkpoint-resolve) keep cursor-based resume because they
+              // fire mid-stream, when the tab's lastAppliedWdkIdx is live.
+              // Only the mount path has the DB-lag asymmetry.
+              const resumeIdx = 0;
               console.log(
-                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream startIndex=${resumeIdx}`,
+                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream startIndex=${resumeIdx} (CS-F3 full replay)`,
               );
               reconnectCleanup = startTrackedReconnect(
                 latestRun.id,

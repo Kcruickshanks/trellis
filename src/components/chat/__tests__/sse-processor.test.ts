@@ -588,4 +588,45 @@ describe("sse-processor — Stage 3.5a stateless specialist routing", () => {
     expect(tabAfter.content).toBe("Legacy content");
     expect(tabAfter.status).toBe("done");
   });
+
+  // CS-F3: mount-reconnect of a running specialist MUST replay from
+  // startIndex=0 because the DB doesn't persist mid-stream content
+  // (updateSpecialistContent is called only at end-of-stream). This pins
+  // the contract that a full replay from 0 rebuilds the tab content
+  // correctly: starting with an empty tab + lastAppliedWdkIdx=0 (the
+  // mount-hydrate state), processing deltas 1..N must produce the
+  // concatenated content and lastAppliedWdkIdx=N.
+  it("CS-F3: full replay from startIndex=0 rebuilds a running specialist's empty tab", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Mount-hydrate state: tab exists from DB read but has empty content
+    // (DB reflects pre-stream state, status='running'). lastAppliedWdkIdx=0.
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "agent-maya",
+      agentName: "Maya",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    // Full replay from index 0 — 50 text deltas arrive in order.
+    const deltas: string[] = [];
+    for (let i = 1; i <= 50; i++) {
+      const delta = `d${i} `;
+      deltas.push(delta);
+      proc.processEvent({
+        type: "text",
+        content: delta,
+        runId: "run-test",
+        agentId: "agent-maya",
+        _wdkIdx: i,
+      });
+    }
+    // Cleanup flushes any buffered accumulated text to the tab.
+    proc.cleanupAtStreamEnd();
+
+    const tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe(deltas.join(""));
+    expect(tab.lastAppliedWdkIdx).toBe(50);
+  });
 });

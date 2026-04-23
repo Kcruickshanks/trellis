@@ -100,6 +100,96 @@ describe("sse-processor — getSawTerminal", () => {
   });
 });
 
+describe("sse-processor — CS-F1 terminal handler ordering", () => {
+  // CS-F1: onTerminal() must NOT run before sawTerminal flips. If the
+  // callback throws (parent setIsLoading in a bad state, etc.), sawTerminal
+  // must still be true afterward so openReconnectStream's `observedTerminal`
+  // gate doesn't get stuck false and leave the message input disabled.
+  //
+  // Order guarantee pinned: fireTerminal flips the sticky flag FIRST, then
+  // calls onTerminal inside try/catch. A throwing onTerminal is logged
+  // (console.warn), not rethrown — processor state stays consistent.
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("done: sawTerminal=true even when onTerminal throws", () => {
+    const onTerminal = vi.fn(() => {
+      throw new Error("setIsLoading blew up");
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({ type: "done" });
+
+    expect(proc.getSawTerminal()).toBe(true);
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "[sse-processor] onTerminal threw:",
+      "setIsLoading blew up",
+    );
+    warnSpy.mockRestore();
+  });
+
+  it("checkpoint: sawTerminal=true even when onTerminal throws", () => {
+    const onTerminal = vi.fn(() => {
+      throw new Error("parent mid-commit");
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({
+      type: "checkpoint",
+      runId: "run-test",
+      agentId: "a1",
+      agentName: "Maya",
+      phase: "post_specialist",
+      stepIndex: 1,
+      totalSteps: 2,
+      _wdkIdx: 5,
+    });
+
+    expect(proc.getSawTerminal()).toBe(true);
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("run_failed: sawTerminal=true even when onTerminal throws", () => {
+    const onTerminal = vi.fn(() => {
+      throw new Error("boom");
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({
+      type: "run_failed",
+      runId: "run-test",
+      step: "dispatchSpecialist[0]",
+      reason: "downstream threw",
+      _wdkIdx: 7,
+    });
+
+    expect(proc.getSawTerminal()).toBe(true);
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("onTerminal is fired exactly once even if a second terminal event arrives", () => {
+    const onTerminal = vi.fn();
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({ type: "done" });
+    // Rogue second sentinel (shouldn't happen in practice) — the sticky
+    // flag means onTerminal MUST NOT re-fire.
+    proc.processEvent({ type: "done" });
+
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(proc.getSawTerminal()).toBe(true);
+  });
+});
+
 describe("sse-processor — agent_start messageId dedup", () => {
   beforeEach(() => {
     vi.clearAllMocks();

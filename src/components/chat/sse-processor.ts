@@ -103,6 +103,25 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
   // within a single processor lifetime (each stream gets a fresh processor).
   let sawTerminal = false;
 
+  // CS-F1: flip the sticky flag BEFORE firing onTerminal, and wrap the
+  // callback in try/catch. If onTerminal throws (setIsLoading somehow in a
+  // bad state, upstream parent mid-throw), sawTerminal still flips — so
+  // openReconnectStream's `observedTerminal` gate doesn't get stuck false
+  // and leave the message input disabled forever.
+  const fireTerminal = () => {
+    const wasSticky = sawTerminal;
+    sawTerminal = true;
+    if (wasSticky) return;
+    try {
+      deps.onTerminal?.();
+    } catch (err) {
+      console.warn(
+        "[sse-processor] onTerminal threw:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  };
+
   const startFlushing = () => {
     if (flushTimer) return;
     flushTimer = setInterval(() => {
@@ -588,8 +607,7 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           });
         }
       } else if (json.type === "checkpoint") {
-        if (!sawTerminal) deps.onTerminal?.();
-        sawTerminal = true;
+        fireTerminal();
         usePanelStore.getState().setCheckpoint({
           runId: json.runId as string,
           agentId: json.agentId as string,
@@ -601,14 +619,12 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
       } else if (json.type === "checkpoint_resolved") {
         usePanelStore.getState().clearCheckpoint();
       } else if (json.type === "done") {
-        if (!sawTerminal) deps.onTerminal?.();
-        sawTerminal = true;
+        fireTerminal();
         if (currentRunId) {
           usePanelStore.getState().updateRunSummary(currentRunId, { status: "done" });
         }
       } else if (json.type === "run_failed") {
-        if (!sawTerminal) deps.onTerminal?.();
-        sawTerminal = true;
+        fireTerminal();
         const failureRunId = json.runId as string;
         const failureStep = json.step as string;
         const failureReason = json.reason as string;

@@ -215,15 +215,28 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               for (const event of events) {
                 const line = event.trim();
                 if (!line.startsWith("data: ")) continue;
+                // CS-F1: parse errors (malformed event) are expected and
+                // stay swallowed. processEvent throws are business-logic
+                // bugs — surface them with a warn so we don't mask a
+                // broken sse-processor under the same blanket catch.
+                let json: unknown;
                 try {
-                  const json = JSON.parse(line.slice(6));
+                  json = JSON.parse(line.slice(6));
+                } catch {
+                  continue; // malformed event, skip
+                }
+                try {
                   processor.processEvent(json);
                   const idx = processor.getLastWdkIdx();
                   if (idx !== undefined) {
                     saveWdkCursor(runId, idx, lastWdkIdxByRunRef.current);
                   }
-                } catch {
-                  // Non-fatal — skip malformed event, keep reading.
+                } catch (err) {
+                  console.warn(
+                    "[chat.reconnect] processEvent threw:",
+                    err instanceof Error ? err.message : err,
+                  );
+                  // Keep reading — one bad event shouldn't kill the stream.
                 }
               }
             }
@@ -886,7 +899,18 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               continue;
             }
 
-            processor.processEvent(json);
+            // CS-F1: processEvent throws are business-logic bugs. Surface
+            // them with a warn so they don't kill the whole stream via the
+            // outer catch, and don't silently hide under the JSON.parse
+            // blanket. Matches the reconnect-path shape above.
+            try {
+              processor.processEvent(json);
+            } catch (err) {
+              console.warn(
+                "[chat.post] processEvent threw:",
+                err instanceof Error ? err.message : err,
+              );
+            }
           }
         }
 

@@ -199,9 +199,37 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     // Sort by finalScore descending
     scored.sort((a, b) => b.finalScore - a.finalScore);
 
-    // Fire-and-forget: increment access counts
+    // Fire-and-forget: increment access counts. We don't await — this feeds
+    // ranking inputs (recency, access_count), not run correctness, so paying
+    // 50-100ms per search to make it synchronous isn't worth it. But we DO
+    // need the breadcrumb when it fails: silent drops let `access_count`
+    // stay stale on failure, silently degrading `computeFinalScore`'s
+    // importanceWeight. See modular-audit-findings.md § 2.2 MEM-F3.
+    //
+    // Supabase RPC surfaces failures TWO ways: (a) the awaited result has
+    // `.error` populated (RPC signature mismatch, constraint violation, etc.)
+    // — the builder does NOT reject in this case; (b) the underlying fetch
+    // rejects on network/transport error — this hits the onRejected handler.
+    // We need both onFulfilled-with-error-check AND onRejected to see the
+    // full failure surface.
     if (scored.length > 0) {
-      void db.rpc('increment_memory_access', { p_ids: scored.map((m) => m.id) });
+      db.rpc('increment_memory_access', { p_ids: scored.map((m) => m.id) })
+        .then(
+          (result) => {
+            const err = (result as { error?: { message?: string } } | null | undefined)?.error;
+            if (err) {
+              console.warn(
+                "[memory] increment_memory_access failed:",
+                err.message ?? err,
+              );
+            }
+          },
+          (err: unknown) =>
+            console.warn(
+              "[memory] increment_memory_access failed:",
+              err instanceof Error ? err.message : err,
+            ),
+        );
     }
 
     return scored;

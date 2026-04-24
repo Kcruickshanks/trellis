@@ -7,9 +7,9 @@
  * Rationale
  * ---------
  * Anthropic's stream doesn't yield a clean `server_tool_result` chunk
- * (the type exists in `agent-execution/types.ts` but the implementation
- * never emits it — confirmed during the 2026-04-21 workflow audit). So
- * tool completion is *inferred* from two deterministic signals:
+ * (confirmed during the 2026-04-21 workflow audit; the `StreamChunk` union
+ * variant was removed in Chunk 06 after two audit passes flagged it as
+ * dead). So tool completion is *inferred* from two deterministic signals:
  *   (a) a subsequent `server_tool_start` / `tool_call` implies the prior
  *       tool returned — we close the previous pending tool before opening
  *       the new one.

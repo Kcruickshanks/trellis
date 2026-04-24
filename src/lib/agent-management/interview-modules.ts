@@ -29,6 +29,26 @@ export const INTERVIEW_MODULES: Record<string, InterviewModule> = {
         'How current does the data need to be — last month, last quarter, last year?',
         'Do you need raw data or synthesized takeaways?',
       ],
+      consultant: [
+        'What kinds of sources do clients expect — peer-reviewed, industry reports, primary interviews?',
+        'Do you need a written literature review, a synthesized memo, or a slide deck with citations?',
+        'How current does the research need to be — this quarter, this year, or evergreen?',
+      ],
+      small_business_owner: [
+        "What's driving the research — a new product? a pricing decision? a vendor choice?",
+        "Do you want the agent to flag 'you should know this before deciding,' or just gather facts?",
+        'How detailed — quick overview you can skim, or the full picture?',
+      ],
+      executive: [
+        'Board-ready synthesis, market scans, or deep-dive analysis?',
+        'How much citation detail do you need — headline + source, or full footnotes?',
+        'When you ask for research, do you want a decision recommendation, or just the facts to draw your own?',
+      ],
+      creator: [
+        'Are you researching for a specific piece, ongoing topic coverage, or audience trends?',
+        'Do you need sources you can link to publicly, or is this for internal context?',
+        'How deep — just enough to draft, or comprehensive so you can speak authoritatively?',
+      ],
       general: [
         'What kinds of sources do you trust most?',
         'Do you prefer a broad survey or deep-dive analysis?',
@@ -58,6 +78,26 @@ export const INTERVIEW_MODULES: Record<string, InterviewModule> = {
         'Blog posts, email campaigns, or social content?',
         "What's your brand voice — formal, casual, edgy?",
         'Who is the primary audience — customers, internal team, investors?',
+      ],
+      consultant: [
+        'Client deliverables, proposals, or thought-leadership pieces?',
+        'Do clients expect a specific format or template?',
+        "Are you writing in your voice, the firm's, or the client's?",
+      ],
+      small_business_owner: [
+        'Website copy, email campaigns, social posts, or one-off announcements?',
+        'Do you have a brand voice guide, or should the agent infer from examples?',
+        "Who's reading — existing customers, prospects, or both?",
+      ],
+      executive: [
+        'Board memos, investor updates, internal announcements, or something else?',
+        'How concise — one-pager, one-paragraph, one-email?',
+        'Do you want polished final drafts or frameworks you can personalize?',
+      ],
+      creator: [
+        'Long-form posts, short-form content, or a mix?',
+        'What platforms are you writing for — each has different conventions?',
+        'Do you want the agent to match your voice or help you develop a new one?',
       ],
       general: [
         "Who's the primary audience for this writing?",
@@ -89,6 +129,26 @@ export const INTERVIEW_MODULES: Record<string, InterviewModule> = {
         'What tools do you use for data — Excel, Tableau, something else?',
         'Do you need charts and visuals or just the key insights?',
       ],
+      consultant: [
+        'Client data analysis, market sizing, or benchmarking studies?',
+        "How technical are clients' stakeholders — full regression output or story-driven charts?",
+        'Do you need the analysis + a recommendation, or just the findings?',
+      ],
+      small_business_owner: [
+        'Revenue/margin analysis, customer patterns, or operational metrics?',
+        'What tools are you using — spreadsheets, QuickBooks exports, POS data?',
+        "Do you want the agent to explain what's happening, or also what to do about it?",
+      ],
+      executive: [
+        'Board metrics, strategic KPIs, or deep-dive investigations?',
+        'How much methodology detail — executive-summary or full appendix?',
+        "Do you want 'here's what the numbers say' or 'here's my recommendation given the numbers'?",
+      ],
+      creator: [
+        'Audience analytics, content performance, or platform trends?',
+        'Which platforms matter most for your analysis?',
+        "Are you looking for 'what's working' or 'what to try next'?",
+      ],
       general: [
         'What kind of data are you working with most?',
         'How do you usually present findings — charts, reports, slide decks?',
@@ -118,6 +178,26 @@ export const INTERVIEW_MODULES: Record<string, InterviewModule> = {
         'Campaign planning, market entry, or competitive strategy?',
         'Who are the key stakeholders you need buy-in from?',
         "What's the biggest constraint on your plans — time, budget, people?",
+      ],
+      consultant: [
+        'Client roadmaps, competitive positioning, or internal firm strategy?',
+        'What frameworks do clients expect — SWOT, Jobs-to-be-Done, custom?',
+        'Are you presenting the strategy, or helping clients develop their own?',
+      ],
+      small_business_owner: [
+        'Growth planning, operations changes, or big-picture direction?',
+        "What's the time horizon — next quarter, next year, longer?",
+        'Do you want structured plans with milestones, or more conversational strategy?',
+      ],
+      executive: [
+        'Annual planning, quarterly OKRs, or one-off strategic decisions?',
+        "Who's the audience for the output — you, the leadership team, the board?",
+        'How much optionality do you want — one recommendation or a decision-tree?',
+      ],
+      creator: [
+        'Content strategy, platform strategy, or monetization planning?',
+        "What's your growth or revenue goal driving this?",
+        'Are you making big pivots or optimizing what already works?',
       ],
       general: [
         'What kind of strategic decisions do you face most?',
@@ -149,6 +229,26 @@ export const INTERVIEW_MODULES: Record<string, InterviewModule> = {
         'What platforms do you work with — HubSpot, Salesforce, Google Analytics?',
         'How technical are you — do you want detailed explanations or just working solutions?',
       ],
+      consultant: [
+        'Client technical work, internal firm automation, or a mix?',
+        'What systems do clients typically have — spreadsheets, CRMs, databases, custom apps?',
+        'Do you want fully-built tools or guides so clients can configure themselves?',
+      ],
+      small_business_owner: [
+        'Website setup, automation between apps, data cleanup, or something else?',
+        'What platforms do you use today — what would you want the agent to connect?',
+        'How hands-on do you want to be — prefer click-through guides or turnkey setups?',
+      ],
+      executive: [
+        'Strategic technical initiatives, vendor evaluations, or personal workflow automation?',
+        'How technical is your team — do deliverables need to be executive-friendly or engineer-friendly?',
+        'Are you scoping projects or assessing proposed architectures?',
+      ],
+      creator: [
+        'Content automation, analytics pipelines, or publishing workflow tools?',
+        'What platforms are in your stack — do they have APIs or are they all UI-only?',
+        'Do you want the agent to build it, or teach you to build it?',
+      ],
       general: [
         'What technical tasks take up your time that you wish were automated?',
         'How comfortable are you with technical details — do you want to see the code or just the results?',
@@ -178,6 +278,26 @@ export const INTERVIEW_MODULES: Record<string, InterviewModule> = {
         'Copy quality, brand compliance, or campaign performance?',
         "What's your checklist when you review marketing materials?",
         'Do you prefer suggestions or just flagging issues?',
+      ],
+      consultant: [
+        'Client deliverables, team-member work, or your own drafts?',
+        'Do you review for quality, factual accuracy, or client-voice alignment?',
+        'Are you doing quick sanity checks or thorough line-by-line review?',
+      ],
+      small_business_owner: [
+        'Contracts, marketing copy, vendor proposals, or something else?',
+        "What's your biggest concern — finding errors, checking fit, or final sign-off?",
+        "Do you want actionable 'fix this' or 'here's what's off' feedback?",
+      ],
+      executive: [
+        'Board materials, external communications, team outputs, or contracts?',
+        "What's 'done' look like — ready-to-send or good-enough-for-you-to-polish?",
+        'Do you want the review in-document or as a separate feedback list?',
+      ],
+      creator: [
+        'Content drafts, brand-voice checks, or platform-fit reviews?',
+        'What breaks the deal for you — tone, accuracy, format, something else?',
+        'Do you want the agent to edit in place or flag issues for you?',
       ],
       general: [
         'What kind of work do you usually need reviewed?',

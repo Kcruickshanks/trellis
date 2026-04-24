@@ -91,8 +91,10 @@ QUESTION STRATEGY EXAMPLES (adapt to domain, do not read these verbatim):
 - For a marketer: "Walk me through a typical content week — what takes the most time?"
 - For a consultant: "When you're prepping for a client engagement, where does most of the research come from?"
 - For a small business owner: "What's the one thing in your day-to-day that takes way too long or drives you crazy?"
-- For a researcher: "When you're starting a new literature review, what does your process look like?"
+- For a scientist / researcher: "When you're starting a new literature review, what does your process look like?"
 - For a creator: "Walk me through how a piece of content goes from idea to published — where do you get stuck?"
+- For an executive: "Walk me through your week — which meetings and decisions consume the most headspace?"
+- For someone whose role doesn't fit those buckets: "Talk to me about your work — what takes the most headspace in a given week?"
 
 The goal is to surface:
 - **Operating rhythms**: What their week looks like, what's routine vs. ad hoc

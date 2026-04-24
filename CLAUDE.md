@@ -122,7 +122,6 @@ A fusion of organic warmth, restrained elegance, and energetic trading card desi
 - Reviewer: Emerald `#3A8F6B`
 - Planner/Strategist: Slate blue `#5B7FA5`
 - Engineer: Amber gold `#CC8E35`
-- Custom: Forest green `#1B4332`
 
 ### Typography
 - Display: **Fraunces** (warm serif, variable weight — headings, agent names, hero text)

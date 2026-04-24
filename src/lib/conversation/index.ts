@@ -81,11 +81,21 @@ export function createConversationModule(db: Database): ConversationModule {
   }
 
   async function getMessages(conversationId: string): Promise<StoredMessage[]> {
+    // CV-F2: secondary sort on `id` breaks ties when two messages share
+    // identical microsecond-resolution `created_at`. Postgres `timestamp
+    // with time zone` has microsecond resolution; under fast code paths
+    // (WDK kickoff + first specialist insert in the same tick, or
+    // Stage 3.5 parallel dispatch adding multiple specialist messages
+    // concurrently) two rows CAN collide. Pre-fix, their order flipped
+    // between page loads. UUID secondary sort isn't semantically
+    // meaningful but IS stable across reads — total, deterministic
+    // ordering is the contract the caller needs.
     const { data } = await db
       .from("messages")
       .select("id, conversation_id, agent_id, role, content, workflow_run_id, created_at")
       .eq("conversation_id", conversationId)
-      .order("created_at", { ascending: true });
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true });
 
     return (data ?? []).map((row) => ({
       id: row.id,

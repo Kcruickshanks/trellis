@@ -330,3 +330,46 @@ describe("addMessage — deterministic id (PK-collision retry)", () => {
     expect(inserts).toHaveLength(2);
   });
 });
+
+// CV-F2 (Chunk 06): getMessages must chain a secondary sort by `id` after
+// the primary sort by `created_at`. Postgres timestamp-with-timezone has
+// microsecond resolution; parallel dispatch (Stage 3.5) or WDK kickoff+
+// specialist inserts in the same tick CAN produce identical timestamps.
+// Pre-fix, their render order flipped between page loads. UUID secondary
+// sort is arbitrary but STABLE across reads — total deterministic
+// ordering is what the client side needs, not semantic ordering.
+describe("getMessages — CV-F2 deterministic ordering tie-breaker", () => {
+  it("chains .order('id' ascending) after .order('created_at' ascending) to disambiguate identical-timestamp rows", async () => {
+    const orderCalls: Array<{ col: string; opts: { ascending: boolean } }> = [];
+
+    const selectChain: Record<string, unknown> = {};
+    selectChain.eq = (_col: string, _val: string) => selectChain;
+    selectChain.order = (col: string, opts: { ascending: boolean }) => {
+      orderCalls.push({ col, opts });
+      return selectChain;
+    };
+    selectChain.then = (cb: (r: { data: unknown[] }) => void) =>
+      Promise.resolve({ data: [] }).then(cb);
+
+    const db = {
+      from: (table: string) => {
+        if (table !== "messages") {
+          throw new Error(`Unexpected table: ${table}`);
+        }
+        return { select: (_cols: string) => selectChain };
+      },
+    } as unknown as Database;
+
+    const mod = createConversationModule(db);
+    await mod.getMessages("conv-1");
+
+    // Order is load-bearing: created_at first (semantic), id second
+    // (stable tie-breaker). Both ascending — a descending id would
+    // still deterministically order but flip sibling messages into
+    // reverse-UUID order, which renders as nonsense.
+    expect(orderCalls).toEqual([
+      { col: "created_at", opts: { ascending: true } },
+      { col: "id", opts: { ascending: true } },
+    ]);
+  });
+});

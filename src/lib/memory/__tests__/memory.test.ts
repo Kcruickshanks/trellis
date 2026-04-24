@@ -287,13 +287,34 @@ describe("createMemoryModule", () => {
 
   describe("updateMemory", () => {
     it("updates content and calls embed() again", async () => {
-      const initial = [makeMemoryRow({ id: "m1" })];
+      const initial = [makeMemoryRow({ id: "m1", user_id: "user-1" })];
       const { db, memories } = createMockMemoryDb(initial);
       const embedding = createMockEmbedding();
       const mod = createMemoryModule(db, embedding);
-      await mod.updateMemory("m1", "updated content");
+      await mod.updateMemory("user-1", "m1", "updated content");
       expect(embedding.callCount).toBe(1);
       expect(memories[0].content).toBe("updated content");
+    });
+
+    // MEM-F4: scope-mismatch pin. Before the fix, the UPDATE filter was
+    // only `.eq('id', id)` — a caller with the wrong userId could overwrite
+    // another user's memory. After the fix the mock finds no row matching
+    // BOTH `id` AND `user_id`, returns null, and the module throws.
+    it("throws + leaves the row unchanged when the caller's userId does not own the memory", async () => {
+      const initial = [
+        makeMemoryRow({ id: "m1", user_id: "user-1", content: "original" }),
+      ];
+      const { db, memories } = createMockMemoryDb(initial);
+      const embedding = createMockEmbedding();
+      const mod = createMemoryModule(db, embedding);
+
+      await expect(
+        mod.updateMemory("user-2", "m1", "hacked content"),
+      ).rejects.toThrow(/Failed to update memory/);
+
+      // The original memory stayed intact.
+      expect(memories[0].content).toBe("original");
+      expect(memories[0].user_id).toBe("user-1");
     });
   });
 

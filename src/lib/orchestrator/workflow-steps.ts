@@ -1740,6 +1740,7 @@ export async function reviewOutputsStep(
         if (isAutoSave) {
           await emitToStream({
             type: "memory_saved",
+            memoryId: saved.id,
             content: extracted.content,
             memoryType: extracted.type,
           });

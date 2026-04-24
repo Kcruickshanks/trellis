@@ -58,6 +58,14 @@ const DEFAULT_MODEL = "claude-sonnet-4-20250514";
 const FALLBACK_MODEL = "claude-haiku-4-5-20251001";
 const DEFAULT_MAX_TOKENS = 8192;
 const MAX_TOOL_CONTINUATIONS = 10;
+// Cap on Anthropic `pause_turn` continuations inside `executeAgent`. Parity
+// with `streamAgent`'s `MAX_TOOL_CONTINUATIONS=10` — non-streaming callers
+// were previously unbounded and would ride the 300s Vercel function timeout
+// if Anthropic's server-tool pause state ever misbehaved. Throwing here
+// converts a silent hang into a loud FatalError that `decideRoute` / the
+// interview handler / `assembleTeamLeadDecision` can surface to the user.
+// See modular-audit-findings.md § 2.1 AE-F5.
+const MAX_PAUSE_TURN_CONTINUATIONS = 10;
 const STREAM_RETRY_BASE_MS = 2000;
 const MAX_STREAM_RETRIES = 2;
 
@@ -183,8 +191,18 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       }
     }
 
-    // Handle pause_turn continuation (server tools may pause the turn)
+    // Handle pause_turn continuation (server tools may pause the turn). Cap
+    // iteration count so a misbehaving pause_turn loop surfaces as a loud
+    // throw instead of hanging the caller until the 300s function timeout.
+    // See MAX_PAUSE_TURN_CONTINUATIONS comment above.
+    let pauseTurnCount = 0;
     while (response.stop_reason === "pause_turn") {
+      if (pauseTurnCount >= MAX_PAUSE_TURN_CONTINUATIONS) {
+        throw new Error(
+          `[agent-exec] executeAgent exceeded ${MAX_PAUSE_TURN_CONTINUATIONS} pause_turn continuations — possible pause-loop`,
+        );
+      }
+      pauseTurnCount++;
       currentMessages = [
         ...currentMessages,
         { role: "assistant" as const, content: response.content },
@@ -424,13 +442,28 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       // ── Extract source URLs from ALL content blocks, every turn ──────
       // Runs regardless of stop_reason — catches web_search, web_fetch,
       // and any future server tool that includes URLs in its response.
+      //
+      // AE-F4: turn-scoped dedup Set. Two extraction paths run on the same
+      // finalMessage — the structured pass (web_search_tool_result /
+      // web_fetch server_tool_use) and the fallback regex over stringified
+      // content. Pre-fix, URLs that appeared in BOTH paths (common — the
+      // structured block is itself part of the stringified content) were
+      // double-emitted as SSE events. The DB is shielded by the
+      // workflow_source_urls (output_id, url) UNIQUE + ignoreDuplicates,
+      // but every client receives duplicates on the wire. The Set is the
+      // coordination primitive — both paths check-then-add. Scoped tightly
+      // to this finalMessage block; does NOT span the later custom-tool
+      // extraction at the bottom of this function (different turn / data
+      // source). See modular-audit-findings.md § 2.1 AE-F4.
+      const yieldedUrls = new Set<string>();
       for (const block of finalMessage.content) {
         const b = block as unknown as Record<string, unknown>;
         // web_search structured results — have URLs with titles
         if (b.type === "web_search_tool_result" && Array.isArray(b.content)) {
           for (const result of b.content) {
             const r = result as Record<string, unknown>;
-            if (r.type === "web_search_result" && typeof r.url === "string") {
+            if (r.type === "web_search_result" && typeof r.url === "string" && !yieldedUrls.has(r.url)) {
+              yieldedUrls.add(r.url);
               yield { type: "source_url", url: r.url, title: typeof r.title === "string" ? r.title : undefined, toolName: "web_search" };
             }
           }
@@ -438,7 +471,8 @@ export function createAgentExecutionModule(): AgentExecutionModule {
         // web_fetch — the fetched URL is in the server_tool_use input
         if (b.type === "server_tool_use" && typeof b.name === "string" && b.name.startsWith("web_fetch")) {
           const input = b.input as Record<string, unknown> | undefined;
-          if (input && typeof input.url === "string") {
+          if (input && typeof input.url === "string" && !yieldedUrls.has(input.url)) {
+            yieldedUrls.add(input.url);
             yield { type: "source_url", url: input.url, title: undefined, toolName: "web_fetch" };
           }
         }
@@ -447,6 +481,8 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       {
         const contentStr = JSON.stringify(finalMessage.content);
         for (const source of extractSourceUrls(contentStr)) {
+          if (yieldedUrls.has(source.url)) continue;
+          yieldedUrls.add(source.url);
           yield { type: "source_url", url: source.url, title: source.title, toolName: "web_search" };
         }
       }

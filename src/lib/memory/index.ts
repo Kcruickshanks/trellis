@@ -309,10 +309,13 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     return (data ?? []).map(rowToMemory);
   }
 
-  async function updateMemory(id: string, content: string): Promise<Memory> {
-    // updateMemory has no live callers today (Sprint M will wire it). The
-    // signal-less call keeps the interface minimal; Sprint M can add a
-    // signal-bearing opts arg when the first real caller lands.
+  async function updateMemory(userId: string, id: string, content: string): Promise<Memory> {
+    // MEM-F4: user-id scope guard. Matches confirmMemory / dismissMemory /
+    // deleteMemory / pinMemory's `.eq('user_id', userId)` pattern so a
+    // future bug elsewhere that passes an id belonging to a different user
+    // can't overwrite that user's memory. No live callers today (Sprint M
+    // wires the first via reconciliation/consolidation); fixing before the
+    // first caller lands means the safe contract ships from day one.
     const vector = await embedding.embed(content);
 
     const { data, error } = await db
@@ -323,11 +326,14 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
         updated_at: new Date().toISOString(),
       })
       .eq('id', id)
+      .eq('user_id', userId)
       .select('*')
       .single();
 
     if (error || !data) {
-      throw new Error(`Failed to update memory: ${error?.message}`);
+      throw new Error(
+        `Failed to update memory: ${error?.message ?? 'no row matched — memory id may not belong to this user'}`,
+      );
     }
 
     return rowToMemory(data as MemoryRow);

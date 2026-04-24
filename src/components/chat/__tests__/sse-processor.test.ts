@@ -969,3 +969,243 @@ describe("sse-processor — SSE-F2 skipCheckpointReplay flag", () => {
     expect(proc.getSawTerminal()).toBe(false);
   });
 });
+
+describe("sse-processor — gap_suggestion replay idempotence", () => {
+  // Background: Kyle reported on 2026-04-24 that the "Create Strategist"
+  // gap-suggestion card rendered TWICE when the team lead identified a
+  // missing role. Captured in DoubleAskingForStrategistHAR.ha — two SSE
+  // streams (POST /api/chat at 22:43:55, GET /api/chat/stream?startIndex=0
+  // at 22:44:09) both delivered the same five WDK-indexed events. The
+  // bubble (agent_start/text/agent_done with stable UUIDv5 messageId from
+  // Chunk 05) deduped correctly; the gap_suggestion handler used `id:
+  // uuid()` per event so its local-state dedup couldn't match across
+  // replay → second card.
+  //
+  // Trigger of the second stream: `markAwaitingGap` writes status='awaiting_
+  // gap' to workflow_runs BEFORE the gap-step's SSE events flow through.
+  // Realtime fires immediately. `awaiting_gap` is NOT in TERMINAL_RUN_
+  // STATUSES (correctly — the reconnect is a real safety net for connection
+  // drops mid-step), so handleRealtimeStateChange opens a startIndex=0
+  // reconnect (cursor empty: handleSend only saves cursor in `finally`).
+  // Stream B replays all events. Bubble survives; gap_suggestion duplicates.
+  //
+  // Fix: derive a stable id from `pendingRunId` so replay maps to the same
+  // setMessages row. This is the same idempotence-under-replay invariant
+  // CS-F3 codified for specialist tabs and Chunk 05 codified for team-lead
+  // bubbles. Same pattern, different event family.
+  function runReducer<T>(
+    setMessages: (updater: (prev: T[]) => T[]) => void,
+    priorMessages: T[],
+  ): T[] {
+    const calls = (setMessages as unknown as { mock: { calls: Array<[(prev: T[]) => T[]]> } }).mock
+      .calls;
+    const lastUpdater = calls[calls.length - 1]?.[0];
+    if (typeof lastUpdater !== "function") {
+      throw new Error("setMessages was not called with a reducer function");
+    }
+    return lastUpdater(priorMessages);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("creates a card with id derived from pendingRunId on first delivery", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "gap_suggestion",
+      archetype: "strategist",
+      userTask: "plan q4 from these q3 numbers",
+      pendingRunId: "run-abc-def",
+      _wdkIdx: 3,
+    });
+
+    const next = runReducer<{ id: string; isGapSuggestion?: boolean; gapArchetype?: string }>(
+      setMessages,
+      [],
+    );
+    expect(next).toHaveLength(1);
+    expect(next[0].id).toBe("gap-suggestion:run-abc-def");
+    expect(next[0].isGapSuggestion).toBe(true);
+    expect(next[0].gapArchetype).toBe("strategist");
+  });
+
+  it("does NOT add a duplicate card when gap_suggestion replays with the same pendingRunId (the Kyle bug)", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    const existing = [
+      {
+        id: "gap-suggestion:run-abc-def",
+        role: "status" as const,
+        content: "plan q4 from these q3 numbers",
+        isGapSuggestion: true,
+        gapArchetype: "strategist",
+        pendingRunId: "run-abc-def",
+      },
+    ];
+
+    proc.processEvent({
+      type: "gap_suggestion",
+      archetype: "strategist",
+      userTask: "plan q4 from these q3 numbers",
+      pendingRunId: "run-abc-def",
+      _wdkIdx: 3,
+    });
+
+    const next = runReducer(setMessages, existing);
+    expect(next).toEqual(existing);
+    expect(next).toHaveLength(1);
+  });
+
+  it("falls back to (archetype + userTask) when pendingRunId is absent — informational gap suggestion", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "gap_suggestion",
+      archetype: "writer",
+      userTask: "draft the launch announcement",
+      // pendingRunId intentionally absent
+      _wdkIdx: 3,
+    });
+
+    const next = runReducer<{ id: string }>(setMessages, []);
+    expect(next).toHaveLength(1);
+    expect(next[0].id).toBe("gap-suggestion:writer:draft the launch announcement");
+  });
+
+  it("informational gap suggestion replays land on the same row (no pendingRunId case)", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    const existing = [
+      {
+        id: "gap-suggestion:writer:draft the launch announcement",
+        role: "status" as const,
+        content: "draft the launch announcement",
+        isGapSuggestion: true,
+        gapArchetype: "writer",
+      },
+    ];
+
+    proc.processEvent({
+      type: "gap_suggestion",
+      archetype: "writer",
+      userTask: "draft the launch announcement",
+      _wdkIdx: 3,
+    });
+
+    const next = runReducer(setMessages, existing);
+    expect(next).toEqual(existing);
+  });
+});
+
+describe("sse-processor — memory event replay idempotence", () => {
+  // Sibling sites of the gap_suggestion bug per feedback_broaden_fixes.md.
+  // memory_saved + memory_suggestion handlers also used `id: uuid()` blindly,
+  // so any replay duplicated the badge / suggestion row. Both now derive
+  // their id from the persisted memory row's UUID.
+  function runReducer<T>(
+    setMessages: (updater: (prev: T[]) => T[]) => void,
+    priorMessages: T[],
+  ): T[] {
+    const calls = (setMessages as unknown as { mock: { calls: Array<[(prev: T[]) => T[]]> } }).mock
+      .calls;
+    const lastUpdater = calls[calls.length - 1]?.[0];
+    if (typeof lastUpdater !== "function") {
+      throw new Error("setMessages was not called with a reducer function");
+    }
+    return lastUpdater(priorMessages);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("memory_saved: derives id from memoryId and dedups across replay", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "memory_saved",
+      memoryId: "mem-001",
+      memoryType: "lesson",
+      content: "Kyle prefers concise answers.",
+    });
+
+    const firstAdd = runReducer<{ id: string; isMemoryBadge?: boolean }>(setMessages, []);
+    expect(firstAdd).toHaveLength(1);
+    expect(firstAdd[0].id).toBe("memory-saved:mem-001");
+    expect(firstAdd[0].isMemoryBadge).toBe(true);
+
+    // Second delivery (replay) with the same memoryId → reducer returns prev.
+    proc.processEvent({
+      type: "memory_saved",
+      memoryId: "mem-001",
+      memoryType: "lesson",
+      content: "Kyle prefers concise answers.",
+    });
+
+    const replay = runReducer(setMessages, firstAdd);
+    expect(replay).toEqual(firstAdd);
+  });
+
+  it("memory_suggestion: derives id from memoryId and dedups across replay", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "memory_suggestion",
+      memoryId: "mem-002",
+      memoryType: "habit",
+      content: "User asks for revisions in batches.",
+    });
+
+    const firstAdd = runReducer<{ id: string; isMemorySuggestion?: boolean; memoryId?: string }>(
+      setMessages,
+      [],
+    );
+    expect(firstAdd).toHaveLength(1);
+    expect(firstAdd[0].id).toBe("memory-suggestion:mem-002");
+    expect(firstAdd[0].isMemorySuggestion).toBe(true);
+    expect(firstAdd[0].memoryId).toBe("mem-002");
+
+    proc.processEvent({
+      type: "memory_suggestion",
+      memoryId: "mem-002",
+      memoryType: "habit",
+      content: "User asks for revisions in batches.",
+    });
+
+    const replay = runReducer(setMessages, firstAdd);
+    expect(replay).toEqual(firstAdd);
+  });
+
+  it("memory_saved: distinct memoryIds produce distinct rows", () => {
+    const setMessages = vi.fn();
+    const proc = createSseProcessor(makeDeps({ setMessages }));
+
+    proc.processEvent({
+      type: "memory_saved",
+      memoryId: "mem-A",
+      memoryType: "lesson",
+      content: "First fact.",
+    });
+    const after1 = runReducer<{ id: string }>(setMessages, []);
+
+    proc.processEvent({
+      type: "memory_saved",
+      memoryId: "mem-B",
+      memoryType: "decision",
+      content: "Second fact.",
+    });
+    const after2 = runReducer(setMessages, after1);
+
+    expect(after2).toHaveLength(2);
+    expect(after2[0].id).toBe("memory-saved:mem-A");
+    expect(after2[1].id).toBe("memory-saved:mem-B");
+  });
+});

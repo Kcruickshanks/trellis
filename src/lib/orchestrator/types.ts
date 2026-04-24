@@ -173,7 +173,7 @@ export type OrchestratorEvent =
    * and (if no other runs are in history) closes the panel.
    */
   | { type: "workspace_close" }
-  | { type: "memory_saved"; content: string; memoryType: string }
+  | { type: "memory_saved"; memoryId: string; content: string; memoryType: string }
   | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string }
   /**
    * Stage 3.5a per-tool-call lifecycle: the WDK orchestrator emits a

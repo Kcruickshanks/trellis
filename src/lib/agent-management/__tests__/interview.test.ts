@@ -96,6 +96,28 @@ describe("interview meta-prompt", () => {
     expect(prompt).toContain("triggerPhrases");
     expect(prompt).toContain("contextRequirements");
   });
+
+  // INT-F1 (Chunk 06): "Creative" was a stale archetype reference in the
+  // task-family skip list. ARCHETYPES only defines the 6 canonical
+  // specialists + team_lead. Keeping the stale "Creative" name produced
+  // misclassification — Sonnet would try to honor the "skip for Creative"
+  // rule by classifying ambiguous Writer-creative-content requests as
+  // "Creative", then skip the task-family selection, then Writer dispatch
+  // would fall back to the default task family with silently degraded
+  // quality.
+  it("does NOT reference the non-existent 'Creative' archetype in task-family skip list (INT-F1)", async () => {
+    const { buildInterviewSystemPrompt } = await import("../interview-prompt");
+
+    const prompt = buildInterviewSystemPrompt({
+      teamLeadName: "Trellis",
+      existingAgents: [],
+      userContext: {},
+    });
+
+    // The skip-for-no-task-family rule must name only canonical archetypes.
+    expect(prompt).not.toContain(", and Creative");
+    expect(prompt).not.toContain("Skip for Engineer, Reviewer, and Creative");
+  });
 });
 
 describe("finalizeInterview — structured fields", () => {

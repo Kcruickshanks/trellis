@@ -481,10 +481,25 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       return;
     }
     if (scrollTimerRef.current) return;
-    scrollTimerRef.current = setTimeout(() => {
+    // CS-F4: keep a local ref to THIS effect invocation's timer so a
+    // cleanup triggered by deps change or unmount only cancels the timer
+    // this invocation scheduled. The `=== timer` guard prevents a late
+    // cleanup from wiping a newer timer set by a subsequent re-run of the
+    // effect. Pre-fix, no cleanup returned at all — unmount mid-stream
+    // fired a useless scrollToBottom after 200ms; today that's null-
+    // guarded and harmless, but drift risk is real if a future change
+    // adds setState to the timer body.
+    const timer = setTimeout(() => {
       scrollToBottom(true);
       scrollTimerRef.current = null;
     }, 200);
+    scrollTimerRef.current = timer;
+    return () => {
+      if (scrollTimerRef.current === timer) {
+        clearTimeout(timer);
+        scrollTimerRef.current = null;
+      }
+    };
   }, [messages, isLoading, scrollToBottom]);
 
   // Fire sendBeacon on tab close to mark session as completed

@@ -143,6 +143,211 @@ describe("assembleAgentHandoff", () => {
     expect(envelope.systemPrompt).not.toContain("## About This User");
   });
 
+  it("SPECIALIST_GUARDRAIL includes an instruction-hierarchy preamble naming the precedence order", () => {
+    const envelope = assembleAgentHandoff(riley, "Write a blog post about AI", history, []);
+    // The preamble must identify the precedence explicitly — this is the C21
+    // instruction-hierarchy-explicitness class from the meta-plan.
+    expect(envelope.systemPrompt).toContain("Rule priority");
+    expect(envelope.systemPrompt).toContain("Specialist Rules");
+    // Must name at least these levels so the LLM knows what wins:
+    expect(envelope.systemPrompt).toContain("archetype protocol");
+    expect(envelope.systemPrompt).toContain("brief");
+    expect(envelope.systemPrompt).toMatch(/PCP|memory/);
+    // The preamble must appear BEFORE the existing substitution-ban bullet
+    // (i.e., at the top of the guardrail, not buried after the bullets).
+    const preambleIdx = envelope.systemPrompt.indexOf("Rule priority");
+    const substBulletIdx = envelope.systemPrompt.indexOf("NEVER silently substitute");
+    expect(preambleIdx).toBeGreaterThan(-1);
+    expect(substBulletIdx).toBeGreaterThan(preambleIdx);
+  });
+
+  it("injects SPECIALIST_VERIFICATION_PROTOCOL with all 5 numbered sections", () => {
+    const envelope = assembleAgentHandoff(riley, "Write a blog post about AI", history, []);
+    // Header anchors the block so downstream tests can rely on it being stable.
+    expect(envelope.systemPrompt).toContain("## Verification Protocol (Specialist)");
+    // Five numbered sections in order.
+    expect(envelope.systemPrompt).toContain("### 1. Classify Before Verifying");
+    expect(envelope.systemPrompt).toContain("### 2. User-Provided Inputs Are Primary");
+    expect(envelope.systemPrompt).toContain("### 3. Error Recovery");
+    expect(envelope.systemPrompt).toContain("### 4. Output Structure");
+    expect(envelope.systemPrompt).toContain("### 5. Confidence Calibration");
+  });
+
+  it("Verification Protocol's Class A/B framing explicitly calls out subject-level fallback + default-to-Class-A", () => {
+    const envelope = assembleAgentHandoff(riley, "Write a blog post about AI", history, []);
+    // C22 / CLAUDE.md invariant backstop: subject-level trigger is independent
+    // of temporal keyword; default-to-Class-A on ambiguity.
+    expect(envelope.systemPrompt).toContain("Default to Class A on ambiguity");
+    expect(envelope.systemPrompt).toContain("subject-level");
+    expect(envelope.systemPrompt).toContain("temporal");
+  });
+
+  it("Verification Protocol names the three-case Source-of-X pattern", () => {
+    const envelope = assembleAgentHandoff(riley, "Write a blog post about AI", history, []);
+    expect(envelope.systemPrompt).toContain("User provided the input");
+    expect(envelope.systemPrompt).toContain("External input needed");
+    expect(envelope.systemPrompt).toContain("Mixed");
+  });
+
+  it("SPECIALIST_VERIFICATION_PROTOCOL is appended ONLY for non-team-lead agents", () => {
+    const teamLeadAgent = { ...riley, isTeamLead: true };
+    const envelope = assembleAgentHandoff(teamLeadAgent, "Hi", history, []);
+    expect(envelope.systemPrompt).not.toContain("## Verification Protocol (Specialist)");
+  });
+
+  it("Researcher archetype protocol keeps its domain-adaptive freshness thresholds after strip", () => {
+    const envelope = assembleAgentHandoff(riley, "research", history, []);
+    // Researcher-specific triggers/thresholds MUST stay in the archetype —
+    // the shared block only has the Class A/B shape, not the domains.
+    expect(envelope.systemPrompt).toContain("Class A");
+    expect(envelope.systemPrompt).toContain("Class B");
+    // Domain-adaptive freshness thresholds (fast-moving / quarterly / slow-moving).
+    expect(envelope.systemPrompt).toMatch(/2 weeks|quarter|1 year/);
+    // At least 5 of the 10 time-varying-subject domains should survive the strip.
+    const subjectTokens = ["policy", "grant", "earning", "roster", "ranking", "price"];
+    const matches = subjectTokens.filter((s) => envelope.systemPrompt.toLowerCase().includes(s));
+    expect(matches.length).toBeGreaterThanOrEqual(5);
+    // Stop Conditions stay archetype-specific (numbers reference tool caps).
+    expect(envelope.systemPrompt).toContain("Stop Conditions");
+    // Iterative search wording stays.
+    expect(envelope.systemPrompt).toContain("Iterative");
+  });
+
+  it("Researcher's Class A/B naming lives in the archetype; the generic shape lives in the shared block — no duplicate Section 1 header", () => {
+    const envelope = assembleAgentHandoff(riley, "research", history, []);
+    // The shared block's numbered "### 1. Classify Before Verifying" must appear EXACTLY once.
+    const matches = envelope.systemPrompt.match(/### 1\. Classify Before Verifying/g);
+    expect(matches?.length ?? 0).toBe(1);
+    // The archetype's own Freshness-Check sub-section should no longer carry
+    // the generic "default to Class A on ambiguity" clause — that's in the
+    // shared block now. Archetype names domains + thresholds.
+    const defaultClauseMatches = envelope.systemPrompt.match(/Default to Class A on ambiguity/g);
+    // Allow exactly once (in the shared block). Archetype shouldn't duplicate.
+    expect(defaultClauseMatches?.length ?? 0).toBe(1);
+  });
+
+  it("Writer archetype protocol keeps its domain-specific fact-check triggers after strip", () => {
+    const morgan = contentTeam.agents[1]; // Writer
+    const envelope = assembleAgentHandoff(morgan, "Write a blog", history, []);
+    // Writer-specific triggers survive — what counts as a "fact in prose".
+    expect(envelope.systemPrompt).toMatch(/stati?s?tic|named|pric|version/);
+    // Keep cross-domain examples — writing spans every domain.
+    const writerDomains = ["health", "policy", "sport", "civic", "finance"];
+    const matches = writerDomains.filter((d) => envelope.systemPrompt.toLowerCase().includes(d));
+    expect(matches.length).toBeGreaterThanOrEqual(3);
+    // Archetype-specific rules survive.
+    expect(envelope.systemPrompt).toContain("Audience First");
+    expect(envelope.systemPrompt).toContain("Match the Format");
+    expect(envelope.systemPrompt).toContain("Revisions Replace");
+    // Default-to-Class-A clause is in shared block only — archetype shouldn't duplicate.
+    const defaultMatches = envelope.systemPrompt.match(/Default to Class A on ambiguity/g);
+    expect(defaultMatches?.length ?? 0).toBe(1);
+  });
+
+  it("Analyst archetype protocol keeps Methodology-Conclusion-First + domain examples after strip", () => {
+    // content-team.ts has no Analyst by default. Synthesize one from an existing template.
+    const analystAgent = {
+      ...contentTeam.agents[0],
+      archetype: "analyst" as const,
+      name: "Avery",
+      role: "Analyst",
+      systemPrompt: "You are Avery, an analyst.",
+    };
+    const envelope = assembleAgentHandoff(analystAgent, "Analyze Q3 revenue", history, []);
+    expect(envelope.systemPrompt).toContain("Methodology Visible, Conclusion First");
+    expect(envelope.systemPrompt).toContain("Assumptions Visible");
+    expect(envelope.systemPrompt).toContain("Data vs Inference");
+    expect(envelope.systemPrompt).toContain("Confidence Levels");
+    expect(envelope.systemPrompt).toContain("Actionable Output");
+    // Analyst-specific case-mapping (names what "input" means for Analyst = data)
+    expect(envelope.systemPrompt).toContain("User-provided data");
+    // Cross-domain examples — analyst isn't just finance.
+    const analystDomains = ["finance", "health", "civic", "sport", "lifestyle", "marketing"];
+    const matches = analystDomains.filter((d) => envelope.systemPrompt.toLowerCase().includes(d));
+    expect(matches.length).toBeGreaterThanOrEqual(4);
+    // Generic three-case SHAPE wording "User provided the input" from shared block
+    // must appear exactly once — the archetype must NOT duplicate the exact wording.
+    const genericInputMatches = envelope.systemPrompt.match(/User provided the input/g);
+    expect(genericInputMatches?.length ?? 0).toBe(1);
+  });
+
+  it("Strategist archetype protocol keeps BLUF + risk-per-path + framework selection after strip", () => {
+    const strategistAgent = {
+      ...contentTeam.agents[0],
+      archetype: "strategist" as const,
+      name: "Sage",
+      role: "Strategist",
+      systemPrompt: "You are Sage, a strategist.",
+    };
+    const envelope = assembleAgentHandoff(strategistAgent, "Plan Q3", history, []);
+    expect(envelope.systemPrompt).toContain("Lead With the Recommendation");
+    expect(envelope.systemPrompt).toContain("Framework Selection");
+    expect(envelope.systemPrompt).toContain("Always Name One Risk");
+    expect(envelope.systemPrompt).toContain("Actionable Steps");
+    expect(envelope.systemPrompt).toContain("Prioritization Rationale");
+    // Strategist-specific Class A trigger categories
+    expect(envelope.systemPrompt).toMatch(/Market|regulatory|policy/);
+    const strategistDomains = ["business", "policy", "health", "civic", "sport", "lifestyle"];
+    const matches = strategistDomains.filter((d) => envelope.systemPrompt.toLowerCase().includes(d));
+    expect(matches.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("Engineer archetype protocol keeps artifact-shape + version categories + security after strip", () => {
+    const engineerAgent = {
+      ...contentTeam.agents[0],
+      archetype: "engineer" as const,
+      name: "Pat",
+      role: "Engineer",
+      systemPrompt: "You are Pat, an engineer.",
+    };
+    const envelope = assembleAgentHandoff(engineerAgent, "Build a script", history, []);
+    expect(envelope.systemPrompt).toContain("Security");
+    expect(envelope.systemPrompt).toContain("Error Handling");
+    expect(envelope.systemPrompt).toContain("Produce the Right Deliverable");
+    expect(envelope.systemPrompt).toContain("Explain Trade-offs");
+    // At least 4 of 5 artifact types named in the archetype.
+    const artifacts = ["code", "configuration", "no-code", "infrastructure", "architecture"];
+    const matches = artifacts.filter((a) => envelope.systemPrompt.toLowerCase().includes(a));
+    expect(matches.length).toBeGreaterThanOrEqual(4);
+    // At least 3 of 5 version-state category keywords.
+    const categories = ["code/library", "platform", "integration", "hardware", "ops"];
+    const catMatches = categories.filter((c) => envelope.systemPrompt.toLowerCase().includes(c));
+    expect(catMatches.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("Reviewer archetype protocol keeps fix-don't-annotate rule after strip", () => {
+    const reviewerAgent = contentTeam.agents[2]; // Casey is the Reviewer
+    const envelope = assembleAgentHandoff(reviewerAgent, "Review my draft", history, []);
+    expect(envelope.systemPrompt).toContain("What Review Means Here");
+    expect(envelope.systemPrompt).toContain("FINAL deliverable");
+    expect(envelope.systemPrompt).toContain("Internal Quality Standards");
+    expect(envelope.systemPrompt).toContain("Voice preservation");
+    expect(envelope.systemPrompt).toContain("Completeness");
+    expect(envelope.systemPrompt).toContain("Audience fit");
+    expect(envelope.systemPrompt).toContain("What to Surface");
+    // Reviewer-specific cross-domain examples.
+    const reviewerDomains = ["health", "product", "company", "sport", "civic", "finance"];
+    const matches = reviewerDomains.filter((d) => envelope.systemPrompt.toLowerCase().includes(d));
+    expect(matches.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("composes system prompt in order: base → memory → PCP → VERIFICATION_PROTOCOL → GUARDRAIL", () => {
+    const sections = [makeSection("identity", "Senior product manager")];
+    const memoryBlock = "\n\n## What You Remember\n[Lessons — always follow these]\n- user prefers concise output (today)";
+    const envelope = assembleAgentHandoff(riley, "Research AI", history, [], sections, memoryBlock);
+    const prompt = envelope.systemPrompt;
+
+    const memoryIdx = prompt.indexOf("## What You Remember");
+    const pcpIdx = prompt.indexOf("## About This User");
+    const verificationIdx = prompt.indexOf("## Verification Protocol (Specialist)");
+    const guardrailIdx = prompt.indexOf("IMPORTANT — Specialist Rules");
+
+    expect(memoryIdx).toBeGreaterThan(-1);
+    expect(pcpIdx).toBeGreaterThan(memoryIdx);
+    expect(verificationIdx).toBeGreaterThan(pcpIdx);
+    expect(guardrailIdx).toBeGreaterThan(verificationIdx);
+  });
+
   // ─── Prior-work injection ──────────────────────────────────────────────
   // The point of these tests: when a user comes back and asks Casey to revise
   // her earlier blog post ("this is too AI-sounding"), the specialist must
@@ -237,6 +442,36 @@ describe("assembleAgentHandoff", () => {
     const priorWorkBodyMatch = content.match(/## Your Most Recent Work in This Conversation[\s\S]*/);
     expect(priorWorkBodyMatch).toBeTruthy();
     if (priorWorkBodyMatch) expect(priorWorkBodyMatch[0].length).toBeLessThan(5000);
+  });
+
+  it("shared VERIFICATION_PROTOCOL markers appear exactly once per archetype (no archetype duplicates)", () => {
+    const archetypes = ["researcher", "writer", "analyst", "strategist", "engineer", "reviewer"] as const;
+    const markers = [
+      "## Verification Protocol (Specialist)",
+      "### 1. Classify Before Verifying",
+      "### 2. User-Provided Inputs Are Primary",
+      "### 3. Error Recovery",
+      "### 4. Output Structure",
+      "### 5. Confidence Calibration",
+      "Default to Class A on ambiguity",
+      "User provided the input",
+    ];
+
+    for (const arch of archetypes) {
+      const agent = {
+        ...contentTeam.agents[0],
+        archetype: arch,
+        name: `Test-${arch}`,
+        role: arch.charAt(0).toUpperCase() + arch.slice(1),
+        systemPrompt: `You are Test-${arch}.`,
+      };
+      const envelope = assembleAgentHandoff(agent, "a task", history, []);
+      for (const marker of markers) {
+        const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const matches = envelope.systemPrompt.match(new RegExp(escaped, "g"));
+        expect(matches?.length ?? 0).toBe(1);
+      }
+    }
   });
 });
 
@@ -692,6 +927,11 @@ describe("compileSystemPrompt", () => {
     expect(promptSpec).not.toContain("Specialist Rules");
   });
 
+  it("does NOT contain Verification Protocol (injected by handoff functions, not compileSystemPrompt)", () => {
+    const prompt = compileSystemPrompt(unstructuredAgent);
+    expect(prompt).not.toContain("## Verification Protocol (Specialist)");
+  });
+
   it("includes Trellis platform awareness in compiled prompt", () => {
     const prompt = compileSystemPrompt(structuredAgent);
     expect(prompt).toContain("Trellis");
@@ -885,6 +1125,22 @@ describe("assembleRevisionHandoff", () => {
     // isn't injected, and the "currently looking at" body isn't present.
     expect(envelope.messages[0].content).not.toContain("The user is currently looking at a workflow run");
     expect(envelope.messages[0].content).not.toContain("Your Most Recent Work in This Conversation");
+  });
+
+  it("includes SPECIALIST_VERIFICATION_PROTOCOL in the revision system prompt", () => {
+    const envelope = assembleRevisionHandoff(riley, "Explain AI", "Initial output", "Add more examples");
+    expect(envelope.systemPrompt).toContain("## Verification Protocol (Specialist)");
+    expect(envelope.systemPrompt).toContain("Specialist Rules");
+    // Order: Verification Protocol before Specialist Rules.
+    const verificationIdx = envelope.systemPrompt.indexOf("## Verification Protocol (Specialist)");
+    const guardrailIdx = envelope.systemPrompt.indexOf("IMPORTANT — Specialist Rules");
+    expect(guardrailIdx).toBeGreaterThan(verificationIdx);
+  });
+
+  it("team lead revision omits the Verification Protocol", () => {
+    const teamLead = { ...riley, isTeamLead: true };
+    const envelope = assembleRevisionHandoff(teamLead, "Explain AI", "Initial output", "Add more examples");
+    expect(envelope.systemPrompt).not.toContain("## Verification Protocol (Specialist)");
   });
 });
 
@@ -1329,10 +1585,13 @@ describe("assembleReviewHandoff — research quality with tool usage", () => {
 
   it("includes evidence-based rules that distinguish tool-use from citation format", () => {
     const envelope = assembleReviewHandoff("Indy", "Research X", [researcher]);
-    // The rewritten prompt should tell the LLM to judge content, not format
+    // The rewritten prompt (RVW-F1 Chunk 06) tells the LLM to judge content,
+    // not format. Changed from "factual claims" → "specific claims about
+    // external state" to give Sonnet a clearer classification hook —
+    // "factual claims" was too broad and caught opinion/instruction too.
     expect(envelope.systemPrompt).toContain("Tool activity present + output reads researched");
-    expect(envelope.systemPrompt).toContain("NO tool activity + output makes factual claims");
-    expect(envelope.systemPrompt).toContain("Do NOT flag a specialist as unresearched just because the output doesn't list URLs");
+    expect(envelope.systemPrompt).toContain("NO tool activity + output makes specific claims about external state");
+    expect(envelope.systemPrompt).toContain("Judge content, not citation format");
   });
 
   it("reports tool activity counts when toolUsage is provided", () => {
@@ -1516,17 +1775,36 @@ describe("assembleTeamLeadDecision", () => {
     expect(env.toolChoice).toEqual({ type: "tool", name: "team_lead_decision" });
   });
 
-  it("limits message history to the last 10 turns", () => {
+  it("limits message history to first-2 + last-8 (TLD-F3) when > 10 turns", () => {
     const longHistory: ChatMessage[] = Array.from({ length: 15 }, (_, i) => ({
       role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
       content: `msg ${i}`,
     }));
     const env = assembleTeamLeadDecision(directAnswerPrompt, "Latest", longHistory, specialists, "");
-    // 10 history + 1 user message = 11
+    // first-2 + last-8 from history + 1 user message = 11
     expect(env.messages).toHaveLength(11);
     expect(env.messages[10]).toEqual({ role: "user", content: "Latest" });
-    // First message in window is msg 5 (15 - 10)
-    expect(env.messages[0]).toEqual({ role: "assistant", content: "msg 5" });
+    // TLD-F3: messages[0] is msg 0 (first turn — often carries early format
+    // constraints like "keep under 500 words" that pure sliding-window
+    // would drop as soon as the conversation exceeded 10 turns). Messages
+    // [1] is msg 1. Then the last-8 slice picks up at msg 7.
+    expect(env.messages[0]).toEqual({ role: "user", content: "msg 0" });
+    expect(env.messages[1]).toEqual({ role: "assistant", content: "msg 1" });
+    expect(env.messages[2]).toEqual({ role: "assistant", content: "msg 7" });
+    expect(env.messages[9]).toEqual({ role: "user", content: "msg 14" });
+  });
+
+  it("passes full history untouched when it's ≤ 10 turns", () => {
+    const shortHistory: ChatMessage[] = Array.from({ length: 6 }, (_, i) => ({
+      role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `msg ${i}`,
+    }));
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Latest", shortHistory, specialists, "");
+    // All 6 history + 1 user = 7
+    expect(env.messages).toHaveLength(7);
+    expect(env.messages[0]).toEqual({ role: "user", content: "msg 0" });
+    expect(env.messages[5]).toEqual({ role: "assistant", content: "msg 5" });
+    expect(env.messages[6]).toEqual({ role: "user", content: "Latest" });
   });
 });
 

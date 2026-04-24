@@ -236,28 +236,50 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
         });
         deps.setHasWorkflowRuns(true);
       } else if (json.type === "memory_saved") {
-        deps.setMessages((prev) => [
-          ...prev,
-          {
-            id: uuid(),
-            role: "status",
-            content: json.content as string,
-            isMemoryBadge: true,
-            memoryType: json.memoryType as string,
-          },
-        ]);
+        // Stable derived id keyed on the persisted memory row's UUID. Replay
+        // (Realtime-triggered reconnect, mount-reconnect, continuity) carries
+        // the same memoryId so the dedup guard returns prev unchanged. Without
+        // this key, every replay produced a fresh `uuid()` row and the chat
+        // accumulated N copies of the same "Memory saved" badge — same anti-
+        // pattern as the gap_suggestion bug Kyle reported 2026-04-24.
+        // Falls back to a fresh uuid only if the server omitted memoryId
+        // (defensive — workflow-steps.ts:saveMemory now always emits it).
+        const savedMemoryId = (json.memoryId as string | undefined) ?? null;
+        const savedRowId = savedMemoryId ? `memory-saved:${savedMemoryId}` : uuid();
+        deps.setMessages((prev) => {
+          if (savedMemoryId && prev.some((m) => m.id === savedRowId)) return prev;
+          return [
+            ...prev,
+            {
+              id: savedRowId,
+              role: "status",
+              content: json.content as string,
+              isMemoryBadge: true,
+              memoryType: json.memoryType as string,
+            },
+          ];
+        });
       } else if (json.type === "memory_suggestion") {
-        deps.setMessages((prev) => [
-          ...prev,
-          {
-            id: uuid(),
-            role: "status",
-            content: json.content as string,
-            isMemorySuggestion: true,
-            memoryType: json.memoryType as string,
-            memoryId: json.memoryId as string,
-          },
-        ]);
+        // Stable derived id keyed on the persisted memory row's UUID (already
+        // emitted by the server). Same idempotence-under-replay invariant as
+        // memory_saved above. Server always sets memoryId for suggestions, so
+        // the fallback path is unreachable in practice.
+        const suggMemoryId = json.memoryId as string;
+        const suggRowId = suggMemoryId ? `memory-suggestion:${suggMemoryId}` : uuid();
+        deps.setMessages((prev) => {
+          if (suggMemoryId && prev.some((m) => m.id === suggRowId)) return prev;
+          return [
+            ...prev,
+            {
+              id: suggRowId,
+              role: "status",
+              content: json.content as string,
+              isMemorySuggestion: true,
+              memoryType: json.memoryType as string,
+              memoryId: suggMemoryId,
+            },
+          ];
+        });
       } else if (json.type === "tool_activity") {
         const toolName = json.toolName as string;
         const TOOL_DISPLAY: Record<string, { icon: string; label: string }> = {
@@ -315,20 +337,44 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           });
         }
       } else if (json.type === "gap_suggestion") {
+        // Stable derived id so any replay (Realtime-triggered reconnect on
+        // running→awaiting_gap, mount-reconnect, continuity-reconnect) lands
+        // on the same row instead of pushing a duplicate CreateAgentPrompt
+        // card. Pre-fix, the random `uuid()` defeated the messageId dedup
+        // guard and stream replay produced two visually-identical "Create
+        // [archetype]" cards (the bug Kyle reported 2026-04-24 via
+        // DoubleAskingForStrategistHAR.ha — Realtime fired on awaiting_gap
+        // before stream A's `gap_suggestion` arrived; stream B opened at
+        // startIndex=0, replayed the same event, second card appeared).
+        //
+        // Key on `pendingRunId` (one card per blocked run). Informational
+        // gap suggestions emitted by the legacy path WITHOUT a pendingRunId
+        // fall back to (archetype + userTask) — still stable per replay,
+        // just less specific. Genuinely missing both → uuid() so we never
+        // silently merge unrelated suggestions.
         const archetype = json.archetype as string;
         const userTask = (json.userTask as string | undefined) ?? "";
         const pendingRunId = json.pendingRunId as string | undefined;
-        deps.setMessages((prev) => [
-          ...prev,
-          {
-            id: uuid(),
-            role: "status" as const,
-            content: userTask,
-            isGapSuggestion: true,
-            gapArchetype: archetype,
-            pendingRunId,
-          },
-        ]);
+        const gapKey = pendingRunId
+          ? `gap-suggestion:${pendingRunId}`
+          : archetype && userTask
+            ? `gap-suggestion:${archetype}:${userTask}`
+            : null;
+        const gapRowId = gapKey ?? uuid();
+        deps.setMessages((prev) => {
+          if (gapKey && prev.some((m) => m.id === gapRowId)) return prev;
+          return [
+            ...prev,
+            {
+              id: gapRowId,
+              role: "status" as const,
+              content: userTask,
+              isGapSuggestion: true,
+              gapArchetype: archetype,
+              pendingRunId,
+            },
+          ];
+        });
       } else if (json.type === "status") {
         deps.setHasStartedResponse(true);
         deps.setMessages((prev) => [

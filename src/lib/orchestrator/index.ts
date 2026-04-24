@@ -999,7 +999,12 @@ export function createOrchestrator({
           });
 
           if (isAutoSave) {
-            yield { type: "memory_saved", content: extracted.content, memoryType: extracted.type };
+            yield {
+              type: "memory_saved",
+              memoryId: saved.id,
+              content: extracted.content,
+              memoryType: extracted.type,
+            };
           } else {
             yield {
               type: "memory_suggestion",

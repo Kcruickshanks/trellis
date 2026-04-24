@@ -104,7 +104,6 @@ export type StreamChunk =
   | { type: "usage"; inputTokens: number; outputTokens: number }
   | { type: "tool_call"; name: string; input: Record<string, unknown> }
   | { type: "server_tool_start"; toolName: string; query?: string }
-  | { type: "server_tool_result"; toolName: string; resultCount?: number }
   | { type: "source_url"; url: string; title?: string; toolName?: string };
 
 /** The module interface — what the factory returns */

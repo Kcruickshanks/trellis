@@ -92,7 +92,15 @@ export interface MemoryModule {
   dismissMemory(userId: string, id: string): Promise<void>;
   supersedeMemory(id: string, newContent: string): Promise<Memory>;
   listMemories(userId: string, opts?: ListOptions): Promise<Memory[]>;
-  updateMemory(id: string, content: string): Promise<Memory>;
+  /**
+   * Update a memory's content + re-embed. MEM-F4: userId is required so the
+   * UPDATE is scoped to the owning user — the other mutators (confirm,
+   * dismiss, delete, pin) all have this guard; updateMemory was the one
+   * outlier. Sprint M wires the first live caller via reconciliation /
+   * consolidation; shipping the scope guard now means Sprint M inherits
+   * the safe API instead of discovering the gap at integration time.
+   */
+  updateMemory(userId: string, id: string, content: string): Promise<Memory>;
   deleteMemory(userId: string, id: string): Promise<void>;
   pinMemory(userId: string, id: string, pinned: boolean): Promise<void>;
 }

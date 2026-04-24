@@ -319,7 +319,7 @@ export function createMockMemoryModule(): MemoryModule {
       updatedAt: new Date(),
     }),
     listMemories: async () => [],
-    updateMemory: async (_id, content) => ({
+    updateMemory: async (_userId, _id, content) => ({
       id: "mem-1",
       userId: "user-1",
       agentId: null,

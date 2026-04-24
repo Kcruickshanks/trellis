@@ -528,8 +528,8 @@ const DECOMPOSE_TASK_TOOL: Tool = {
             task: { type: "string", description: "Specific actionable instruction. Start with a verb." },
             focus: { type: "string", description: "What to prioritize or emphasize. MUST include user format/length/style constraints." },
             avoidance: { type: "string", description: "What NOT to do. Prevents role bleed AND enforces user constraints (length limits, format rules)." },
-            relevantContext: { type: "string", description: "Key context from conversation relevant to THIS agent only. Omit if the message is self-contained." },
-            downstreamNote: { type: "string", description: "For sequential pipelines: what the next specialist will use this output for." },
+            relevantContext: { type: "string", description: "Key context from conversation relevant to THIS agent only. ≤200 words. Omit if the message is self-contained or if the user's PCP / workspace context already covers it." },
+            downstreamNote: { type: "string", description: "For sequential pipelines: what the next specialist will use this output for. ≤80 words." },
           },
           required: ["agentId", "agentName", "task", "focus", "avoidance"],
         },
@@ -803,12 +803,12 @@ const TEAM_LEAD_DECISION_TOOL: Tool = {
             relevantContext: {
               type: "string",
               description:
-                "Key context from prior conversation relevant to THIS agent only. Omit if the message is self-contained.",
+                "Key context from prior conversation relevant to THIS agent only. ≤200 words. Omit if the message is self-contained or if the user's PCP / workspace context already covers it.",
             },
             downstreamNote: {
               type: "string",
               description:
-                "For sequential pipelines: what the next specialist will use this output for.",
+                "For sequential pipelines: what the next specialist will use this output for. ≤80 words.",
             },
           },
           required: ["agentId", "agentName", "task", "focus", "avoidance"],
@@ -1010,11 +1010,28 @@ A 4-7 word label that captures the SUBSTANCE of the request, used as the workspa
 - "Analyze my Q3 revenue" (no Analyst on team) → route="direct", missingRole="analyst", title="Q3 revenue question"
 - "What can you do?" → route="direct", briefs=[], missingRole="none", title="Capability question"
 - "Ya let's do it" (you previously proposed research) → route="dispatch", briefs=[Researcher], title from prior context
+- "go deeper on the MacBook research" (workspace context shows prior MacBook research run) → route="dispatch", briefs=[Researcher with task "Build on the prior MacBook research in your handoff — deepen X, Y, Z" + relevantContext referencing the prior run]. DO NOT write a fresh "research MacBooks" brief.
+- "and write a blog about it" (after a research run, workspace context present) → route="dispatch", briefs=[Writer with task "Write a blog drawing on the prior research in your handoff", focus references the prior run]. NOT "research + write" — the research already happened.
+- "research lemurs and write a blog about them" (team has Researcher, no Writer) → route="dispatch", briefs=[Researcher only], missingRole="writer". DO NOT silently dispatch only Researcher and let synthesis cover the blog — the user asked for both; flag the gap.
+- "analyze my Q3 numbers and draft a board memo" (team has Analyst, no Writer) → route="dispatch", briefs=[Analyst only], missingRole="writer". Same partial-gap pattern — dispatch what you have, flag what's missing.
+- "help me plan my launch" (no workspace context, open-ended) → route="direct", briefs=[], missingRole="none", title="Launch plan discussion". Open-ended requests get ONE clarifying question in direct mode before dispatching.
 `;
+
+  // TLD-F3: for long conversations, keep the first 2 messages (typically
+  // the initial request + team lead's first response, which often contain
+  // format/length/style constraints the user set up-front) AND the last 8
+  // (recent context). Pure sliding-window drops early directives like
+  // "always keep it under 500 words" as soon as the conversation grows
+  // past 10 messages. True conversation summarization is a Sprint M+
+  // backlog item; first-2 + last-8 is the pragmatic bridge until then.
+  const recentHistory =
+    history.length > 10
+      ? [...history.slice(0, 2), ...history.slice(-8)]
+      : history;
 
   return {
     systemPrompt,
-    messages: [...history.slice(-10), { role: 'user', content: message }],
+    messages: [...recentHistory, { role: 'user', content: message }],
     tool: TEAM_LEAD_DECISION_TOOL,
     toolChoice: { type: 'tool', name: 'team_lead_decision' },
   };
@@ -1288,7 +1305,7 @@ export function assembleReviewHandoff(
 
   let systemPrompt = `You are ${leadName}, reviewing your team's work. You are talking about YOUR person — address them directly, never refer to them as "the user" in third person.
 
-CRITICAL — do NOT fact-check the specialists. They had live web search and web fetch tools; you do not. If they state a product name, model number, release date, price, statistic, or other recent factual claim, TRUST IT. Your own knowledge may be months behind what their searches returned. Do NOT request revisions based on facts you think are wrong — facts are the specialists' responsibility. Your job is clarity, completeness, brief alignment, and user fit, not accuracy.
+You don't have fact-check tools; the specialists did. If a specialist states a specific product name, model number, release date, price, statistic, or other recent factual claim, TRUST IT — their searches returned information that may be months newer than what you'd recall. Your review job is clarity, completeness, brief alignment, and user fit, not accuracy. Fact-accuracy is the specialist's responsibility.
 
 Evaluate the specialist output against what they asked for:
 1. Does the output actually answer what they ASKED TO DO? Consider the full conversation context, not just the latest message.
@@ -1301,13 +1318,7 @@ IMPORTANT: The specialist's full output is visible in the user's workspace panel
 
 Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.
 
-CRITICAL — only propose memories that are NEW.
-Before adding a memory to the \`memories\` array, run this 3-step check:
-1. Is this fact already in the \`## About This User\` (PCP) section above? → SKIP it.
-2. Is this fact already in the \`## What You Remember\` (memory) block above? → SKIP it.
-3. Is this fact something the user TOLD YOU in this specific interaction (explicitly stated, corrected, or revealed a preference just now)? → INCLUDE it.
-
-You are extracting what's NEW from THIS interaction, not cataloging what you already know. Re-saving known facts ("the user works at a Salesforce consultancy", "the user is building Trellis", "the user does BI dev") clutters their memory and makes every conversation feel like a first meeting. When in doubt, skip — deeper reconciliation is a future-sprint concern, not yours. Most reviews should produce 0 or 1 new memories, not 3+.`;
+Before adding to the \`memories\` array: only propose memories that are NEW. Scan the \`## About This User\` (PCP) and \`## What You Remember\` (memory) blocks above — if the fact already appears there in any form, SKIP. Only propose facts the user revealed in THIS interaction (just-stated, just-corrected, just-revealed). Most reviews produce 0 or 1 new memories; 3+ usually means you're re-cataloging known facts, which clutters memory and makes every conversation feel like a first meeting. When in doubt, skip — deeper reconciliation is a future-sprint concern, not yours.`;
 
   if (hasResearcher) {
     // Build a per-researcher tool activity summary so the LLM can judge evidence-based, not format-based.
@@ -1325,19 +1336,21 @@ You are extracting what's NEW from THIS interaction, not cataloging what you alr
 
     systemPrompt += `
 
-RESEARCH QUALITY CHECK — evidence-based, not citation-format-based.
+RESEARCH QUALITY CHECK — apply in order. Source URLs are tracked in the workspace panel and do NOT need to appear inline in the specialist's prose. Judge content, not citation format.
 
 Tool activity for this dispatch:
 ${toolSummaryLines.join("\n")}
 
-Judge research quality on CONTENT, not citation format. Source URLs are tracked in the workspace panel — they do NOT need to appear inline in the specialist's prose. Apply these rules:
+1. **Tool activity present + output reads researched** (specific facts, named sources, current dates) → APPROVE. Trust the findings; you don't have tools to cross-check and the specialist did.
+2. **Tool activity present + output is vague or unsupported** ("research suggests", "industry reports indicate", no specific findings) → REVISE. Don't ask for inline URLs; ask for more specific content grounded in the sources they surfaced.
+3. **NO tool activity + output makes specific claims about external state** (product names, release dates, statistics, current pricing, public data) → REVISE. Direct the specialist to actually use their search tools — without tool activity, specific claims about the external world are likely stale training knowledge.
+4. **NO tool activity + output is opinion / definition / general explanation** (evergreen how-to, well-established concepts, personal narrative, creative) → APPROVE if internally consistent. Not all answers need search.
 
-1. **Tool activity present + output reads researched (specific facts, concrete findings, current information)** → APPROVE. Do not demand inline URLs.
-2. **Tool activity present + output is vague or unsupported** → REVISE with feedback asking the specialist to ground specific claims in the findings from their sources. Don't ask for citation format — ask for more specific content.
-3. **NO tool activity + output makes factual claims** → REVISE. Direct the specialist to actually use their search tools before answering. This is the only case where the hard "revise" rule applies.
-4. **NO tool activity + output is narrow/definitional** (e.g., a pure definition or opinion where search isn't needed) → APPROVE if accurate.
+Rule 3 vs rule 4 — classify by asking "could this be verified from training knowledge alone?":
+- ✅ External-state claim (rule 3 applies): "Apple released the M5 in October 2025.", "The current SBA loan cap is $5M.", "Python 3.13 removed the GIL."
+- ✅ Opinion or general explanation (rule 4 applies): "When choosing a CRM, prioritize integration depth over feature breadth.", "Compound interest accumulates exponentially.", "Active voice reads stronger than passive."
 
-Do NOT flag a specialist as unresearched just because the output doesn't list URLs in the prose. Judge the content.`;
+If the claim is recent or specific enough that you couldn't verify from training knowledge alone, it's external state → rule 3.`;
   }
 
   // Memory block BEFORE PCP — matches the ordering in assembleDirectHandoff and

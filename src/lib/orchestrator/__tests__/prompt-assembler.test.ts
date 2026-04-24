@@ -1329,10 +1329,13 @@ describe("assembleReviewHandoff — research quality with tool usage", () => {
 
   it("includes evidence-based rules that distinguish tool-use from citation format", () => {
     const envelope = assembleReviewHandoff("Indy", "Research X", [researcher]);
-    // The rewritten prompt should tell the LLM to judge content, not format
+    // The rewritten prompt (RVW-F1 Chunk 06) tells the LLM to judge content,
+    // not format. Changed from "factual claims" → "specific claims about
+    // external state" to give Sonnet a clearer classification hook —
+    // "factual claims" was too broad and caught opinion/instruction too.
     expect(envelope.systemPrompt).toContain("Tool activity present + output reads researched");
-    expect(envelope.systemPrompt).toContain("NO tool activity + output makes factual claims");
-    expect(envelope.systemPrompt).toContain("Do NOT flag a specialist as unresearched just because the output doesn't list URLs");
+    expect(envelope.systemPrompt).toContain("NO tool activity + output makes specific claims about external state");
+    expect(envelope.systemPrompt).toContain("Judge content, not citation format");
   });
 
   it("reports tool activity counts when toolUsage is provided", () => {
@@ -1516,17 +1519,36 @@ describe("assembleTeamLeadDecision", () => {
     expect(env.toolChoice).toEqual({ type: "tool", name: "team_lead_decision" });
   });
 
-  it("limits message history to the last 10 turns", () => {
+  it("limits message history to first-2 + last-8 (TLD-F3) when > 10 turns", () => {
     const longHistory: ChatMessage[] = Array.from({ length: 15 }, (_, i) => ({
       role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
       content: `msg ${i}`,
     }));
     const env = assembleTeamLeadDecision(directAnswerPrompt, "Latest", longHistory, specialists, "");
-    // 10 history + 1 user message = 11
+    // first-2 + last-8 from history + 1 user message = 11
     expect(env.messages).toHaveLength(11);
     expect(env.messages[10]).toEqual({ role: "user", content: "Latest" });
-    // First message in window is msg 5 (15 - 10)
-    expect(env.messages[0]).toEqual({ role: "assistant", content: "msg 5" });
+    // TLD-F3: messages[0] is msg 0 (first turn — often carries early format
+    // constraints like "keep under 500 words" that pure sliding-window
+    // would drop as soon as the conversation exceeded 10 turns). Messages
+    // [1] is msg 1. Then the last-8 slice picks up at msg 7.
+    expect(env.messages[0]).toEqual({ role: "user", content: "msg 0" });
+    expect(env.messages[1]).toEqual({ role: "assistant", content: "msg 1" });
+    expect(env.messages[2]).toEqual({ role: "assistant", content: "msg 7" });
+    expect(env.messages[9]).toEqual({ role: "user", content: "msg 14" });
+  });
+
+  it("passes full history untouched when it's ≤ 10 turns", () => {
+    const shortHistory: ChatMessage[] = Array.from({ length: 6 }, (_, i) => ({
+      role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `msg ${i}`,
+    }));
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Latest", shortHistory, specialists, "");
+    // All 6 history + 1 user = 7
+    expect(env.messages).toHaveLength(7);
+    expect(env.messages[0]).toEqual({ role: "user", content: "msg 0" });
+    expect(env.messages[5]).toEqual({ role: "assistant", content: "msg 5" });
+    expect(env.messages[6]).toEqual({ role: "user", content: "Latest" });
   });
 });
 

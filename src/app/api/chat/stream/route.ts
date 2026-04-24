@@ -5,7 +5,7 @@ import { workflowModule } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import type { OrchestratorEvent } from "@/lib/orchestrator/types";
 import { startSseKeepalive, type SseKeepalive } from "@/lib/orchestrator/sse-keepalive";
-import { isStaleCheckpoint } from "./filter";
+import { isStaleCheckpointEvent } from "./filter";
 
 // Stage 3 WDK reconnect endpoint. Client calls this when mid-run it drops
 // the SSE connection (tab refresh, flaky network, visibility change) and
@@ -65,12 +65,14 @@ export async function GET(req: NextRequest) {
     startIndex === undefined ? {} : { startIndex },
   );
 
-  // Stage 3.5a-3: snapshot the run's status at reconnect-open time so the
-  // read loop can filter stale `checkpoint` events from the replay. If the
-  // run is no longer `held`, any checkpoint events in the replay are from
-  // already-resolved suspends — forwarding them would re-trigger the
-  // CheckpointBar on the client. See `./filter.ts` for the rationale.
-  const runStatusAtOpen = run.status;
+  // Capture auth context for the per-checkpoint freshness re-read below.
+  // The open-time run.checkpoint snapshot seeds the filter too, but we
+  // must re-read per event — mount-reconnect can open while
+  // run.status="running" / run.checkpoint=null and the workflow
+  // transitions to "held" mid-stream. Seeding with just the open-time
+  // snapshot would wrongly drop the live checkpoint event the workflow
+  // emits later (sym 1, 2026-04-23). See `./filter.ts`.
+  const ownerUserId = user.id;
 
   // Tag each event with its absolute WDK index so the client stays in sync
   // with the stream position even across reconnects. When startIndex is
@@ -97,12 +99,30 @@ export async function GET(req: NextRequest) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value !== undefined && value !== null) {
-              // Stage 3.5a-3: drop stale checkpoint events when the run has
-              // already advanced past the suspend point. Advance wdkIdx so
-              // subsequent events keep the right absolute position.
-              if (isStaleCheckpoint(value, runStatusAtOpen)) {
-                wdkIdx++;
-                continue;
+              // Checkpoint freshness check: re-read run state at event
+              // time (NOT at stream-open) so a checkpoint event emitted
+              // mid-stream after the run transitions running→held is
+              // correctly forwarded as LIVE. See ./filter.ts for why
+              // runStatusAtOpen snapshot was insufficient (sym 1
+              // 2026-04-23). One DB roundtrip per checkpoint event —
+              // checkpoints are rare (typically 0-2 per run) so the
+              // cost is negligible vs. correctness.
+              const evtType = (value as { type?: string }).type;
+              if (evtType === "checkpoint") {
+                const current = await workflowModule.getRunById({
+                  userId: ownerUserId,
+                  runId,
+                });
+                if (
+                  isStaleCheckpointEvent(value, {
+                    currentStepIndex: current?.checkpoint?.stepIndex ?? null,
+                  })
+                ) {
+                  // Stale: skip forwarding but advance wdkIdx so
+                  // subsequent events keep the right absolute position.
+                  wdkIdx++;
+                  continue;
+                }
               }
               const taggedEvent = { ...value, _wdkIdx: wdkIdx } as OrchestratorEvent & {
                 _wdkIdx: number;
@@ -119,7 +139,6 @@ export async function GET(req: NextRequest) {
               //     (e.g., B2's pre_review after the first Continue). The
               //     client's reconnect-on-resolve effect will open a fresh
               //     stream once the next checkpoint decision is made.
-              const evtType = (value as { type?: string }).type;
               if (evtType === "done" || evtType === "checkpoint") {
                 break;
               }

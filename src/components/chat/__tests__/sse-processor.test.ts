@@ -100,6 +100,96 @@ describe("sse-processor — getSawTerminal", () => {
   });
 });
 
+describe("sse-processor — CS-F1 terminal handler ordering", () => {
+  // CS-F1: onTerminal() must NOT run before sawTerminal flips. If the
+  // callback throws (parent setIsLoading in a bad state, etc.), sawTerminal
+  // must still be true afterward so openReconnectStream's `observedTerminal`
+  // gate doesn't get stuck false and leave the message input disabled.
+  //
+  // Order guarantee pinned: fireTerminal flips the sticky flag FIRST, then
+  // calls onTerminal inside try/catch. A throwing onTerminal is logged
+  // (console.warn), not rethrown — processor state stays consistent.
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("done: sawTerminal=true even when onTerminal throws", () => {
+    const onTerminal = vi.fn(() => {
+      throw new Error("setIsLoading blew up");
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({ type: "done" });
+
+    expect(proc.getSawTerminal()).toBe(true);
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "[sse-processor] onTerminal threw:",
+      "setIsLoading blew up",
+    );
+    warnSpy.mockRestore();
+  });
+
+  it("checkpoint: sawTerminal=true even when onTerminal throws", () => {
+    const onTerminal = vi.fn(() => {
+      throw new Error("parent mid-commit");
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({
+      type: "checkpoint",
+      runId: "run-test",
+      agentId: "a1",
+      agentName: "Maya",
+      phase: "post_specialist",
+      stepIndex: 1,
+      totalSteps: 2,
+      _wdkIdx: 5,
+    });
+
+    expect(proc.getSawTerminal()).toBe(true);
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("run_failed: sawTerminal=true even when onTerminal throws", () => {
+    const onTerminal = vi.fn(() => {
+      throw new Error("boom");
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({
+      type: "run_failed",
+      runId: "run-test",
+      step: "dispatchSpecialist[0]",
+      reason: "downstream threw",
+      _wdkIdx: 7,
+    });
+
+    expect(proc.getSawTerminal()).toBe(true);
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("onTerminal is fired exactly once even if a second terminal event arrives", () => {
+    const onTerminal = vi.fn();
+    const proc = createSseProcessor(makeDeps({ onTerminal }));
+
+    proc.processEvent({ type: "done" });
+    // Rogue second sentinel (shouldn't happen in practice) — the sticky
+    // flag means onTerminal MUST NOT re-fire.
+    proc.processEvent({ type: "done" });
+
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(proc.getSawTerminal()).toBe(true);
+  });
+});
+
 describe("sse-processor — agent_start messageId dedup", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -497,5 +587,385 @@ describe("sse-processor — Stage 3.5a stateless specialist routing", () => {
     const tabAfter = usePanelStore.getState().specialistTabs[0];
     expect(tabAfter.content).toBe("Legacy content");
     expect(tabAfter.status).toBe("done");
+  });
+
+  // CS-F3: mount-reconnect of a running specialist MUST replay from
+  // startIndex=0 because the DB doesn't persist mid-stream content
+  // (updateSpecialistContent is called only at end-of-stream). This pins
+  // the contract that a full replay from 0 rebuilds the tab content
+  // correctly: starting with an empty tab + lastAppliedWdkIdx=0 (the
+  // mount-hydrate state), processing deltas 1..N must produce the
+  // concatenated content and lastAppliedWdkIdx=N.
+  it("CS-F3: full replay from startIndex=0 rebuilds a running specialist's empty tab", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Mount-hydrate state: tab exists from DB read but has empty content
+    // (DB reflects pre-stream state, status='running'). lastAppliedWdkIdx=0.
+    usePanelStore.getState().addSpecialistTab({
+      runId: "run-test",
+      agentId: "agent-maya",
+      agentName: "Maya",
+      role: "Researcher",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    // Full replay from index 0 — 50 text deltas arrive in order.
+    const deltas: string[] = [];
+    for (let i = 1; i <= 50; i++) {
+      const delta = `d${i} `;
+      deltas.push(delta);
+      proc.processEvent({
+        type: "text",
+        content: delta,
+        runId: "run-test",
+        agentId: "agent-maya",
+        _wdkIdx: i,
+      });
+    }
+    // Cleanup flushes any buffered accumulated text to the tab.
+    proc.cleanupAtStreamEnd();
+
+    const tab = usePanelStore.getState().specialistTabs[0];
+    expect(tab.content).toBe(deltas.join(""));
+    expect(tab.lastAppliedWdkIdx).toBe(50);
+  });
+});
+
+/**
+ * SSE-F1: the `task_status=running` event handler must only mutate the
+ * checkpoint state on genuine revision transitions (existing tab was
+ * 'done', now re-running). Pre-fix, clearCheckpoint fired unconditionally
+ * outside the revision guard — so a replayed task_status=running event
+ * from the original dispatch (under CS-F3's startIndex=0 mount-replay)
+ * would wipe any checkpoint set earlier in the same replay stream.
+ *
+ * These tests pin the three distinct cases: no existing tab, existing
+ * already-running tab (non-revision replay), and existing done tab
+ * (genuine revision).
+ */
+describe("sse-processor — SSE-F1 task_status=running checkpoint semantics", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("does NOT clear checkpoint when task_status=running replays for an already-running specialist (CS-F3 scenario)", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Seed panel state that mirrors mid-stream refresh under CS-F3:
+    // checkpoint already set (by a replayed checkpoint event earlier in
+    // the stream) + specialist tab already running.
+    usePanelStore.setState({
+      specialistTabs: [
+        {
+          runId: "run-test",
+          agentId: "agent-a",
+          agentName: "Alice",
+          role: "Writer",
+          content: "partial content so far",
+          status: "running",
+          toolActivities: [],
+          sourceUrls: [],
+          lastAppliedWdkIdx: 5,
+        },
+      ],
+      taskStatuses: { "agent-a": "running" },
+      checkpoint: {
+        runId: "run-test",
+        agentId: "agent-a",
+        agentName: "Alice",
+        phase: "post_specialist",
+        stepIndex: 1,
+        totalSteps: 2,
+      },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: "agent-a",
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    // Replay a task_status=running event (as would happen during CS-F3
+    // full-replay from startIndex=0).
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-a",
+      agentName: "Alice",
+      status: "running",
+      runId: "run-test",
+      _wdkIdx: 3,
+    });
+
+    // Checkpoint must still be set. Pre-fix, line 588's unconditional
+    // clearCheckpoint would have set this to null and the shelf would
+    // disappear under the user — sym 1.
+    expect(usePanelStore.getState().checkpoint).not.toBeNull();
+    expect(usePanelStore.getState().checkpoint?.agentId).toBe("agent-a");
+    // Tab content must NOT have been reset (the existing content guard).
+    expect(usePanelStore.getState().specialistTabs[0].content).toBe("partial content so far");
+  });
+
+  it("DOES clear checkpoint when task_status=running arrives for a tab previously marked 'done' (genuine revision)", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Revision scenario: a specialist finished ('done'), a checkpoint was
+    // set, the user clicked Revise, the team lead redispatches — the
+    // incoming task_status=running legitimately clears the pending
+    // decision AND resets the tab for fresh content.
+    usePanelStore.setState({
+      specialistTabs: [
+        {
+          runId: "run-test",
+          agentId: "agent-a",
+          agentName: "Alice",
+          role: "Writer",
+          content: "completed prior output",
+          status: "done",
+          toolActivities: [],
+          sourceUrls: [],
+          lastAppliedWdkIdx: 100,
+        },
+      ],
+      taskStatuses: { "agent-a": "done" },
+      checkpoint: {
+        runId: "run-test",
+        agentId: "agent-a",
+        agentName: "Alice",
+        phase: "post_specialist",
+        stepIndex: 1,
+        totalSteps: 2,
+      },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: "agent-a",
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-a",
+      agentName: "Alice",
+      status: "running",
+      runId: "run-test",
+      _wdkIdx: 101,
+    });
+
+    // Revision path: checkpoint legitimately cleared + tab reset for
+    // fresh content.
+    expect(usePanelStore.getState().checkpoint).toBeNull();
+    expect(usePanelStore.getState().specialistTabs[0].content).toBe("");
+    expect(usePanelStore.getState().specialistTabs[0].status).toBe("running");
+  });
+
+  it("does NOT clear checkpoint when task_status=running arrives for a specialist with no existing tab (first dispatch)", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // First-dispatch scenario: no tab exists yet for agent-b. A replay
+    // that hits task_status=running before agent_start should not touch
+    // the checkpoint — this is not a revision, there's nothing to reset.
+    usePanelStore.setState({
+      specialistTabs: [],
+      taskStatuses: {},
+      checkpoint: {
+        runId: "run-test",
+        agentId: "agent-a",
+        agentName: "Alice",
+        phase: "post_specialist",
+        stepIndex: 1,
+        totalSteps: 2,
+      },
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(makeDeps({ initialRunId: "run-test" }));
+
+    proc.processEvent({
+      type: "task_status",
+      agentId: "agent-b",
+      agentName: "Bob",
+      status: "running",
+      runId: "run-test",
+      _wdkIdx: 2,
+    });
+
+    expect(usePanelStore.getState().checkpoint).not.toBeNull();
+  });
+});
+
+/**
+ * SSE-F2: the `checkpoint` event is genuinely terminal in most reconnect
+ * contexts (initial stream, mount-reconnect before the user resolves,
+ * Realtime-during-held trigger) — the workflow is suspended, there are
+ * no more events until resume. But in the checkpoint-resolve reconnect
+ * (opened BECAUSE the user resolved the checkpoint — panel-store
+ * transitioned from non-null to null), a replayed `checkpoint` event at
+ * cursor+1 is stale history, not a current decision point. The
+ * `skipCheckpointReplay` flag makes the handler a no-op in that
+ * context so the outer chain-reconnect advances to the actually-
+ * relevant next events (`checkpoint_resolved` + synthesis stream).
+ *
+ * Pre-fix (sym 2 in Kyle's refresh-only bug report): the flag didn't
+ * exist, every `checkpoint` event called fireTerminal + setCheckpoint,
+ * and the checkpoint-resolve reconnect's first event re-set the shelf
+ * and broke the outer loop. User had to click Continue a second time
+ * (which 409'd) to force a fresh reconnect that skipped past the stale
+ * event — that's the "flicker + 2 clicks" symptom.
+ */
+describe("sse-processor — SSE-F2 skipCheckpointReplay flag", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("default (skipCheckpointReplay=undefined): checkpoint event fires terminal + setCheckpoint", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.setState({
+      specialistTabs: [],
+      taskStatuses: {},
+      checkpoint: null,
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const onTerminal = vi.fn();
+    const proc = createSseProcessor(
+      makeDeps({ initialRunId: "run-test", onTerminal }),
+    );
+
+    proc.processEvent({
+      type: "checkpoint",
+      runId: "run-test",
+      agentId: "a1",
+      agentName: "Alice",
+      phase: "post_specialist",
+      stepIndex: 1,
+      totalSteps: 2,
+      _wdkIdx: 146,
+    });
+
+    // Both mutations fire: terminal sentinel + shelf shown.
+    expect(proc.getSawTerminal()).toBe(true);
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    expect(usePanelStore.getState().checkpoint).not.toBeNull();
+    expect(usePanelStore.getState().checkpoint?.agentId).toBe("a1");
+  });
+
+  it("skipCheckpointReplay=true: checkpoint event is a no-op (no fireTerminal, no setCheckpoint)", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    usePanelStore.setState({
+      specialistTabs: [],
+      taskStatuses: {},
+      checkpoint: null,
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const onTerminal = vi.fn();
+    const proc = createSseProcessor(
+      makeDeps({
+        initialRunId: "run-test",
+        onTerminal,
+        skipCheckpointReplay: true,
+      }),
+    );
+
+    proc.processEvent({
+      type: "checkpoint",
+      runId: "run-test",
+      agentId: "a1",
+      agentName: "Alice",
+      phase: "post_specialist",
+      stepIndex: 1,
+      totalSteps: 2,
+      _wdkIdx: 146,
+    });
+
+    // Neither mutation fires — stream continues, checkpoint stays null.
+    expect(proc.getSawTerminal()).toBe(false);
+    expect(onTerminal).not.toHaveBeenCalled();
+    expect(usePanelStore.getState().checkpoint).toBeNull();
+  });
+
+  it("skipCheckpointReplay=true: checkpoint_resolved event (the one we actually want) still fires normally", async () => {
+    const { usePanelStore } = await import("@/stores/panel-store");
+    // Simulate: user saw the shelf, clicked Continue, the POST flipped
+    // panel-store checkpoint to null synchronously, the checkpoint-
+    // resolve useEffect opened this reconnect. Server replays the stale
+    // `checkpoint` event at cursor+1 (no-op under the flag), then
+    // delivers `checkpoint_resolved` at the next index — which must
+    // still clear any future-set checkpoint (defensive no-op here since
+    // it's already null) + keep the stream going normally.
+    usePanelStore.setState({
+      specialistTabs: [],
+      taskStatuses: {},
+      checkpoint: null,
+      runHistory: [],
+      briefs: [],
+      activeRunId: "run-test",
+      activeSpecialistTab: null,
+      revisionInfo: {},
+      skeletonMode: false,
+      skeletonUserMessage: "",
+      panelOpen: true,
+      panelTab: "specialist",
+    });
+
+    const proc = createSseProcessor(
+      makeDeps({
+        initialRunId: "run-test",
+        skipCheckpointReplay: true,
+      }),
+    );
+
+    // Stale checkpoint: no-op per the flag.
+    proc.processEvent({
+      type: "checkpoint",
+      runId: "run-test",
+      agentId: "a1",
+      agentName: "Alice",
+      phase: "post_specialist",
+      stepIndex: 1,
+      totalSteps: 2,
+      _wdkIdx: 146,
+    });
+    // Then the actually-current event arrives.
+    proc.processEvent({ type: "checkpoint_resolved", runId: "run-test", _wdkIdx: 147 });
+
+    // checkpoint_resolved's clearCheckpoint path is not flag-gated and
+    // should still run. Final state: checkpoint null, sawTerminal still
+    // false (checkpoint_resolved is NOT terminal — the stream keeps
+    // going to synthesis text).
+    expect(usePanelStore.getState().checkpoint).toBeNull();
+    expect(proc.getSawTerminal()).toBe(false);
   });
 });

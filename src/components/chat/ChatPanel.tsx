@@ -126,7 +126,15 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     (
       runId: string,
       startIndex: number,
-      opts: { waitingMessage?: string; label?: string } = {},
+      opts: {
+        waitingMessage?: string;
+        label?: string;
+        /** SSE-F2: pass true for the checkpoint-resolve reconnect so a
+         *  replayed stale `checkpoint` event at cursor+1 becomes a no-op
+         *  (doesn't fireTerminal, doesn't re-set the shelf). See
+         *  sse-processor.ts. */
+        skipCheckpointReplay?: boolean;
+      } = {},
     ): (() => void) => {
       let cancelled = false;
       // 2026-04-22 fix: dedicated AbortController per reconnect. Without
@@ -193,6 +201,9 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               // the ground-truth terminal event and clears isLoading
               // immediately.
               onTerminal: () => setIsLoading(false),
+              // SSE-F2: threaded from the caller. Only the checkpoint-
+              // resolve useEffect sets this to true.
+              skipCheckpointReplay: opts.skipCheckpointReplay,
             });
 
             const res = await fetch(
@@ -215,15 +226,28 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               for (const event of events) {
                 const line = event.trim();
                 if (!line.startsWith("data: ")) continue;
+                // CS-F1: parse errors (malformed event) are expected and
+                // stay swallowed. processEvent throws are business-logic
+                // bugs — surface them with a warn so we don't mask a
+                // broken sse-processor under the same blanket catch.
+                let json: unknown;
                 try {
-                  const json = JSON.parse(line.slice(6));
+                  json = JSON.parse(line.slice(6));
+                } catch {
+                  continue; // malformed event, skip
+                }
+                try {
                   processor.processEvent(json);
                   const idx = processor.getLastWdkIdx();
                   if (idx !== undefined) {
                     saveWdkCursor(runId, idx, lastWdkIdxByRunRef.current);
                   }
-                } catch {
-                  // Non-fatal — skip malformed event, keep reading.
+                } catch (err) {
+                  console.warn(
+                    "[chat.reconnect] processEvent threw:",
+                    err instanceof Error ? err.message : err,
+                  );
+                  // Keep reading — one bad event shouldn't kill the stream.
                 }
               }
             }
@@ -377,7 +401,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     (
       runId: string,
       startIndex: number,
-      opts: { waitingMessage?: string; label?: string } = {},
+      opts: {
+        waitingMessage?: string;
+        label?: string;
+        skipCheckpointReplay?: boolean;
+      } = {},
     ): (() => void) => {
       activeChainReconnectCleanupRef.current?.();
       const cleanup = openReconnectStream(runId, startIndex, opts);
@@ -629,18 +657,27 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               !latestRun.checkpoint &&
               latestRun.wdkRunId
             ) {
-              // Stage 3.5a-3: prefer the sessionStorage cursor over a full
-              // replay from index 0 — survives hard refresh within the tab
-              // and skips past the events we already processed before the
-              // refresh. Full replay is still safe (processor dedups) but
-              // wastes bandwidth.
-              const restored = restoreWdkCursor(
-                latestRun.id,
-                lastWdkIdxByRunRef.current,
-              );
-              const resumeIdx = restored !== undefined ? restored + 1 : 0;
+              // CS-F3: mount-reconnect ALWAYS replays from startIndex=0.
+              //
+              // Why not use the sessionStorage cursor here (like the other
+              // three reconnect triggers do)? Because the DB doesn't persist
+              // mid-stream specialist content — `updateSpecialistContent` is
+              // called only at end-of-stream (workflow-steps.ts ~L1137). So
+              // on mount-hydrate the tab has `content: ""` + cursor=N, and
+              // resuming at N+1 would skip deltas 1..N forever (they're
+              // neither in the DB nor in the cursor-resume replay). Full
+              // replay from 0 rebuilds the tab correctly; wdkIdx dedup in
+              // panel-store.appendSpecialistText prevents double-applying
+              // any events the processor already flushed pre-refresh
+              // (harmless on a fresh processor with cursor=0).
+              //
+              // Other reconnect triggers (handleSend continuity, Realtime,
+              // checkpoint-resolve) keep cursor-based resume because they
+              // fire mid-stream, when the tab's lastAppliedWdkIdx is live.
+              // Only the mount path has the DB-lag asymmetry.
+              const resumeIdx = 0;
               console.log(
-                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream startIndex=${resumeIdx}`,
+                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream startIndex=${resumeIdx} (CS-F3 full replay)`,
               );
               reconnectCleanup = startTrackedReconnect(
                 latestRun.id,
@@ -886,7 +923,18 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               continue;
             }
 
-            processor.processEvent(json);
+            // CS-F1: processEvent throws are business-logic bugs. Surface
+            // them with a warn so they don't kill the whole stream via the
+            // outer catch, and don't silently hide under the JSON.parse
+            // blanket. Matches the reconnect-path shape above.
+            try {
+              processor.processEvent(json);
+            } catch (err) {
+              console.warn(
+                "[chat.post] processEvent threw:",
+                err instanceof Error ? err.message : err,
+              );
+            }
           }
         }
 
@@ -1174,6 +1222,15 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
     return startTrackedReconnect(runId, startIndex, {
       waitingMessage: "Continuing...",
       label: "reconnect",
+      // SSE-F2: this reconnect fires BECAUSE the user resolved the
+      // checkpoint (non-null → null transition above). If the cursor
+      // landed at or before the checkpoint event's wdkIdx, the server's
+      // replay will deliver that stale event first. Without this flag
+      // the sse-processor would treat it as terminal + re-set the shelf
+      // — the "flicker + 2 clicks" symptom. With the flag, the replay
+      // becomes a no-op and the outer chain-reconnect pulls
+      // `checkpoint_resolved` + the synthesis stream next.
+      skipCheckpointReplay: true,
     });
   }, [checkpoint, conversationId, startTrackedReconnect]);
 

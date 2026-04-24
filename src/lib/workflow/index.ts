@@ -130,36 +130,35 @@ export function createWorkflowModule(db: Database): WorkflowModule {
   // Stage 2 read path. Produces a WorkflowRun whose specialistOutputs come from
   // the normalized tables (workflow_specialist_outputs + friends), matching the
   // JSONB shape the UI has always consumed. If the normalized read is missing
-  // agents that the legacy JSONB column has, fall back to JSONB and warn. This
-  // catches runs where the Stage 1 dual-write dropped its shadow copy under a
-  // transient error (the .catch(warn) in the write path means it CAN fail
-  // silently — the fallback guards the read side).
+  // agents that the legacy JSONB column has, fall in the gaps from JSONB per
+  // agent — don't wholesale-discard normalized content just because JSONB knows
+  // about an agent normalized doesn't. This catches runs where the Stage 1
+  // dual-write dropped its shadow copy under a transient error (the .catch(warn)
+  // in the write path means it CAN fail silently — the per-agent merge guards
+  // the read side without sacrificing the up-to-date content for agents that
+  // are fully covered by normalized).
   //
-  // The comparison is "unique agent_ids in JSONB > normalized count" rather
-  // than "raw lengths differ" because the HITL revision path (rerunSpecialist)
-  // calls appendSpecialistOutput a second time for the same agent, appending a
-  // duplicate JSONB entry while the normalized table stays at one row per
-  // (run, agent, revision). A raw length comparison would mis-fire on every
-  // revised run; the unique-agent count correctly captures the invariant we
-  // care about: "every agent that has JSONB output has normalized output."
+  // WF-F2 (Chunk 05): pre-fix behavior was an all-or-nothing fallback — if
+  // normalized had fewer unique agents than JSONB, the ENTIRE normalized read
+  // was discarded and JSONB was returned instead. That threw away newer
+  // normalized content for agents that WERE covered, returning stale JSONB
+  // content for them. Per-agent merge preferring normalized is the correct
+  // semantic: normalized-wins for agents both tables know about; JSONB-only
+  // agents fill the gap.
   async function hydrateRun(row: WorkflowRunRow): Promise<WorkflowRun> {
     const run = rowToRun(row);
     const normalizedOutputs = await normalized.getSpecialistOutputsForRun(row.id);
     const jsonbOutputs = row.specialist_outputs ?? [];
-    const jsonbAgentCount = new Set(jsonbOutputs.map((o) => o.agentId)).size;
 
-    if (normalizedOutputs.length >= jsonbAgentCount) {
-      // Normalized covers every agent JSONB knew about (or more — post-Stage-3
-      // writes will only land in normalized). Use it.
-      run.specialistOutputs = normalizedOutputs;
-      return run;
+    const normalizedIds = new Set(normalizedOutputs.map((o) => o.agentId));
+    const jsonbOnly = jsonbOutputs.filter((o) => !normalizedIds.has(o.agentId));
+
+    if (jsonbOnly.length > 0) {
+      console.warn(
+        `[workflow.readFallback] run=${row.id} covering ${jsonbOnly.length} agent(s) from JSONB (normalized missing for these agents)`,
+      );
     }
-
-    // Normalized is missing one or more agents the JSONB saw. Fall back.
-    console.warn(
-      `[workflow.readFallback] run=${row.id} normalized=${normalizedOutputs.length} jsonb_agents=${jsonbAgentCount}; falling back to legacy JSONB`,
-    );
-    run.specialistOutputs = jsonbOutputs;
+    run.specialistOutputs = [...normalizedOutputs, ...jsonbOnly];
     return run;
   }
 
@@ -613,6 +612,16 @@ export function createWorkflowModule(db: Database): WorkflowModule {
       // briefs + kickoff_message are NOT copied forward because the WDK
       // orchestrator re-runs loadRunContext + decideRoute fresh (the route
       // decision may have been what failed — re-deciding is correct).
+      //
+      // WF-F3 (Chunk 05): a partial UNIQUE INDEX on workflow_runs(retry_of)
+      // WHERE retry_of IS NOT NULL (migration 202604230000002) turns a race
+      // of two concurrent INSERTs with the same retry_of into a 23505 on
+      // the loser. Catch that, re-SELECT the winner's row, and return it.
+      // Pattern matches saveMemory's 23505-dedup path (memory/index.ts).
+      // Do NOT reintroduce a pre-check "is there already a retry?" read
+      // before the INSERT — that would race with a concurrent caller the
+      // same way findRetryableRuns does; the DB constraint is the
+      // coordination point.
       const { data, error } = await db
         .from("workflow_runs")
         .insert({
@@ -631,8 +640,30 @@ export function createWorkflowModule(db: Database): WorkflowModule {
         })
         .select("*")
         .single();
-      if (error || !data) {
-        throw new Error(`[workflow] createRetryRun failed: ${error?.message ?? "no data"}`);
+      if (error) {
+        const isDupe =
+          (error as { code?: string }).code === "23505" ||
+          /duplicate key|unique constraint/i.test(error.message);
+        if (!isDupe) {
+          throw new Error(`[workflow] createRetryRun failed: ${error.message}`);
+        }
+        // Race: another concurrent call already created the retry for this
+        // retryOfRunId. Fetch and return that row — user sees one retry,
+        // no double-billing, caller gets the winner's run shape.
+        const { data: existing, error: lookupErr } = await db
+          .from("workflow_runs")
+          .select("*")
+          .eq("retry_of", retryOfRunId)
+          .maybeSingle();
+        if (lookupErr || !existing) {
+          throw new Error(
+            `[workflow] createRetryRun 23505 dedup lookup failed: ${lookupErr?.message ?? "row missing"}`,
+          );
+        }
+        return rowToRun(existing as WorkflowRunRow);
+      }
+      if (!data) {
+        throw new Error(`[workflow] createRetryRun failed: no row returned`);
       }
       return rowToRun(data as WorkflowRunRow);
     },

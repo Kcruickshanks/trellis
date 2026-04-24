@@ -56,6 +56,21 @@ export interface SseProcessorDeps {
    * defensive).
    */
   onTerminal?: () => void;
+  /**
+   * SSE-F2 (sym 2): set to true by the checkpoint-resolve reconnect in
+   * ChatPanel to make a replayed `checkpoint` event a true no-op. The
+   * checkpoint-resolve useEffect opens its reconnect at cursor+1 which
+   * can land on the old checkpoint event's wdkIdx (the cursor was saved
+   * at or just before that event). Without this flag, the replayed
+   * event would call `fireTerminal()` (closing the outer reconnect
+   * loop) AND `setCheckpoint(...)` (re-showing the shelf the user JUST
+   * resolved) — that's the "flicker, need 2 clicks" symptom. Default
+   * false preserves the terminal + set-state behavior for every other
+   * reconnect context (initial stream, mount-reconnect, Realtime-held
+   * trigger) where a `checkpoint` event genuinely represents "workflow
+   * is suspended, user decision pending."
+   */
+  skipCheckpointReplay?: boolean;
 }
 
 export interface SseProcessor {
@@ -102,6 +117,25 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
   // Sticky: flipped on the first terminal sentinel we observe. Never resets
   // within a single processor lifetime (each stream gets a fresh processor).
   let sawTerminal = false;
+
+  // CS-F1: flip the sticky flag BEFORE firing onTerminal, and wrap the
+  // callback in try/catch. If onTerminal throws (setIsLoading somehow in a
+  // bad state, upstream parent mid-throw), sawTerminal still flips — so
+  // openReconnectStream's `observedTerminal` gate doesn't get stuck false
+  // and leave the message input disabled forever.
+  const fireTerminal = () => {
+    const wasSticky = sawTerminal;
+    sawTerminal = true;
+    if (wasSticky) return;
+    try {
+      deps.onTerminal?.();
+    } catch (err) {
+      console.warn(
+        "[sse-processor] onTerminal threw:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  };
 
   const startFlushing = () => {
     if (flushTimer) return;
@@ -556,17 +590,33 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           const existing = tabs.find(
             (t) => t.runId === currentRunId && t.agentId === statusAgentId,
           );
-          // Reset ONLY on a genuine revision transition: the tab already
-          // exists AND is currently 'done'. Reset on an already-running tab
-          // would wipe content hydrated from the DB on page refresh — the
-          // replayed task_status=running event from the original dispatch
-          // (not a revision) should be a no-op since the tab is already
-          // running. This bug left workspace tabs stuck on the empty
-          // "Working..." placeholder after a soft-refresh mid-stream.
+          // Revision-only side effects: the tab already exists AND is
+          // currently 'done'. Two state mutations belong inside this
+          // guard — resetting tab content AND clearing the checkpoint —
+          // both are only correct on a genuine revision transition:
+          //
+          //   1. resetSpecialistTabForRevision: on an already-running tab
+          //      this would wipe content hydrated from the DB on refresh.
+          //      The replayed task_status=running event from the original
+          //      dispatch (not a revision) must be a no-op since the tab
+          //      is already running. Bug pre-fix: workspace tabs stuck on
+          //      the empty "Working..." placeholder after soft-refresh.
+          //
+          //   2. clearCheckpoint: a revision dispatch legitimately clears
+          //      any pending checkpoint (the specialist is starting fresh
+          //      work, any prior decision shelf is stale). But a REPLAYED
+          //      task_status=running from the original dispatch must NOT
+          //      clear the checkpoint — the checkpoint event that set
+          //      the shelf may have been delivered earlier in the same
+          //      replay stream. Bug pre-fix (SSE-F1): this call was
+          //      OUTSIDE the guard at line 588; under CS-F3's replay-
+          //      from-0, every task_status=running event (many of them
+          //      early in the event log, before the checkpoint event)
+          //      wiped the checkpoint, so the shelf never stabilized.
           if (existing && existing.status === "done") {
             usePanelStore.getState().resetSpecialistTabForRevision(currentRunId, statusAgentId);
+            usePanelStore.getState().clearCheckpoint();
           }
-          usePanelStore.getState().clearCheckpoint();
         }
       } else if (json.type === "source_url") {
         const targetId = (json.agentId as string | undefined) ?? currentSpecialistAgentId;
@@ -588,27 +638,36 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           });
         }
       } else if (json.type === "checkpoint") {
-        if (!sawTerminal) deps.onTerminal?.();
-        sawTerminal = true;
-        usePanelStore.getState().setCheckpoint({
-          runId: json.runId as string,
-          agentId: json.agentId as string,
-          agentName: json.agentName as string,
-          phase: json.phase as "post_specialist" | "pre_review",
-          stepIndex: json.stepIndex as number,
-          totalSteps: json.totalSteps as number,
-        });
+        // SSE-F2: when the caller is the checkpoint-resolve reconnect
+        // (a reconnect opened because `checkpoint` just transitioned
+        // from non-null to null — i.e., the user already resolved it),
+        // a replayed `checkpoint` event at the old cursor position is
+        // stale history. Skip both fireTerminal and setCheckpoint so
+        // the outer reconnect loop keeps going to the next event
+        // (`checkpoint_resolved` + whatever comes after). Any other
+        // reconnect context treats `checkpoint` as genuinely terminal.
+        if (deps.skipCheckpointReplay) {
+          // no-op: stream continues, outer chain-reconnect fires on EOF.
+        } else {
+          fireTerminal();
+          usePanelStore.getState().setCheckpoint({
+            runId: json.runId as string,
+            agentId: json.agentId as string,
+            agentName: json.agentName as string,
+            phase: json.phase as "post_specialist" | "pre_review",
+            stepIndex: json.stepIndex as number,
+            totalSteps: json.totalSteps as number,
+          });
+        }
       } else if (json.type === "checkpoint_resolved") {
         usePanelStore.getState().clearCheckpoint();
       } else if (json.type === "done") {
-        if (!sawTerminal) deps.onTerminal?.();
-        sawTerminal = true;
+        fireTerminal();
         if (currentRunId) {
           usePanelStore.getState().updateRunSummary(currentRunId, { status: "done" });
         }
       } else if (json.type === "run_failed") {
-        if (!sawTerminal) deps.onTerminal?.();
-        sawTerminal = true;
+        fireTerminal();
         const failureRunId = json.runId as string;
         const failureStep = json.step as string;
         const failureReason = json.reason as string;

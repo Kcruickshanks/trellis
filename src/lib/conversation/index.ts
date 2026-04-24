@@ -102,22 +102,31 @@ export function createConversationModule(db: Database): ConversationModule {
     conversationId: string,
     msg: NewMessage,
   ): Promise<{ id: string }> {
-    // WDK-era rows go through a partial UNIQUE index on
-    // (conversation_id, workflow_run_id, COALESCE(agent_id,'00…'), role) —
-    // see migration 202604220000001. A duplicate insert under step retry
-    // would violate the constraint. We catch the 23505 (unique_violation)
-    // and fetch the existing row's id so callers always get a valid id and
-    // don't observe retry as a failure. Legacy rows (workflow_run_id NULL)
-    // are unaffected — the partial index excludes them.
+    // Deterministic-id path (preferred for WDK-era callers): pass `msg.id`
+    // computed via `messageIdFor(kind, runId, ...)` from src/lib/uuid.ts.
+    // The INSERT writes that value as `messages.id` (overriding the
+    // column's `gen_random_uuid()` default). WDK step retries produce the
+    // same UUID and collide on the PRIMARY KEY — we catch 23505, look up
+    // the row by id, and return it. All WDK-era emit sites in
+    // orchestrator/workflow-steps.ts use this path.
+    //
+    // Legacy path (no msg.id): Postgres generates a random UUID. The
+    // pre-WDK orchestrator (src/lib/orchestrator/index.ts, retired in
+    // Stage 4) + direct user-message inserts still use this shape. There
+    // is no cross-call dedup in this path — which is correct, because
+    // the legacy orchestrator doesn't do WDK step retries.
+    const insertPayload: Record<string, unknown> = {
+      conversation_id: conversationId,
+      agent_id: msg.agentId ?? null,
+      role: msg.role,
+      content: msg.content,
+      workflow_run_id: msg.workflowRunId ?? null,
+    };
+    if (msg.id !== undefined) insertPayload.id = msg.id;
+
     const { data, error } = await db
       .from("messages")
-      .insert({
-        conversation_id: conversationId,
-        agent_id: msg.agentId ?? null,
-        role: msg.role,
-        content: msg.content,
-        workflow_run_id: msg.workflowRunId ?? null,
-      })
+      .insert(insertPayload)
       .select("id")
       .single();
 
@@ -131,25 +140,33 @@ export function createConversationModule(db: Database): ConversationModule {
       if (!isDupe) {
         throw new Error(`Failed to add message: ${error.message}`);
       }
-      // Retry landed on the dedup index — fetch the existing row's id.
-      const lookup = await db
-        .from("messages")
-        .select("id")
-        .eq("conversation_id", conversationId)
-        .eq("workflow_run_id", msg.workflowRunId ?? null)
-        .eq("role", msg.role)
-        // agent_id IS NULL for team-lead rows. Use `is` when null, else `eq`.
-        // Postgres treats NULL != NULL, so .eq('agent_id', null) wouldn't match.
-        .filter("agent_id", msg.agentId ? "eq" : "is", msg.agentId ?? null)
-        .limit(1)
-        .maybeSingle();
-      if (!lookup.data) {
-        // Very unlikely — dedup fired but row isn't findable. Re-throw.
+      // PK-collision path (deterministic-id caller): resolve by id. Only
+      // WDK-era callers that pass msg.id can reach this branch — legacy
+      // pre-WDK callers without msg.id don't produce 23505 (no partial
+      // UNIQUE index is present in prod since migration
+      // 202604220000001_messages_wdk_dedup was deleted in plan §2.4; see
+      // src/lib/uuid.ts `messageIdFor` for the keying scheme that makes
+      // retries collide on the PK).
+      if (msg.id === undefined) {
+        // Defensive: a legacy caller hitting 23505 would mean some idx
+        // was applied in this env that isn't known to the current code.
+        // Surface with a clear error rather than silently fall through
+        // to a risky lookup that might return a different logical row.
         throw new Error(
-          `Failed to add message and dedup row missing: ${error.message}`,
+          `Failed to add message (23505 without deterministic id — unexpected index): ${error.message}`,
         );
       }
-      insertedId = (lookup.data as { id: string }).id;
+      const byId = await db
+        .from("messages")
+        .select("id")
+        .eq("id", msg.id)
+        .maybeSingle();
+      if (!byId.data) {
+        throw new Error(
+          `Failed to add message and PK-dup row missing: ${error.message}`,
+        );
+      }
+      insertedId = (byId.data as { id: string }).id;
     } else {
       insertedId = (data as { id: string }).id;
     }
@@ -170,11 +187,25 @@ export function createConversationModule(db: Database): ConversationModule {
       .eq("id", conversationId);
   }
 
-  async function updateTitle(conversationId: string, title: string): Promise<void> {
-    await db
+  async function updateTitle(
+    conversationId: string,
+    title: string,
+    opts?: { onlyIfNull?: boolean },
+  ): Promise<void> {
+    // CV-F1 (Chunk 05): provisional title writes (truncated first user message
+    // from loadRunContext + legacy orchestrator) pass onlyIfNull:true so a
+    // delayed provisional call arriving after the Haiku-generated title can't
+    // overwrite it. Haiku's title-write stays unconditional. Net: whichever
+    // writer lands second, Haiku always wins.
+    let query = db
       .from("conversations")
       .update({ title, updated_at: new Date().toISOString() })
       .eq("id", conversationId);
+    if (opts?.onlyIfNull) {
+      query = query.is("title", null);
+    }
+    const { error } = await query;
+    if (error) console.warn("[conversation] updateTitle failed:", error.message);
   }
 
   async function updateProjectId(conversationId: string, projectId: string): Promise<void> {

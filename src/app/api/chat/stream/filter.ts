@@ -1,38 +1,64 @@
 /**
  * Server-side filter for WDK event replay on `/api/chat/stream`.
  *
- * When a client reconnects to a WDK run that has already advanced past
- * a checkpoint (the user clicked Continue or Revise), WDK's internal
- * event-log replay still contains the original `checkpoint` event.
- * If we forward that event to the client's sse-processor, the processor
- * will re-run `setCheckpoint(...)` and the CheckpointBar re-appears
- * with a fresh 3-minute countdown — exactly the "first click resets
- * the timer" bug Kyle reported on 2026-04-20.
+ * A WDK run's event log can contain `checkpoint` events that are STALE
+ * (from past-resolved hooks) OR LIVE (the run is currently suspended on
+ * the hook described by that event). The client's sse-processor reacts
+ * to every checkpoint event it sees — shows the CheckpointBar + fires
+ * `fireTerminal()` — so forwarding stale checkpoints would re-show a
+ * shelf the user already dismissed.
  *
- * This filter drops stale checkpoint events based on the run's current
- * DB status. Checkpoint events are dropped UNLESS `runStatus === 'held'`
- * — meaning the run is still suspended on a hook and the client legit-
- * imately needs to see the bar. Everything else passes through
- * unchanged, including `checkpoint_resolved` (which is informational
- * and idempotent in the processor).
+ * **Freshness contract:** a checkpoint event is LIVE iff the run's
+ * current DB state has a matching checkpoint — i.e.,
+ * `run.checkpoint?.stepIndex === event.stepIndex`. Anything else (run
+ * has already moved past, run never reached it, event is from an
+ * earlier resolved checkpoint) is stale.
  *
- * This is defense-in-depth alongside the client-side sessionStorage
- * cursor (src/components/chat/wdk-cursor-store.ts). The cursor means
- * the reconnect usually asks for `startIndex > staleCheckpointIdx` so
- * the stale event isn't replayed at all. When the cursor isn't
- * available (fresh tab, private mode, storage error), this filter
- * ensures the bar doesn't wrongly re-appear.
+ * **Why not just check `runStatus === "held"`:** two checkpoints in a
+ * single run (interactive mode has both post_specialist and pre_review
+ * decision points) share the same "held" status. Without stepIndex
+ * matching, the earlier checkpoint would wrongly pass as "live" when
+ * replaying through the second suspend.
+ *
+ * **Why we re-read per event, not at stream-open:** the runStatusAtOpen
+ * snapshot approach had a bug Kyle hit on 2026-04-23 (sym 1). A mount-
+ * reconnect that opens during an actively-running specialist reads
+ * `status="running"` at open time. The workflow later transitions to
+ * `held` and emits a `checkpoint` event. The open-time snapshot still
+ * said "running", so the filter wrongly dropped the LIVE checkpoint —
+ * and the shelf never appeared client-side until a manual re-refresh
+ * hydrated it from DB state. Re-reading per checkpoint event adds one
+ * DB roundtrip per checkpoint (checkpoints are rare — at most a couple
+ * per run), which is a negligible cost for correctness.
+ *
+ * Non-checkpoint events (text, tool_activity, source_url, agent_start/
+ * done, done, run_failed, checkpoint_resolved) are always safe to
+ * forward and bypass this filter entirely.
  */
 
-export function isStaleCheckpoint(
+interface CheckpointFreshnessInput {
+  currentStepIndex: number | null | undefined;
+}
+
+export function isStaleCheckpointEvent(
   event: unknown,
-  runStatus: string | null | undefined,
+  freshness: CheckpointFreshnessInput,
 ): boolean {
-  // If the run is currently held, the checkpoint is live — pass through.
-  if (runStatus === "held") return false;
-  // Only checkpoint events can be stale by this mechanism. Everything
-  // else (text, tool_activity, source_url, agent_start/done, done,
-  // run_failed, checkpoint_resolved) is always safe to forward.
   if (typeof event !== "object" || event === null) return false;
-  return (event as { type?: string }).type === "checkpoint";
+  if ((event as { type?: string }).type !== "checkpoint") return false;
+  // No current live checkpoint in DB → the event in the replay log is
+  // from a past-resolved suspend or the run has already finished.
+  if (freshness.currentStepIndex === null || freshness.currentStepIndex === undefined) {
+    return true;
+  }
+  const eventStepIndex = (event as { stepIndex?: number }).stepIndex;
+  if (typeof eventStepIndex !== "number") {
+    // Malformed event — be conservative and let it through. The client
+    // processor's messageId-style dedup / idempotence guards should
+    // prevent UI regressions.
+    return false;
+  }
+  // Match: this checkpoint event corresponds to the currently-live
+  // suspend. LIVE — forward so the client shows the bar.
+  return eventStepIndex !== freshness.currentStepIndex;
 }

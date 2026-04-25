@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   assembleDirectHandoff,
   assembleAgentHandoff,
@@ -471,6 +471,246 @@ describe("assembleAgentHandoff", () => {
         const matches = envelope.systemPrompt.match(new RegExp(escaped, "g"));
         expect(matches?.length ?? 0).toBe(1);
       }
+    }
+  });
+
+  // ----------------------------------------------------------------------
+  // Slim voice block (Chunk 0 — voice-block-for-specialists tactical patch).
+  //
+  // Writer / Reviewer / Strategist archetypes get the slim block injected
+  // between SPECIALIST_VERIFICATION_PROTOCOL and SPECIALIST_GUARDRAIL.
+  // Researcher / Analyst / Engineer don't — their deliverables aren't prose
+  // and their archetype protocols already govern output shape.
+  // ----------------------------------------------------------------------
+
+  it("Writer dispatches receive the slim voice block (How to sound human header + bullets)", () => {
+    const writer = {
+      ...contentTeam.agents[0],
+      archetype: "writer" as const,
+      name: "Test-Writer",
+      role: "Writer",
+      systemPrompt: "You are Test-Writer.",
+    };
+    const envelope = assembleAgentHandoff(writer, "Write a blog post", history, []);
+    expect(envelope.systemPrompt).toContain("## Voice & Tone");
+    expect(envelope.systemPrompt).toContain("How to sound human, not AI-ish:");
+    expect(envelope.systemPrompt).toContain("em-dash tic");
+  });
+
+  it("Reviewer dispatches receive the slim voice block", () => {
+    const reviewer = {
+      ...contentTeam.agents[0],
+      archetype: "reviewer" as const,
+      name: "Test-Reviewer",
+      role: "Reviewer",
+      systemPrompt: "You are Test-Reviewer.",
+    };
+    const envelope = assembleAgentHandoff(reviewer, "Review my draft", history, []);
+    expect(envelope.systemPrompt).toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Strategist dispatches receive the slim voice block", () => {
+    const strategist = {
+      ...contentTeam.agents[0],
+      archetype: "strategist" as const,
+      name: "Test-Strategist",
+      role: "Strategist",
+      systemPrompt: "You are Test-Strategist.",
+    };
+    const envelope = assembleAgentHandoff(strategist, "Plan Q4", history, []);
+    expect(envelope.systemPrompt).toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Researcher dispatches do NOT receive the slim voice block (deliverable is reference doc, not prose)", () => {
+    const researcher = {
+      ...contentTeam.agents[0],
+      archetype: "researcher" as const,
+      name: "Test-Researcher",
+      role: "Researcher",
+      systemPrompt: "You are Test-Researcher.",
+    };
+    const envelope = assembleAgentHandoff(researcher, "Research X", history, []);
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+    expect(envelope.systemPrompt).not.toContain("em-dash tic");
+  });
+
+  it("Analyst dispatches do NOT receive the slim voice block (deliverable is data, not prose)", () => {
+    const analyst = {
+      ...contentTeam.agents[0],
+      archetype: "analyst" as const,
+      name: "Test-Analyst",
+      role: "Analyst",
+      systemPrompt: "You are Test-Analyst.",
+    };
+    const envelope = assembleAgentHandoff(analyst, "Analyze Q3", history, []);
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Engineer dispatches do NOT receive the slim voice block (deliverable is code, not prose)", () => {
+    const engineer = {
+      ...contentTeam.agents[0],
+      archetype: "engineer" as const,
+      name: "Test-Engineer",
+      role: "Engineer",
+      systemPrompt: "You are Test-Engineer.",
+    };
+    const envelope = assembleAgentHandoff(engineer, "Build a script", history, []);
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+  });
+
+  it("team-lead dispatches do NOT receive the slim voice block via this path (team lead has its own voice path)", () => {
+    const teamLead = {
+      ...contentTeam.agents[0],
+      isTeamLead: true,
+      archetype: "team_lead" as const,
+      name: "Test-TeamLead",
+    };
+    const envelope = assembleAgentHandoff(teamLead, "Hi", history, []);
+    // Team-lead path goes through `assembleDirectHandoff` / `assembleSynthesisHandoff` etc
+    // which inject buildVoiceBlock when displayName is provided. The specialist-handoff
+    // path here MUST stay clean — buildSpecialistVoiceBlock is gated on prose-archetypes,
+    // and team_lead is excluded.
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+  });
+
+  it("agents with no archetype set do NOT receive the slim voice block (defensive default)", () => {
+    const agentNoArchetype = {
+      ...contentTeam.agents[0],
+      archetype: undefined,
+      name: "Test-NoArchetype",
+      systemPrompt: "You are Test-NoArchetype.",
+    };
+    const envelope = assembleAgentHandoff(agentNoArchetype, "do something", history, []);
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+  });
+
+  it("slim voice block sits AFTER the verification protocol and BEFORE the specialist guardrail", () => {
+    const writer = {
+      ...contentTeam.agents[0],
+      archetype: "writer" as const,
+      name: "Test-Writer",
+      role: "Writer",
+      systemPrompt: "You are Test-Writer.",
+    };
+    const envelope = assembleAgentHandoff(writer, "Write", history, []);
+    const verificationIdx = envelope.systemPrompt.indexOf("## Verification Protocol (Specialist)");
+    const voiceIdx = envelope.systemPrompt.indexOf("How to sound human, not AI-ish:");
+    const guardrailIdx = envelope.systemPrompt.indexOf("IMPORTANT — Specialist Rules");
+    expect(verificationIdx).toBeGreaterThan(-1);
+    expect(voiceIdx).toBeGreaterThan(verificationIdx);
+    expect(guardrailIdx).toBeGreaterThan(voiceIdx);
+  });
+
+  it("slim voice block includes the PCP communication_style line when present", () => {
+    const writer = {
+      ...contentTeam.agents[0],
+      archetype: "writer" as const,
+      name: "Test-Writer",
+      role: "Writer",
+      systemPrompt: "You are Test-Writer.",
+    };
+    const sections = [makeSection("communication_style", "Casual, contraction-friendly, no jargon")];
+    const envelope = assembleAgentHandoff(writer, "Write", history, [], sections);
+    expect(envelope.systemPrompt).toContain("Casual, contraction-friendly, no jargon");
+    expect(envelope.systemPrompt).toContain("Match this user's preferred communication style");
+  });
+
+  it("slim voice block omits the communication_style line when PCP doesn't have one", () => {
+    const writer = {
+      ...contentTeam.agents[0],
+      archetype: "writer" as const,
+      name: "Test-Writer",
+      role: "Writer",
+      systemPrompt: "You are Test-Writer.",
+    };
+    const envelope = assembleAgentHandoff(writer, "Write", history, []);
+    // Default-tone fallback that the FULL voice block adds for conversational
+    // surfaces does NOT appear in the slim block — specialist deliverables
+    // don't need a generic tone calibration.
+    expect(envelope.systemPrompt).not.toContain("Default tone:");
+    expect(envelope.systemPrompt).not.toContain("warm, direct, concise");
+  });
+
+  // ----------------------------------------------------------------------
+  // Soft 4500-token prompt-budget guard (Chunk 0).
+  // ----------------------------------------------------------------------
+
+  it("budget guard does NOT fire on a normal-sized writer dispatch (no warn, no trim)", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const writer = {
+        ...contentTeam.agents[0],
+        archetype: "writer" as const,
+        name: "Test-Writer",
+        role: "Writer",
+        systemPrompt: "You are Test-Writer.",
+      };
+      assembleAgentHandoff(writer, "Write a short post", history, []);
+      const budgetWarns = warnSpy.mock.calls.filter((c) =>
+        typeof c[0] === "string" && c[0].startsWith("[prompt-assembler.budget-"),
+      );
+      expect(budgetWarns).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("budget guard trims the low-confidence memory subsection when over budget and logs a structured warn", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const writer = {
+        ...contentTeam.agents[0],
+        archetype: "writer" as const,
+        name: "Test-Writer",
+        role: "Writer",
+        systemPrompt: "You are Test-Writer.",
+      };
+      // Synthesize a memory block that pushes the prompt over 4500 tokens.
+      // The block must contain the literal LOW_CONFIDENCE header so the guard
+      // recognizes a trim target. Body is irrelevant — only the bytes count.
+      const lowConfHeader = "[Relevant context you're less sure about — confirm with the user if useful]";
+      const lowConfBody = "- low-confidence memory line that adds bulk\n".repeat(400);
+      const highConf = "[Lessons — always follow these]\n- A high-confidence lesson\n";
+      const memoryBlock = `\n\n## What You Remember\n${highConf}\n\n${lowConfHeader}\n${lowConfBody}`;
+
+      const envelope = assembleAgentHandoff(writer, "task", history, [], undefined, memoryBlock);
+
+      // High-confidence lesson MUST survive the trim.
+      expect(envelope.systemPrompt).toContain("A high-confidence lesson");
+      // Low-confidence subsection MUST NOT appear in the final prompt.
+      expect(envelope.systemPrompt).not.toContain(lowConfHeader);
+      expect(envelope.systemPrompt).not.toContain("low-confidence memory line that adds bulk");
+
+      // Structured warn fired with the trim signal.
+      const trimWarns = warnSpy.mock.calls.filter(
+        (c) => typeof c[0] === "string" && c[0] === "[prompt-assembler.budget-trim]",
+      );
+      expect(trimWarns.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("budget guard logs an overflow warn when over budget with no low-confidence subsection to trim", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const writer = {
+        ...contentTeam.agents[0],
+        archetype: "writer" as const,
+        name: "Test-Writer",
+        role: "Writer",
+        // Inflate the systemPrompt itself so we go over budget without any
+        // memory block — guarantees the strip path can't apply, exercising
+        // the overflow-only branch.
+        systemPrompt: `You are Test-Writer.\n${"PADDING ".repeat(2500)}`,
+      };
+      assembleAgentHandoff(writer, "task", history, []);
+      const overflowWarns = warnSpy.mock.calls.filter(
+        (c) => typeof c[0] === "string" && c[0] === "[prompt-assembler.budget-overflow]",
+      );
+      expect(overflowWarns.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });
@@ -1141,6 +1381,96 @@ describe("assembleRevisionHandoff", () => {
     const teamLead = { ...riley, isTeamLead: true };
     const envelope = assembleRevisionHandoff(teamLead, "Explain AI", "Initial output", "Add more examples");
     expect(envelope.systemPrompt).not.toContain("## Verification Protocol (Specialist)");
+  });
+
+  // ----------------------------------------------------------------------
+  // Slim voice block on revisions — must mirror the dispatch-side gating.
+  // Revisions to prose-archetype specialists need the same anti-AI-ish
+  // discipline as fresh dispatches (especially the second-pass tone fixes
+  // Kyle does most often: "make this less AI-sounding").
+  // ----------------------------------------------------------------------
+
+  it("Writer revisions receive the slim voice block", () => {
+    const writer = {
+      ...riley,
+      archetype: "writer" as const,
+      name: "Test-Writer",
+      role: "Writer",
+      systemPrompt: "You are Test-Writer.",
+    };
+    const envelope = assembleRevisionHandoff(writer, "Write", "Initial draft", "Less formal please");
+    expect(envelope.systemPrompt).toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Reviewer revisions receive the slim voice block", () => {
+    const reviewer = {
+      ...riley,
+      archetype: "reviewer" as const,
+      name: "Test-Reviewer",
+      role: "Reviewer",
+      systemPrompt: "You are Test-Reviewer.",
+    };
+    const envelope = assembleRevisionHandoff(reviewer, "Review", "Initial review", "Make it sharper");
+    expect(envelope.systemPrompt).toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Strategist revisions receive the slim voice block", () => {
+    const strategist = {
+      ...riley,
+      archetype: "strategist" as const,
+      name: "Test-Strategist",
+      role: "Strategist",
+      systemPrompt: "You are Test-Strategist.",
+    };
+    const envelope = assembleRevisionHandoff(strategist, "Plan", "Initial plan", "Tighten the recs");
+    expect(envelope.systemPrompt).toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Researcher revisions do NOT receive the slim voice block", () => {
+    const envelope = assembleRevisionHandoff(riley, "Research", "Initial research", "Add more sources");
+    // Riley is the Researcher in contentTeam.agents[0].
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Analyst revisions do NOT receive the slim voice block", () => {
+    const analyst = {
+      ...riley,
+      archetype: "analyst" as const,
+      name: "Test-Analyst",
+      role: "Analyst",
+      systemPrompt: "You are Test-Analyst.",
+    };
+    const envelope = assembleRevisionHandoff(analyst, "Analyze", "Initial analysis", "Add cohort split");
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+  });
+
+  it("Engineer revisions do NOT receive the slim voice block", () => {
+    const engineer = {
+      ...riley,
+      archetype: "engineer" as const,
+      name: "Test-Engineer",
+      role: "Engineer",
+      systemPrompt: "You are Test-Engineer.",
+    };
+    const envelope = assembleRevisionHandoff(engineer, "Build", "Initial code", "Refactor");
+    expect(envelope.systemPrompt).not.toContain("How to sound human, not AI-ish:");
+  });
+
+  it("slim voice block on revisions sits AFTER verification protocol and BEFORE specialist guardrail", () => {
+    const writer = {
+      ...riley,
+      archetype: "writer" as const,
+      name: "Test-Writer",
+      role: "Writer",
+      systemPrompt: "You are Test-Writer.",
+    };
+    const envelope = assembleRevisionHandoff(writer, "Write", "Initial", "Less formal");
+    const verificationIdx = envelope.systemPrompt.indexOf("## Verification Protocol (Specialist)");
+    const voiceIdx = envelope.systemPrompt.indexOf("How to sound human, not AI-ish:");
+    const guardrailIdx = envelope.systemPrompt.indexOf("IMPORTANT — Specialist Rules");
+    expect(verificationIdx).toBeGreaterThan(-1);
+    expect(voiceIdx).toBeGreaterThan(verificationIdx);
+    expect(guardrailIdx).toBeGreaterThan(voiceIdx);
   });
 });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildVoiceBlock } from "../voice-block";
+import { buildVoiceBlock, buildSpecialistVoiceBlock } from "../voice-block";
 import type { ContextSection } from "../context-profile/types";
 
 function makeSection(
@@ -127,5 +127,107 @@ describe("buildVoiceBlock", () => {
   it("is always append-safe (starts with blank lines for clean concatenation)", () => {
     const block = buildVoiceBlock("Kyle");
     expect(block.startsWith("\n\n")).toBe(true);
+  });
+});
+
+describe("buildSpecialistVoiceBlock", () => {
+  it("returns separate staticRules and communicationStyleLine fields", () => {
+    const result = buildSpecialistVoiceBlock();
+    // Shape pin — Chunk 0.5 will land staticRules in the cached prefix and
+    // communicationStyleLine in the variable suffix. Caller must be able to
+    // address both halves independently.
+    expect(typeof result.staticRules).toBe("string");
+    expect(result.communicationStyleLine === null || typeof result.communicationStyleLine === "string").toBe(true);
+  });
+
+  it("staticRules includes the Voice & Tone header + 'How to sound human' introducer", () => {
+    const { staticRules } = buildSpecialistVoiceBlock();
+    expect(staticRules).toContain("## Voice & Tone");
+    expect(staticRules).toContain("How to sound human, not AI-ish:");
+  });
+
+  it("staticRules includes all 8 anti-AI-ish bullet rules", () => {
+    const { staticRules } = buildSpecialistVoiceBlock();
+    // Each bullet's signature substring — drawn from the same constant
+    // shared with buildVoiceBlock.
+    expect(staticRules).toContain("I'd be happy to");
+    expect(staticRules).toContain("Great question!");
+    expect(staticRules).toContain("As an AI, I");
+    expect(staticRules).toContain("meta-narration");
+    expect(staticRules).toContain("fluffy hedging");
+    expect(staticRules).toContain("Use \"I\" naturally");
+    expect(staticRules).toContain("emoji unless the user uses them first");
+    expect(staticRules).toContain("em-dash tic");
+  });
+
+  it("staticRules EXCLUDES the identity-question handling section (specialists don't field 'who am I?' questions)", () => {
+    const { staticRules } = buildSpecialistVoiceBlock();
+    expect(staticRules).not.toContain("who am I?");
+    expect(staticRules).not.toContain("worked with them for months");
+    expect(staticRules).not.toContain("profile-dump pattern");
+  });
+
+  it("staticRules EXCLUDES the warmth-from-substance section (specialists don't reference user profile)", () => {
+    const { staticRules } = buildSpecialistVoiceBlock();
+    expect(staticRules).not.toContain("Warmth comes from substance");
+    expect(staticRules).not.toContain("I remember you");
+    expect(staticRules).not.toContain("Being known should feel like");
+  });
+
+  it("staticRules EXCLUDES the name-greeting paragraph (specialists never address user directly)", () => {
+    const { staticRules } = buildSpecialistVoiceBlock();
+    expect(staticRules).not.toContain("The user's name is");
+    expect(staticRules).not.toContain("Greet them by name");
+  });
+
+  it("staticRules EXCLUDES the default-tone fallback (no generic communication-style filler for specialists)", () => {
+    const { staticRules } = buildSpecialistVoiceBlock();
+    expect(staticRules).not.toContain("Default tone:");
+    expect(staticRules).not.toContain("warm, direct, concise");
+  });
+
+  it("staticRules is identical regardless of contextSections (cache-stability invariant for Chunk 0.5)", () => {
+    const a = buildSpecialistVoiceBlock();
+    const b = buildSpecialistVoiceBlock([]);
+    const c = buildSpecialistVoiceBlock([makeSection("communication_style", "Direct")]);
+    const d = buildSpecialistVoiceBlock([makeSection("identity", "Marketing director")]);
+    expect(a.staticRules).toBe(b.staticRules);
+    expect(a.staticRules).toBe(c.staticRules);
+    expect(a.staticRules).toBe(d.staticRules);
+  });
+
+  it("communicationStyleLine is null when no contextSections are provided", () => {
+    expect(buildSpecialistVoiceBlock().communicationStyleLine).toBeNull();
+    expect(buildSpecialistVoiceBlock([]).communicationStyleLine).toBeNull();
+  });
+
+  it("communicationStyleLine is null when contextSections lack a communication_style entry", () => {
+    const sections = [
+      makeSection("identity", "Marketing director at a SaaS company"),
+      makeSection("goals_and_priorities", "Scaling content output"),
+    ];
+    expect(buildSpecialistVoiceBlock(sections).communicationStyleLine).toBeNull();
+  });
+
+  it("communicationStyleLine is null when communication_style is empty/whitespace", () => {
+    expect(
+      buildSpecialistVoiceBlock([makeSection("communication_style", "")]).communicationStyleLine,
+    ).toBeNull();
+    expect(
+      buildSpecialistVoiceBlock([makeSection("communication_style", "   ")]).communicationStyleLine,
+    ).toBeNull();
+  });
+
+  it("communicationStyleLine is populated when PCP has a non-empty communication_style", () => {
+    const sections = [makeSection("communication_style", "Brief and direct, skip the caveats")];
+    const { communicationStyleLine } = buildSpecialistVoiceBlock(sections);
+    expect(communicationStyleLine).not.toBeNull();
+    expect(communicationStyleLine).toContain("Brief and direct, skip the caveats");
+    expect(communicationStyleLine).toContain("Match this user's preferred communication style");
+  });
+
+  it("staticRules starts with a leading double-newline (append-safe for splicing into composed prompts)", () => {
+    const { staticRules } = buildSpecialistVoiceBlock();
+    expect(staticRules.startsWith("\n\n")).toBe(true);
   });
 });

@@ -48,6 +48,72 @@ describe("directAnswerPrompt", () => {
   });
 });
 
+describe("buildBaseDirectPrompt — Chunk 0.6 silent-substitution rule", () => {
+  // The static `directAnswerPrompt` exported above IS the result of
+  // `buildBaseDirectPrompt("Trellis")`, so it's the canonical fixture for
+  // testing the silent-substitution section's presence + shape.
+
+  it("includes the 'When you can't verify a user-named specific' section header", () => {
+    expect(directAnswerPrompt).toContain("## When you can't verify a user-named specific");
+  });
+
+  it("warns against silent substitution with adjacent/older alternatives", () => {
+    expect(directAnswerPrompt).toMatch(/DO NOT make confident claims about adjacent or older alternatives/);
+    // The two illustrative fail patterns from master plan §4.6.2 / §6.11.
+    expect(directAnswerPrompt).toContain("the latest is X");
+    expect(directAnswerPrompt).toContain("their newer model Y");
+  });
+
+  it("references the Temporal Context block for the staleness rationale", () => {
+    expect(directAnswerPrompt).toContain("Temporal Context");
+  });
+
+  it("offers the Researcher dispatch path when a Researcher is on the team", () => {
+    expect(directAnswerPrompt).toMatch(/want me to have a Researcher look into it/);
+  });
+
+  it("names the missingRole / Researcher-gap path when no Researcher is on the team", () => {
+    expect(directAnswerPrompt).toContain("missingRole");
+    // The user-facing wording that flows when missingRole fires.
+    expect(directAnswerPrompt).toMatch(/Researcher gap|invite the user to confirm or share a source/);
+  });
+
+  it("explicitly names the symmetric specialist rule for cross-surface contract visibility", () => {
+    expect(directAnswerPrompt).toMatch(/applies symmetrically to your specialists/);
+    expect(directAnswerPrompt).toMatch(/highest-severity failure class on EVERY surface/);
+  });
+
+  it("self-check footer covers the verification gap, not just delegation phrasing", () => {
+    expect(directAnswerPrompt).toMatch(/replace that claim with the verification offer/);
+  });
+
+  it("preserves the existing direct-vs-dispatch + length-cap rules (regression)", () => {
+    // Sanity: the silent-substitution section did NOT replace the existing
+    // direct-mode rules. The base prompt still names the 1-3 paragraphs cap
+    // and the no-delegation-language rule.
+    expect(directAnswerPrompt).toContain("typically 1-3 paragraphs");
+    expect(directAnswerPrompt).toMatch(/Do NOT write delegation language/);
+  });
+
+  it("uses the team-lead's name in the dynamic build, not 'Trellis'", () => {
+    const team: TeamTemplate = {
+      id: "named-team",
+      name: "Named Team",
+      description: "",
+      agents: [
+        {
+          id: "lead", name: "Riker", role: "Team Lead",
+          systemPrompt: "you are riker", model: "claude-sonnet-4-20250514", isTeamLead: true,
+        },
+      ],
+    };
+    const prompt = buildDirectAnswerPrompt(team);
+    expect(prompt).toContain("You are Riker");
+    // Silent-substitution section still injected on the named-lead path.
+    expect(prompt).toContain("## When you can't verify a user-named specific");
+  });
+});
+
 describe("buildDirectAnswerPrompt", () => {
   it("uses the team lead name when a team lead agent exists", () => {
     const team: TeamTemplate = {

@@ -28,6 +28,13 @@ interface WdkStartParams {
   activeRunId: string | null;
   resumeRunId: string | null;
   retryOfRunId: string | null;
+  /** Chunk 0.6 Temporal Context — see types.ts RoutingContext for full doc. */
+  currentDate: string | null;
+  trainingCutoff: string | null;
+  monthsElapsedSinceCutoff: number | null;
+  /** Chunk 0.6 Project Context — see types.ts RoutingContext. */
+  projectName: string | null;
+  projectBrief: string | null;
 }
 
 const sseHeaders = {
@@ -105,6 +112,11 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
       message: params.message,
       executionMode: params.executionMode,
       displayName: params.displayName,
+      currentDate: params.currentDate,
+      trainingCutoff: params.trainingCutoff,
+      monthsElapsedSinceCutoff: params.monthsElapsedSinceCutoff,
+      projectName: params.projectName,
+      projectBrief: params.projectBrief,
       activeRunId: params.activeRunId,
       resumeRunId: params.resumeRunId,
       retryOfRunId: params.retryOfRunId,

@@ -66,6 +66,14 @@ function makeParams(overrides: Partial<Parameters<typeof startWdkOrchestratorRun
     projectId: null,
     executionMode: "interactive" as const,
     displayName: "Kyle",
+    // Chunk 0.6 — Temporal/Project Context fields. Tests pass null to keep
+    // the WDK plumbing exercise focused on the handoff persistence behavior;
+    // assembler-side temporal-block tests live in prompt-assembler.test.ts.
+    currentDate: null,
+    trainingCutoff: null,
+    monthsElapsedSinceCutoff: null,
+    projectName: null,
+    projectBrief: null,
     activeRunId: null,
     resumeRunId: null,
     retryOfRunId: null,

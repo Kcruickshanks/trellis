@@ -133,6 +133,55 @@ All architecture decisions, trade-offs, and "why we did it this way" notes. Orga
 
 ## [prompts]
 
+### ⭐ Team-lead silent-substitution rule + global Temporal/Project Context (Option C Chunk 0.6, 2026-04-25)
+
+Kyle's Chunk 0 preview test (2026-04-25) asked the team lead to write a blog post about GPT-5.5 — a model OpenAI announced the previous Saturday. Riker (the team lead) responded: *"Kyle, I don't see any official announcements about GPT-5.5 from OpenAI yet. Their latest major release is GPT-4o, with some newer models like o1 focusing on reasoning capabilities."* Two things in one response. Good: paused instead of routing to Alex with a hallucinated brief. **Bad: confidently asserted training-data facts (*"GPT-4o is latest"* / *"newer models like o1"*) that were ~15 months stale by 2026-04-25.** This is the SPECIALIST_GUARDRAIL silent-substitution failure mode applied to the team-lead direct-answer surface, which had no equivalent rule. Master plan §4.6 + §6.11.
+
+Three structural gaps diagnosed:
+1. **Silent-substitution rule didn't apply to team-lead direct mode.** SPECIALIST_GUARDRAIL bans silent substitution for specialists; `buildBaseDirectPrompt` had rules for delegation language, length caps, no-promising-restart — but no rule for "what to do when the user names a specific subject you cannot verify." So Sonnet defaulted to its training-data prior and confidently filled the gap with adjacent facts.
+2. **No current-date injection anywhere in the prompt stack.** Grep of the entire codebase pre-Chunk-0.6 returned zero hits for `currentDate` / `Today's date` / `new Date()` in prompt construction. Every prompt operated entirely on training-data prior with no anchor to "now." That's why Riker could confidently say "GPT-4o is latest" — it had no signal that today is 2026-04-25 and the model's reliable knowledge cutoff is January 2025.
+3. **No team-lead verification capability.** Team lead generates text, has no fact-check tools in direct mode. Even if it recognized "I'm uncertain about GPT-5.5," it had no way to close the gap before producing the response.
+
+**Chunk 0.6 closes Gaps 1 + 2. Gap 3 (architectural verification capability) is Sprint V (master plan §14.1).**
+
+**What shipped (3-layer fix):**
+
+- **Layer 1 — Silent-substitution rule extended to team-lead direct mode.** New section in `buildBaseDirectPrompt` (`content-team.ts`) titled "## When you can't verify a user-named specific". Mirrors SPECIALIST_GUARDRAIL bullet 1 for the conversational surface — same RULE, different voice. Names the verification offer ("could you share a link, or want me to have a Researcher look into it?"), the routing-decision affordance (`route="dispatch"` with a verify-X brief if Researcher present, `missingRole="researcher"` otherwise), and explicitly references the symmetric specialist rule for cross-surface contract visibility. Single-source-of-truth principle preserved by structural inheritance, NOT by copy-pasting identical wording.
+
+- **Layer 2 — Global Temporal Context primitive.** New helper `buildTemporalContextBlock(ctx)` in `prompt-assembler.ts`. `compileSystemPrompt` gains a 4th optional param `temporal?: TemporalProjectContext` with `currentDate` ("Saturday, April 25, 2026"), `trainingCutoff` ("January 2025"), `monthsElapsedSinceCutoff` (15). Block injects AFTER Platform Context, BEFORE the PCP block. Same block also injects in the four assemblers that bypass `compileSystemPrompt` (`assembleDirectHandoff`, `assembleSynthesisHandoff`, `assembleReviewHandoff`, `assembleAgentHandoff` via threading, `assembleRevisionHandoff` via threading) so EVERY model interaction is anchored to "now". Block prose: *"Today is [date]. Your training data has a cutoff of [cutoff] — that's [N] months before today. When the user names a subject that changes frequently (products, prices, versions, policy, news, sports rosters, public figures' roles, current events), assume your knowledge may be stale and verify before asserting."*
+
+- **Layer 3 — Active project name (when in scope).** New helper `buildProjectContextBlock(ctx)`. Renders `## Project Context\nYou're working in the user's "[Name]" project. [optional brief.]` after Temporal Context. Already implicit via the +0.3 RRF memory boost; making it explicit gives Sonnet a coherence frame for long conversations within a project.
+
+**Plumbing — `MODEL_TRAINING_CUTOFFS` + adapter threading.**
+
+- New file `src/lib/agent-execution/model-cutoffs.ts` exporting `MODEL_TRAINING_CUTOFFS` (Sonnet 4 = "January 2025", Haiku 4.5 = "February 2025"), `DEFAULT_TRAINING_CUTOFF`, `getTrainingCutoff(modelId)`, `formatCurrentDate(date)`, `monthsSinceCutoff(date, cutoff)`. **Values are Anthropic's published *reliable knowledge* cutoffs, not raw training-data cutoffs** — that's the date past which the model should NOT be confident, which is exactly what we want anchored. (Anthropic itself uses these cutoffs in Claude's own injected system prompt.) Constant name keeps `MODEL_TRAINING_CUTOFFS` for parity with the chunk plan's wording; comment in the file documents the distinction.
+- API adapter (`src/app/api/chat/route.ts` + `src/app/api/chat/retry/route.ts`) computes the four temporal fields ONCE per request via the helpers + `projectModule.getProject(projectId)?.name` for project name. Threads through `HandleMessageOptions` (legacy path) and `WdkStartParams → OrchestratorWorkflowInput` (WDK path) into the orchestrator. Orchestrator (Layer 1) bundles into `RoutingContext.{currentDate, trainingCutoff, monthsElapsedSinceCutoff, projectName, projectBrief}`; `temporalFromCtx(ctx)` / `temporalFromInput(input)` extract the assembler-shaped subset.
+- **Layer 2 isolation preserved**: orchestrator does NOT compute `new Date()` itself, does NOT import `agent-execution/model-cutoffs.ts`, does NOT call `projectModule`. Adapter computes; orchestrator threads strings; assemblers consume. Mirrors `displayName`'s threading pattern exactly.
+
+**Why this is non-band-aid (architectural reasoning):**
+
+1. **Layer 1 mirrors an existing CLAUDE.md ⭐ invariant.** SPECIALIST_GUARDRAIL bullet 1's "flag, don't substitute" rule extends to the team-lead conversational surface as a structurally-equivalent failure mode in a different surface — single-source-of-truth principle preserved by extending the rule's scope, not by copy-pasting wording.
+2. **Layer 2 fills a structural gap that affects every model interaction.** No date / no cutoff = every prompt operates on training-data prior with no anchor to "now". Adding it isn't a workaround — it's restoring context that should be present in every prompt by default. The gap was silent: tests passed, prompts compiled, voice rules fired — but every output was secretly stale-anchored.
+3. **Layer 3 (architectural verification) is the deeper fix that prevents the class entirely.** Sprint V's expanded scope (master plan §14.1) ships `subjectVerificationNeeded` extension to `team_lead_decision` + a pre-response Exa call. Chunk 0.6 is the prerequisite prompt + context cleanup before that architectural work lands — without 0.6, Sprint V would inherit the same broken substrate and have to fix it as a sub-task anyway.
+
+The combination is: rule + context for now, capability later. Together they form the global fix; alone, each is partial.
+
+**What's deferred:**
+
+- **Architectural team-lead verification capability (Layer 3).** Sprint V's expanded scope per master plan §14.1. New `team_lead_decision` tool field `subjectVerificationNeeded: boolean` + `verificationQuery: string`; orchestrator runs ONE Exa search before the team-lead direct response or kickoff message; result inlines as `## Verification Result` into the team-lead's context. Estimated +$0.01 + 1-2s on dispatches where verification fires; gated so it only runs when needed. Cost / latency justified by closing the silent-substitution failure class entirely.
+- **User locale / timezone / language.** Needs PCP schema extension; lands alongside Sprint M's PCP-self-evolution work (Piece 5).
+- **Run mode (auto vs interactive) injection.** Defer to Stage 3.5 or Sprint M.
+- **Per-agent-model cutoff lookup.** Today the adapter pins `claude-sonnet-4-20250514` (the primary text-gen model) for the cutoff. A specialist on Haiku 4.5 sees a 1-month-too-old cutoff (Jan 2025 vs the more accurate Feb 2025). Discrepancy is small and the rule's spirit ("your knowledge may be stale") still anchors correctly. Per-agent lookup is a future-sprint refinement when more model variety enters the system.
+
+**Test pins (46 new across 3 files):**
+- `model-cutoffs.test.ts` — 12 pins covering format determinism + months math + malformed-input defense.
+- `prompt-assembler.test.ts` — 25+ new pins covering Temporal Context presence/absence, singular-vs-plural months phrasing, ordering (after Platform Context, before PCP), Project Context presence/absence + brief suffix, byte-stability for cache-prep, backward compatibility (omit-options → no Chunk 0.6 blocks). Plus 4 regression pins on `assembleAgentHandoff` / `assembleDirectHandoff` confirming the threading reaches the composed system prompts.
+- `content-team.test.ts` — 9 new pins covering the silent-substitution section header, the substitution-warning prose ("DO NOT make confident claims about adjacent or older alternatives"), the Temporal Context cross-reference, the Researcher-dispatch path AND missingRole-Researcher-gap path, the symmetric-specialist-rule reference, the verification-gap self-check footer, and a regression that the named-team-lead path still ships the section.
+
+**Relates to:** the slim voice block entry above (Chunk 0); SPECIALIST_GUARDRAIL bullet 1 (silent-substitution rule for specialists); `[hitl]` ⭐ entry (architectural Sprint V scope); displayName threading pattern (`Voice` invariants in CLAUDE.md). Chunk 0.5 (prompt-cache split, next chunk) consumes the Temporal/Project blocks as static-prefix candidates — the cache layout includes them on first ship rather than needing adjustment immediately after.
+
+---
+
 ### ⭐ Slim `buildSpecialistVoiceBlock` — voice rules reach prose-archetype specialist dispatch (Option C Chunk 0, 2026-04-25)
 
 Pre-fix behavior: `buildVoiceBlock` was injected only at conversational team-lead surfaces (direct / review / synthesis / interview). Specialist dispatch + revision deliberately bypassed it on the principle that specialists produce deliverables, not chat. But Kyle's most-corrected agent is Casey the Writer ("less formal, drop the jargon, more human"), and the corrections never stuck because no anti-AI-ish writing rule reached Casey's prompt with structural weight. Memory captured the corrections; retrieval surfaced them weakly; the scattered raw lessons never consolidated into one durable rule. Architectural fix (per-agent memory + reconciliation + consolidation + PCP self-evolution) is Sprint M (Option C Chunk 2, 3-5 ships out). Chunk 0 is the relief patch that ships in 1-2 days.

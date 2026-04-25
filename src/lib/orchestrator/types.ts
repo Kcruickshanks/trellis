@@ -352,6 +352,38 @@ export interface RoutingContext {
    * conversational text.
    */
   displayName: string | null;
+  /**
+   * Chunk 0.6 Temporal Context: today's date, formatted "Saturday, April 25, 2026".
+   * Computed once in the API adapter (`new Date()` lives there, not in Layer 1).
+   * Threaded into compileSystemPrompt + every team-lead-facing assembler so
+   * every prompt is anchored to "now" rather than the model's stale training
+   * prior. See master plan §4.6.2.
+   */
+  currentDate: string | null;
+  /**
+   * Chunk 0.6 Temporal Context: model's reliable knowledge cutoff label, e.g.
+   * "January 2025" (Sonnet 4) or "February 2025" (Haiku 4.5). Computed in the
+   * API adapter via `getTrainingCutoff(modelId)`. Pairs with currentDate to
+   * tell the model how stale its knowledge is.
+   */
+  trainingCutoff: string | null;
+  /**
+   * Chunk 0.6 Temporal Context: integer months elapsed from cutoff to today.
+   * Pre-computed in the API adapter (no date math in the assembler).
+   */
+  monthsElapsedSinceCutoff: number | null;
+  /**
+   * Chunk 0.6 Project Context: human-readable name of the project this run is
+   * scoped to (e.g. "Marketing Q3"). Computed in the API adapter via
+   * `projectModule.getProject(projectId).name`. Null when no project is in
+   * scope or when the projectId lookup failed (degraded gracefully).
+   */
+  projectName: string | null;
+  /**
+   * Chunk 0.6 Project Context: optional brief / description from the project
+   * row. Appended after the project name in the rendered block when present.
+   */
+  projectBrief: string | null;
 }
 
 /** Optional execution-mode parameters threaded from the API adapter */
@@ -388,6 +420,29 @@ export interface HandleMessageOptions {
    * users who haven't set one yet.
    */
   displayName?: string | null;
+  /**
+   * Chunk 0.6 Temporal Context — today's date, formatted "Saturday, April 25, 2026".
+   * Computed by the API adapter via `formatCurrentDate(new Date())`. Anchors
+   * every prompt to "now" so the model knows its training-data prior is stale.
+   * Closes the silent-substitution failure mode (master plan §4.6).
+   */
+  currentDate?: string | null;
+  /**
+   * Chunk 0.6 Temporal Context — reliable knowledge cutoff label for the
+   * primary text-generation model, e.g. "January 2025". Computed by the API
+   * adapter via `getTrainingCutoff(modelId)`.
+   */
+  trainingCutoff?: string | null;
+  /** Chunk 0.6 Temporal Context — integer months elapsed from cutoff to today. */
+  monthsElapsedSinceCutoff?: number | null;
+  /**
+   * Chunk 0.6 Project Context — human-readable project name when this run is
+   * scoped to a project. Computed by the API adapter via the project module.
+   * Null when no project is in scope.
+   */
+  projectName?: string | null;
+  /** Chunk 0.6 Project Context — optional project description / brief. */
+  projectBrief?: string | null;
 }
 
 /** The orchestrator module interface */

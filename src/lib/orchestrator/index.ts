@@ -33,6 +33,7 @@ import {
   assembleTeamLeadDecision,
   parseTeamLeadDecision,
   type ReviewResult,
+  type TemporalProjectContext,
   type TeamLeadDecisionResult,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
@@ -46,6 +47,22 @@ const ROLE_VERBS: Record<string, string> = {
   Writer: "writing",
   Reviewer: "reviewing",
 };
+
+/**
+ * Chunk 0.6 — extract the Temporal/Project subset of `RoutingContext` for
+ * passing into prompt-assembler functions. Cleaner than passing the whole
+ * `ctx` (which has 20+ fields, most irrelevant to the assembler) and avoids
+ * structural-typing surprises if RoutingContext grows new fields later.
+ */
+function temporalFromCtx(ctx: RoutingContext): TemporalProjectContext {
+  return {
+    currentDate: ctx.currentDate,
+    trainingCutoff: ctx.trainingCutoff,
+    monthsElapsedSinceCutoff: ctx.monthsElapsedSinceCutoff,
+    projectName: ctx.projectName,
+    projectBrief: ctx.projectBrief,
+  };
+}
 
 /**
  * The Anthropic model used for the merged team_lead_decision call.
@@ -388,6 +405,7 @@ export function createOrchestrator({
       ctx.baseSections,
       ctx.workspaceHandoffBlock,
       ctx.priorWorkByAgent.get(agent.id),
+      temporalFromCtx(ctx),
     );
 
     // Resolve tools for the agent
@@ -481,6 +499,15 @@ export function createOrchestrator({
     const executionMode = options?.executionMode ?? "interactive";
     const activeRunId = options?.activeRunId ?? null;
     const displayName = options?.displayName ?? null;
+    // Chunk 0.6 — Temporal + Project Context. Adapter computes via
+    // `formatCurrentDate` / `getTrainingCutoff` / `monthsSinceCutoff` /
+    // `projectModule.getProject` and passes through options. Legacy path
+    // bundles them onto RoutingContext; assemblers read from ctx.
+    const currentDate = options?.currentDate ?? null;
+    const trainingCutoff = options?.trainingCutoff ?? null;
+    const monthsElapsedSinceCutoff = options?.monthsElapsedSinceCutoff ?? null;
+    const projectName = options?.projectName ?? null;
+    const projectBrief = options?.projectBrief ?? null;
 
     // Bug 7 auto-resume: if we were handed a resumeRunId, the user just
     // finalized a gap-fill agent and the chat sent us back here to finish
@@ -681,6 +708,11 @@ export function createOrchestrator({
       executionMode,
       getAgentMemoryBlock,
       displayName,
+      currentDate,
+      trainingCutoff,
+      monthsElapsedSinceCutoff,
+      projectName,
+      projectBrief,
     };
 
     // ── ONE merged routing call (commit 4b) ──────────────────────────────
@@ -841,7 +873,7 @@ export function createOrchestrator({
     // "the blog post" / "this revision" instead of hallucinating.
     const envelope = assembleDirectHandoff(
       directAnswerPrompt, ctx.message, ctx.history, ctx.allSections, memoryBlock,
-      ctx.workspaceHandoffBlock, ctx.displayName,
+      ctx.workspaceHandoffBlock, ctx.displayName, temporalFromCtx(ctx),
     );
     yield { type: "agent_start", agent: leadName, role: "Team Lead" };
 
@@ -924,6 +956,12 @@ export function createOrchestrator({
     // back" material the user established in an earlier turn.
     workspaceHandoffBlock?: string | null,
     priorWorkByAgent?: Map<string, PriorAgentWork>,
+    /**
+     * Chunk 0.6 — Temporal + Project Context, threaded into the review,
+     * revision, and synthesis assembler calls below so every team-lead
+     * surface in this function is anchored to "now" + active project.
+     */
+    temporal?: TemporalProjectContext,
   ): AsyncIterable<OrchestratorEvent> {
     const teamLead = team.agents.find((a) => a.isTeamLead);
     const leadName = teamLead?.name ?? "Trellis";
@@ -952,7 +990,7 @@ export function createOrchestrator({
 
     let reviewResult: ReviewResult = { verdict: "approve" };
     try {
-      const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage, displayName);
+      const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage, displayName, undefined, temporal);
       const reviewResponse = await agentExecution.executeAgent(
         {
           systemPrompt: reviewEnvelope.systemPrompt,
@@ -1054,6 +1092,7 @@ export function createOrchestrator({
           closingMemoryBlock,
           true, // briefMode
           displayName,
+          temporal,
         );
         let closingContent = "";
         for await (const chunk of agentExecution.streamAgent(
@@ -1113,6 +1152,7 @@ export function createOrchestrator({
             baseSections,
             workspaceHandoffBlock ?? null,
             priorWorkByAgent?.get(lastAgent.id),
+            temporal,
           );
 
           const revisionDebouncer = createContentDebouncer();
@@ -1206,6 +1246,7 @@ export function createOrchestrator({
       synthesisMemoryBlock,
       false, // briefMode
       displayName,
+      temporal,
     );
 
     let fullContent = "";
@@ -1454,7 +1495,7 @@ export function createOrchestrator({
       `[orchestrator] final dispatch: agent=${agent.name} via=${dispatchSource} runId=${runId ?? '<none>'} ` +
       `workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0} priorWorkChars=${priorWork?.content?.length ?? 0}`,
     );
-    const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, memoryBlock, brief, priorWork, ctx.workspaceHandoffBlock);
+    const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, memoryBlock, brief, priorWork, ctx.workspaceHandoffBlock, temporalFromCtx(ctx));
     const verb = ROLE_VERBS[agent.role] ?? "working";
     const agentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
     console.log(`[orchestrator] Agent "${agent.name}" (archetype: ${agent.archetype ?? "none"}) → ${agentResolved.tools.length} tools, executor: ${agentResolved.executor ? "yes" : "no"}`);
@@ -1570,7 +1611,7 @@ export function createOrchestrator({
       ctx.message, ctx.history, outputs, ctx.conversationId,
       ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
       decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
-      ctx.workspaceHandoffBlock, ctx.priorWorkByAgent,
+      ctx.workspaceHandoffBlock, ctx.priorWorkByAgent, temporalFromCtx(ctx),
     );
 
     // Finalize + drain the write queue before the generator returns. Vercel
@@ -1716,7 +1757,7 @@ export function createOrchestrator({
         const agentMemoryBlock = await ctx.getAgentMemoryBlock(agent.archetype, agent.id);
         const agentPriorWork = ctx.priorWorkByAgent.get(agent.id);
         console.log(`[orchestrator] dispatch ${agent.name} (team-sequential, priorOutputs=${outputs.length}): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
-        const envelope = assembleAgentHandoff(agent, effectiveMessage, ctx.history, outputs, ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock);
+        const envelope = assembleAgentHandoff(agent, effectiveMessage, ctx.history, outputs, ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock, temporalFromCtx(ctx));
         const teamAgentResolved = tools.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
 
         // Downstream agents in a sequential pipeline (e.g., Writer after Researcher) don't get
@@ -1836,7 +1877,7 @@ export function createOrchestrator({
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
         decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
-        ctx.workspaceHandoffBlock, ctx.priorWorkByAgent,
+        ctx.workspaceHandoffBlock, ctx.priorWorkByAgent, temporalFromCtx(ctx),
       );
       if (runId) {
         wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));
@@ -1866,7 +1907,7 @@ export function createOrchestrator({
           const brief = decomposition.briefs.find(b => b.agentId === agent.id) ?? undefined;
           const agentPriorWork = ctx.priorWorkByAgent.get(agent.id);
           console.log(`[orchestrator] dispatch ${agent.name} (team-parallel): workspaceBlockChars=${ctx.workspaceHandoffBlock?.length ?? 0}, priorWorkChars=${agentPriorWork?.content?.length ?? 0}`);
-          const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock);
+          const envelope = assembleAgentHandoff(agent, ctx.message, ctx.history, [], ctx.baseSections, agentMemoryBlock, brief, agentPriorWork, ctx.workspaceHandoffBlock, temporalFromCtx(ctx));
           let fullContent = "";
           let wasTruncated = false;
           const chunks: OrchestratorEvent[] = [];
@@ -1986,7 +2027,7 @@ export function createOrchestrator({
         ctx.message, ctx.history, outputs, ctx.conversationId,
         ctx.baseSections, ctx.allSections, ctx.userId, ctx.sessionId, ctx.getAgentMemoryBlock,
         decomposition.briefs, toolUsage, runId ?? undefined, ctx.displayName,
-        ctx.workspaceHandoffBlock, ctx.priorWorkByAgent,
+        ctx.workspaceHandoffBlock, ctx.priorWorkByAgent, temporalFromCtx(ctx),
       );
       if (runId) {
         wfSafe(runId, () => workflow?.finalize({ runId, status: "done" }));

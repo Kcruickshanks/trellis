@@ -77,6 +77,48 @@ describe("assembleDirectHandoff", () => {
     const envelope = assembleDirectHandoff(directAnswerPrompt, "Hello!", [], sections);
     expect(envelope.systemPrompt).not.toContain("## About This User");
   });
+
+  // Chunk 0.6 — Temporal/Project context threading regression
+  it("injects Temporal Context block when temporal options are passed", () => {
+    const envelope = assembleDirectHandoff(
+      directAnswerPrompt, "Hello!", [], undefined, undefined, undefined, undefined,
+      {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: 15,
+      },
+    );
+    expect(envelope.systemPrompt).toContain("## Temporal Context");
+    expect(envelope.systemPrompt).toContain("Today is Saturday, April 25, 2026");
+    expect(envelope.systemPrompt).toContain("15 months before today");
+  });
+
+  it("injects Project Context block when projectName is passed", () => {
+    const envelope = assembleDirectHandoff(
+      directAnswerPrompt, "Hello!", [], undefined, undefined, undefined, undefined,
+      { projectName: "Marketing Q3" },
+    );
+    expect(envelope.systemPrompt).toContain('"Marketing Q3" project');
+  });
+
+  it("places Temporal Context before memory + PCP blocks (anchors world-state first)", () => {
+    const sections = [makeSection("identity", "PM at a startup")];
+    const envelope = assembleDirectHandoff(
+      directAnswerPrompt, "Hello!", [], sections,
+      "\n\n## What You Remember\n- Likes data viz", undefined, undefined,
+      {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: 15,
+      },
+    );
+    const temporalIdx = envelope.systemPrompt.indexOf("## Temporal Context");
+    const memoryIdx = envelope.systemPrompt.indexOf("## What You Remember");
+    const pcpIdx = envelope.systemPrompt.indexOf("## About This User");
+    expect(temporalIdx).toBeGreaterThan(-1);
+    expect(memoryIdx).toBeGreaterThan(temporalIdx);
+    expect(pcpIdx).toBeGreaterThan(memoryIdx);
+  });
 });
 
 describe("assembleAgentHandoff", () => {
@@ -128,6 +170,40 @@ describe("assembleAgentHandoff", () => {
     expect(envelope.messages[0].content).toContain("Draft output");
     expect(envelope.messages[0].content).toContain("Riley");
     expect(envelope.messages[0].content).toContain("Morgan");
+  });
+
+  // Chunk 0.6 — Temporal/Project context threading regression
+  it("threads Temporal + Project Context through to compileSystemPrompt", () => {
+    const envelope = assembleAgentHandoff(
+      riley, "Research GPT-5.5 release", history, [], undefined, undefined, undefined, undefined, undefined,
+      {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: 15,
+        projectName: "AI Industry Research",
+      },
+    );
+    expect(envelope.systemPrompt).toContain("## Temporal Context");
+    expect(envelope.systemPrompt).toContain("Today is Saturday, April 25, 2026");
+    expect(envelope.systemPrompt).toContain("training data has a cutoff of January 2025");
+    expect(envelope.systemPrompt).toContain('"AI Industry Research" project');
+    // Existing rule: guardrail still appended after Chunk 0.6 blocks.
+    expect(envelope.systemPrompt).toContain("Specialist Rules");
+  });
+
+  it("Temporal Context lands BEFORE the verification protocol + guardrail (composition order preserved)", () => {
+    const envelope = assembleAgentHandoff(
+      riley, "Research X", history, [], undefined, undefined, undefined, undefined, undefined,
+      {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: 15,
+      },
+    );
+    const temporalIdx = envelope.systemPrompt.indexOf("## Temporal Context");
+    const guardrailIdx = envelope.systemPrompt.indexOf("Specialist Rules");
+    expect(temporalIdx).toBeGreaterThan(-1);
+    expect(guardrailIdx).toBeGreaterThan(temporalIdx);
   });
 
   it("injects PCP into system prompt when contextSections provided", () => {
@@ -1213,6 +1289,193 @@ describe("compileSystemPrompt", () => {
     expect(prompt).toContain("**Identity**: UX designer");
     expect(prompt).toContain("**Goals And Priorities**: Build intuitive products");
     expect(prompt).not.toContain("Communication Style");
+  });
+
+  // ── Chunk 0.6 — Temporal + Project Context ─────────────────────────────
+  describe("Temporal Context (Chunk 0.6)", () => {
+    const fixedTemporal = {
+      currentDate: "Saturday, April 25, 2026",
+      trainingCutoff: "January 2025",
+      monthsElapsedSinceCutoff: 15,
+    };
+
+    it("injects Temporal Context header + date + cutoff + months elapsed when fields are passed", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, fixedTemporal);
+      expect(prompt).toContain("## Temporal Context");
+      expect(prompt).toContain("Today is Saturday, April 25, 2026");
+      expect(prompt).toContain("training data has a cutoff of January 2025");
+      expect(prompt).toContain("15 months before today");
+    });
+
+    it("anchors the staleness rule to verify-before-asserting wording", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, fixedTemporal);
+      expect(prompt).toContain("verify before asserting");
+      expect(prompt).toContain("changes frequently");
+    });
+
+    it("renders '1 month before today' (singular) when monthsElapsedSinceCutoff is 1", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        ...fixedTemporal,
+        monthsElapsedSinceCutoff: 1,
+      });
+      expect(prompt).toContain("1 month before today");
+      expect(prompt).not.toContain("1 months");
+    });
+
+    it("renders 'this month' when monthsElapsedSinceCutoff is 0", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        ...fixedTemporal,
+        monthsElapsedSinceCutoff: 0,
+      });
+      expect(prompt).toContain("this month");
+    });
+
+    it("OMITS Temporal Context when temporal options is undefined", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent);
+      expect(prompt).not.toContain("## Temporal Context");
+      expect(prompt).not.toContain("Today is");
+    });
+
+    it("OMITS Temporal Context when currentDate is missing", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        currentDate: null,
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: 15,
+      });
+      expect(prompt).not.toContain("## Temporal Context");
+    });
+
+    it("OMITS Temporal Context when trainingCutoff is missing", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: null,
+        monthsElapsedSinceCutoff: 15,
+      });
+      expect(prompt).not.toContain("## Temporal Context");
+    });
+
+    it("OMITS Temporal Context when monthsElapsedSinceCutoff is null", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: null,
+      });
+      expect(prompt).not.toContain("## Temporal Context");
+    });
+
+    it("places Temporal Context AFTER Platform Context (anchors world-state before identity)", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, fixedTemporal);
+      const platformIdx = prompt.indexOf("## Platform Context");
+      const temporalIdx = prompt.indexOf("## Temporal Context");
+      expect(platformIdx).toBeGreaterThan(-1);
+      expect(temporalIdx).toBeGreaterThan(platformIdx);
+    });
+
+    it("places Temporal Context BEFORE PCP block (world-state precedes user identity)", () => {
+      const sections = [makeSection("identity", "PM at a startup")];
+      const prompt = compileSystemPrompt(unstructuredAgent, sections, undefined, fixedTemporal);
+      const temporalIdx = prompt.indexOf("## Temporal Context");
+      const pcpIdx = prompt.indexOf("## About This User");
+      expect(temporalIdx).toBeGreaterThan(-1);
+      expect(pcpIdx).toBeGreaterThan(temporalIdx);
+    });
+  });
+
+  describe("Project Context (Chunk 0.6)", () => {
+    it("injects Project Context block with project name when projectName is passed", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        projectName: "Marketing Q3",
+      });
+      expect(prompt).toContain("## Project Context");
+      expect(prompt).toContain('You\'re working in the user\'s "Marketing Q3" project');
+    });
+
+    it("appends projectBrief after the project name when present", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        projectName: "Marketing Q3",
+        projectBrief: "Launch campaign for the new SaaS pricing tier.",
+      });
+      expect(prompt).toContain('"Marketing Q3" project. Launch campaign for the new SaaS pricing tier.');
+    });
+
+    it("OMITS the project block when projectName is undefined", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: 15,
+      });
+      expect(prompt).not.toContain("## Project Context");
+    });
+
+    it("OMITS the project block when projectName is empty string", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        projectName: "",
+      });
+      expect(prompt).not.toContain("## Project Context");
+    });
+
+    it("OMITS the projectBrief suffix when projectBrief is null/empty", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        projectName: "Marketing Q3",
+        projectBrief: null,
+      });
+      expect(prompt).toContain('"Marketing Q3" project.');
+      // Trim test: Project block ends at "project." with no trailing brief.
+      expect(prompt).not.toMatch(/Marketing Q3" project\. \w/);
+    });
+
+    it("places Project Context immediately AFTER Temporal Context when both are present", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {
+        currentDate: "Saturday, April 25, 2026",
+        trainingCutoff: "January 2025",
+        monthsElapsedSinceCutoff: 15,
+        projectName: "Marketing Q3",
+      });
+      const temporalIdx = prompt.indexOf("## Temporal Context");
+      const projectIdx = prompt.indexOf("## Project Context");
+      expect(temporalIdx).toBeGreaterThan(-1);
+      expect(projectIdx).toBeGreaterThan(temporalIdx);
+    });
+  });
+
+  describe("Stability — same inputs produce byte-identical output (Chunk 0.5 cache prep)", () => {
+    const fixedTemporal = {
+      currentDate: "Saturday, April 25, 2026",
+      trainingCutoff: "January 2025",
+      monthsElapsedSinceCutoff: 15,
+      projectName: "Marketing Q3",
+      projectBrief: "Launch campaign brief.",
+    };
+
+    it("compileSystemPrompt is deterministic — repeated calls with same args match exactly", () => {
+      const a = compileSystemPrompt(unstructuredAgent, undefined, undefined, fixedTemporal);
+      const b = compileSystemPrompt(unstructuredAgent, undefined, undefined, fixedTemporal);
+      expect(a).toBe(b);
+    });
+
+    it("compileSystemPrompt with PCP sections is deterministic", () => {
+      const sections = [makeSection("identity", "PM"), makeSection("goals_and_priorities", "Ship")];
+      const a = compileSystemPrompt(unstructuredAgent, sections, undefined, fixedTemporal);
+      const b = compileSystemPrompt(unstructuredAgent, sections, undefined, fixedTemporal);
+      expect(a).toBe(b);
+    });
+  });
+
+  describe("Backward compatibility (Chunk 0.6 fields all optional)", () => {
+    it("compileSystemPrompt with no temporal arg produces same output as before Chunk 0.6", () => {
+      // Sentinel: an existing prompt should NOT contain any Chunk 0.6 markers.
+      const prompt = compileSystemPrompt(unstructuredAgent);
+      expect(prompt).not.toContain("## Temporal Context");
+      expect(prompt).not.toContain("## Project Context");
+      // Original sentinel: Platform Context still present.
+      expect(prompt).toContain("## Platform Context");
+    });
+
+    it("compileSystemPrompt with empty temporal options produces no Chunk 0.6 blocks", () => {
+      const prompt = compileSystemPrompt(unstructuredAgent, undefined, undefined, {});
+      expect(prompt).not.toContain("## Temporal Context");
+      expect(prompt).not.toContain("## Project Context");
+    });
   });
 });
 

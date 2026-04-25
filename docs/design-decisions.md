@@ -133,6 +133,53 @@ All architecture decisions, trade-offs, and "why we did it this way" notes. Orga
 
 ## [prompts]
 
+### ⭐ Slim `buildSpecialistVoiceBlock` — voice rules reach prose-archetype specialist dispatch (Option C Chunk 0, 2026-04-25)
+
+Pre-fix behavior: `buildVoiceBlock` was injected only at conversational team-lead surfaces (direct / review / synthesis / interview). Specialist dispatch + revision deliberately bypassed it on the principle that specialists produce deliverables, not chat. But Kyle's most-corrected agent is Casey the Writer ("less formal, drop the jargon, more human"), and the corrections never stuck because no anti-AI-ish writing rule reached Casey's prompt with structural weight. Memory captured the corrections; retrieval surfaced them weakly; the scattered raw lessons never consolidated into one durable rule. Architectural fix (per-agent memory + reconciliation + consolidation + PCP self-evolution) is Sprint M (Option C Chunk 2, 3-5 ships out). Chunk 0 is the relief patch that ships in 1-2 days.
+
+**What shipped:**
+- New `buildSpecialistVoiceBlock(contextSections?): { staticRules, communicationStyleLine }` in `voice-block.ts`. Returns ONLY the `## Voice & Tone` header + the 8 anti-AI-ish writing bullets (the `HUMAN_VOICE_RULES` constant, now shared with `buildVoiceBlock` as the single source of truth) + the PCP-derived comm-style line when present (no default-tone fallback for specialists).
+- Skip-list excludes the name-greeting paragraph (specialists never address the user directly), the identity-question handling section ("who am I?" — specialists don't field these), and the warmth-from-substance section (specialists don't reference user profile in deliverables).
+- `prompt-assembler.ts:buildSpecialistVoiceForAgent` injects the slim block in `assembleAgentHandoff` + `assembleRevisionHandoff` BETWEEN `SPECIALIST_VERIFICATION_PROTOCOL` and `SPECIALIST_GUARDRAIL`, gated on `archetype in {writer, reviewer, strategist}` — the prose-producing archetypes whose deliverables are written end-to-end and the anti-AI-ish rules materially shape what they generate.
+- Skip-list (no slim block): Researcher (deliverables are reference docs with structure governed by Researcher protocol's Output Structure + Sources sections), Analyst (data outputs are Methodology-First + Actionable Output), Engineer (code/config artifact-shapes per Engineer protocol's 6 artifact types). Their archetype protocols already govern output shape; voice rules would dilute the report/data/code discipline.
+- Soft 4500-token guard (`applyPromptBudgetGuard`) on the composed specialist prompt. Over budget AND a low-confidence memory subsection present → strip via `stripLowConfidenceMemorySection` and log `[prompt-assembler.budget-trim]`. Over budget with nothing to trim → log `[prompt-assembler.budget-overflow]`. Backstop only; per-component caps make binding rare in practice.
+
+**Why structured `{staticRules, communicationStyleLine}` return shape (not one merged string).**
+
+Chunk 0.5 (the next chunk in Option C) splits the system prompt into a static cached prefix + variable suffix for proper Anthropic prompt caching. Today's whole-prompt `cache_control: ephemeral` busts on every memory or PCP change because the cached blob includes per-user content. Returning the slim block's two halves separately means Chunk 0.5 lands `staticRules` (byte-identical across users, across runs) in the cached prefix and `communicationStyleLine` (per-user, PCP-derived) in the variable suffix without rewriting `voice-block.ts`. The factory shape is built for Chunk 0.5; the call site concatenates today.
+
+**Why no default-tone fallback for specialists.**
+
+`buildVoiceBlock` adds "Default tone: warm, direct, concise. Sharp friendly colleague, not customer service bot." when PCP lacks a `communication_style` section. Specialists don't need this because the static-rules half already enforces the universal prose discipline (no greeting theater, no AI-ish disclaimers, no fluffy hedging, etc.). A generic default-tone paragraph would dilute, not help — it competes for attention against the 8 concrete rules without adding new signal.
+
+**What this does NOT do:**
+- Does not architect per-agent memory, reconciliation, consolidation, or PCP self-evolution. That's Sprint M.
+- Does not solve the "memory doesn't stick" failure trace structurally. The slim block reaches Casey at every dispatch but doesn't consolidate the corrections into a durable rule. It's a relief patch.
+- Does not change the team-lead voice path. `compileSystemPrompt(agent, contextSections, displayName?)` continues to inject the FULL block when displayName is passed; the slim block injects ONLY at specialist assemblers. Two surfaces, two shapes, both reading from the same `HUMAN_VOICE_RULES` constant.
+
+**Per-archetype gating list (locked):**
+
+| Archetype | Slim block? | Why |
+|---|---|---|
+| Writer | ✅ | Primary target. Casey's tone corrections must land. |
+| Reviewer | ✅ | Reviewer's fix-don't-annotate override produces the polished deliverable directly — voice rules complement. |
+| Strategist | ✅ | Recommendations should sound like a strategic colleague, not corporate-strategy-deck-AI. |
+| Researcher | ❌ | Reference docs with structure governed by Researcher's Output Structure + Sources sections. |
+| Analyst | ❌ | Data outputs are Methodology-First + Actionable Output, not prose. |
+| Engineer | ❌ | Code/config artifact-shapes per the 6 artifact types, not prose. |
+| Team Lead | ❌ via this path | Team lead gets the FULL voice block via `compileSystemPrompt(agent, contextSections, displayName?)` at conversational surfaces. |
+
+Decisions tagged in CLAUDE.md `Voice` invariants. Test pins in `voice-block.test.ts` (13 new pins) and `prompt-assembler.test.ts` (21 new pins, including budget-guard trim + overflow paths). Future-archetype additions: when Sprint 4 (tool registry) introduces new archetypes, decide gating at that time per the principle "deliverable IS prose end-to-end? → slim block. Otherwise, archetype protocol governs."
+
+**What this unlocks:**
+- Casey's preview-test produces drafts that Kyle judges materially less AI-ish — the immediate beta-blocker pain.
+- Chunk 0.5 (prompt-cache split) is a one-line caller change — `voice-block.ts` ships its two-half return shape ready for the new caching layout.
+- Sprint M's Piece 4 (consolidation) layers on top: when the consolidator generalizes Casey's accumulated voice corrections into one consolidated rule, that rule reaches Casey via the memory block AND the slim voice block carries the universal anti-AI-ish discipline alongside it. The two reinforce; neither alone closed the gap.
+
+**Relates to:** the VPR entry below (specialist composition order), Chunk 03 P1/P5 patterns (single-source-of-truth principle applied here via `HUMAN_VOICE_RULES` shared constant), Sprint M (architectural memory fix that this patch's relief is bridging to).
+
+---
+
 ### ⭐ `SPECIALIST_VERIFICATION_PROTOCOL` — shared-block factoring of Class A/B + Source-of-X + Error Recovery + Output Structure + Confidence Calibration (VPR refactor, 2026-04-24)
 
 Meta-review (`plans/hi-please-review-system-starry-thacker.md`) found that Chunk 03's Class A/B cross-cutting pattern had left ~400-500 tokens of near-identical shape wording duplicated across six archetype `behavioralProtocol` strings — six copies of "default to Class A on ambiguity", six copies of the three-case Source-of-X pattern, six copies of generic Output Structure / Error Recovery / Confidence Calibration. Total ~2,000-2,500 tokens of shape-redundancy across archetypes, paid per specialist dispatch. Plan at `plans/shared-verification-protocol-refactor.md`.

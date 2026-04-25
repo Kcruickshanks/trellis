@@ -4,7 +4,41 @@ import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
 import type { Tool, ToolCall } from "../agent-execution/types";
 import { getArchetype } from "../agent-management/archetypes";
-import { buildVoiceBlock } from "../voice-block";
+import { buildVoiceBlock, buildSpecialistVoiceBlock } from "../voice-block";
+
+/**
+ * Prose-producing archetypes that receive the slim specialist voice block.
+ *
+ * These three produce written output a human reads end-to-end (drafts,
+ * polished revisions, strategic recommendations). The anti-AI-ish writing
+ * rules in `buildSpecialistVoiceBlock` materially shape what they generate.
+ *
+ * Researcher / Analyst / Engineer are excluded by design — their deliverables
+ * are reports, data outputs, code/config. The archetype protocols already
+ * govern output shape; voice rules would dilute that discipline.
+ */
+const PROSE_VOICE_ARCHETYPES: ReadonlySet<string> = new Set([
+  "writer",
+  "reviewer",
+  "strategist",
+]);
+
+/**
+ * Soft cap on composed specialist system-prompt size in estimated tokens.
+ * Above this, `applyPromptBudgetGuard` logs a warn and (if a low-confidence
+ * memory subsection is present) trims it. Backstop only — the per-component
+ * caps (`MEMORY_TOKEN_BUDGET=800`, archetype protocols ~1200-1800 post-VPR)
+ * mean the budget should rarely bind in practice.
+ */
+const SPECIALIST_PROMPT_BUDGET = 4500;
+
+/**
+ * The exact header `buildMemoryBlock` writes for the low-confidence subsection.
+ * Imported as a string match for `applyPromptBudgetGuard`'s strip path.
+ * KEEP THIS STRING IN SYNC with the literal in `buildMemoryBlock` below.
+ */
+const LOW_CONFIDENCE_MEMORY_HEADER =
+  "[Relevant context you're less sure about — confirm with the user if useful]";
 
 const SPECIALIST_GUARDRAIL = `\n\nIMPORTANT — Specialist Rules:
 
@@ -116,6 +150,102 @@ function formatAge(date: Date): string {
 /** Rough token estimate: ~4 chars per token (standard heuristic for English text). */
 function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
+}
+
+/**
+ * If the agent is a prose-producing specialist (Writer / Reviewer / Strategist),
+ * compose the slim voice block (static rules + optional PCP-derived
+ * communication-style line) into one string ready to splice between the
+ * verification protocol and the specialist guardrail.
+ *
+ * Returns `null` when the agent is the team lead OR a non-prose specialist
+ * (Researcher / Analyst / Engineer) OR has no archetype set. Caller treats
+ * `null` as "no slim voice block applies on this dispatch".
+ *
+ * Today the two halves of `SpecialistVoiceBlock` are concatenated here.
+ * Chunk 0.5 splits the system prompt into a cached static prefix + variable
+ * suffix; the static half ships in the prefix and the communication-style
+ * line ships in the suffix. The factory's two-half return shape is built
+ * for that future caller change.
+ */
+function buildSpecialistVoiceForAgent(
+  agent: AgentTemplate,
+  contextSections: ContextSection[] | undefined,
+): string | null {
+  if (agent.isTeamLead) return null;
+  const archetype = agent.archetype;
+  if (!archetype || !PROSE_VOICE_ARCHETYPES.has(archetype)) return null;
+  const { staticRules, communicationStyleLine } = buildSpecialistVoiceBlock(contextSections);
+  return communicationStyleLine
+    ? `${staticRules}\n\n${communicationStyleLine}`
+    : staticRules;
+}
+
+/**
+ * Strip the low-confidence subsection from a memory block string. Returns the
+ * input unchanged if the header is absent. The low-confidence section is
+ * always the LAST section in the block (per `buildMemoryBlock`'s emit order),
+ * so cutting from the header to end-of-string is safe and preserves all
+ * high-confidence content above it.
+ */
+function stripLowConfidenceMemorySection(memoryBlock: string): string {
+  const idx = memoryBlock.indexOf(LOW_CONFIDENCE_MEMORY_HEADER);
+  if (idx < 0) return memoryBlock;
+  return memoryBlock.slice(0, idx).trimEnd();
+}
+
+/**
+ * Soft 4500-token guard for the composed specialist system prompt. When the
+ * combined prompt exceeds the budget AND a low-confidence memory subsection
+ * is present, swap the trimmed memory block back into the prompt and log a
+ * `prompt-assembler.budget-trim` warn. When over budget with nothing to trim,
+ * log a `prompt-assembler.budget-overflow` warn and return as-is.
+ *
+ * Follows the silent-catch invariant — every observable surprise gets a
+ * structured breadcrumb so we can tune the budget against real usage if it
+ * starts firing in production.
+ *
+ * Why memory's low-confidence subsection specifically: the slim voice block is
+ * ~310 tokens of high-value, append-safe content; the low-confidence subsection
+ * is bounded ~5 entries of explicitly-hedged ("less sure about — confirm with
+ * the user if useful") content. Memory low-confidence is the lower-value lever.
+ */
+function applyPromptBudgetGuard(
+  systemPrompt: string,
+  memoryBlock: string | undefined,
+  agent: AgentTemplate,
+): { systemPrompt: string; trimmed: boolean } {
+  const tokens = estimateTokens(systemPrompt);
+  if (tokens <= SPECIALIST_PROMPT_BUDGET) {
+    return { systemPrompt, trimmed: false };
+  }
+  if (memoryBlock && memoryBlock.includes(LOW_CONFIDENCE_MEMORY_HEADER)) {
+    const trimmedMemory = stripLowConfidenceMemorySection(memoryBlock);
+    const trimmedPrompt = systemPrompt.replace(memoryBlock, trimmedMemory);
+    const tokensAfter = estimateTokens(trimmedPrompt);
+    console.warn(
+      "[prompt-assembler.budget-trim]",
+      JSON.stringify({
+        archetype: agent.archetype ?? null,
+        agentId: agent.id,
+        tokensBefore: tokens,
+        tokensAfter,
+        budget: SPECIALIST_PROMPT_BUDGET,
+      }),
+    );
+    return { systemPrompt: trimmedPrompt, trimmed: true };
+  }
+  console.warn(
+    "[prompt-assembler.budget-overflow]",
+    JSON.stringify({
+      archetype: agent.archetype ?? null,
+      agentId: agent.id,
+      tokens,
+      budget: SPECIALIST_PROMPT_BUDGET,
+      reason: "no low-confidence memory subsection to trim",
+    }),
+  );
+  return { systemPrompt, trimmed: false };
 }
 
 /**
@@ -457,9 +587,24 @@ export function assembleAgentHandoff(
   let basePrompt = compileSystemPrompt(agent);
   if (memoryBlock) basePrompt += memoryBlock;
   if (contextSections && contextSections.length > 0) basePrompt += buildPcpBlock(contextSections);
-  const systemPrompt = agent.isTeamLead
-    ? basePrompt
-    : basePrompt + SPECIALIST_VERIFICATION_PROTOCOL + SPECIALIST_GUARDRAIL;
+
+  let systemPrompt: string;
+  if (agent.isTeamLead) {
+    systemPrompt = basePrompt;
+  } else {
+    // Specialist composition: verification protocol → optional slim voice block
+    // (Writer / Reviewer / Strategist only) → guardrail (always last so its
+    // Rule-priority preamble can reference everything above it).
+    const slimVoice = buildSpecialistVoiceForAgent(agent, contextSections);
+    systemPrompt =
+      basePrompt +
+      SPECIALIST_VERIFICATION_PROTOCOL +
+      (slimVoice ?? "") +
+      SPECIALIST_GUARDRAIL;
+    // Soft 4500-token guard. Trims memory's low-confidence subsection first
+    // if over budget. No-op when prompt fits, which is the common case.
+    ({ systemPrompt } = applyPromptBudgetGuard(systemPrompt, memoryBlock, agent));
+  }
 
   // Choose ONE context section for fresh dispatches:
   //   1. workspaceBlock — user explicitly pinned a run via the workspace panel
@@ -1484,7 +1629,14 @@ export function assembleRevisionHandoff(
 ): HandoffEnvelope {
   let systemPrompt = compileSystemPrompt(agent, contextSections);
   if (!agent.isTeamLead) {
-    systemPrompt += SPECIALIST_VERIFICATION_PROTOCOL + SPECIALIST_GUARDRAIL;
+    // Mirror `assembleAgentHandoff`'s composition: verification protocol →
+    // optional slim voice block (prose archetypes only) → guardrail.
+    const slimVoice = buildSpecialistVoiceForAgent(agent, contextSections);
+    systemPrompt += SPECIALIST_VERIFICATION_PROTOCOL + (slimVoice ?? "") + SPECIALIST_GUARDRAIL;
+    // Revision handoffs don't carry a memory block (revisions reuse the
+    // original run's context). Pass `undefined` so the guard logs a warn
+    // without trimming when over budget.
+    ({ systemPrompt } = applyPromptBudgetGuard(systemPrompt, undefined, agent));
   }
 
   // Prefer the full workspace block (user's pinned / auto-derived prior run).

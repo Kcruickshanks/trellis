@@ -14,6 +14,11 @@ import type {
   RetrievalOptions,
 } from "./types";
 import type { Enricher, EnrichmentOutput, MemoryCategory } from "./enrichment";
+import {
+  isDeleteAuthorized,
+  shouldRunReconciler,
+  type Reconciler,
+} from "./reconciliation";
 
 interface MemoryRow {
   id: string;
@@ -139,6 +144,7 @@ export function createMemoryModule(
   db: Database,
   embedding: EmbeddingModule,
   enricher?: Enricher,
+  reconciler?: Reconciler,
 ): MemoryModule {
   async function saveMemory(input: NewMemory, opts: SaveMemoryOptions = {}): Promise<Memory> {
     // Sprint M Piece 1: A-MEM enrichment.
@@ -202,6 +208,173 @@ export function createMemoryModule(
       vector = await embedding.embed(input.content, opts.signal);
     }
 
+    // Sprint M Piece 2: Mem0-style reconciliation on save.
+    //
+    // Before persisting, ask Sonnet whether this candidate is genuinely new
+    // (ADD), a refinement of an existing memory (UPDATE — supersede), already
+    // covered (NOOP), or contradicts existing memory (DELETE — v1 suppressed
+    // unless TRELLIS_MEMORY_ALLOW_DELETE=true). Two cheap heuristic gates
+    // shed ~70% of Sonnet calls (master plan §6.2):
+    //
+    //   Gate 1: skip system_detected memories (lower stakes; consolidation
+    //           catches duplicates later).
+    //   Gate 2: skip when the top hybrid_search RRF score is below
+    //           RECONCILER_RRF_GATE_THRESHOLD (candidate is genuinely new
+    //           — no semantic / keyword overlap to merge against).
+    //
+    // Skip reconciliation entirely when caller pre-enriches (Piece 4
+    // consolidator already decided what's a parent memory; reconciler
+    // doesn't add value over consolidator's judgment) or no reconciler is
+    // wired (back-compat with non-Sprint-M tests).
+    let reconcilerCallOutput: Awaited<ReturnType<Reconciler["decide"]>> | null = null;
+    let similar: ScoredMemory[] = [];
+    if (reconciler && !isPreEnriched) {
+      // Gate 1: source check. Done before the search to avoid the search
+      // round-trip when system_detected memories will be ADD'd unconditionally.
+      const passesGate1 = shouldRunReconciler({
+        source: input.source,
+        topRrfScore: 1.0, // sentinel — gate 1 ignores this
+      });
+      if (passesGate1) {
+        // Need the top-N similar to compute Gate 2 + (if it passes) feed
+        // Sonnet. The search uses the just-computed embedding so we don't
+        // re-embed.
+        similar = await searchWithVector(
+          input.userId,
+          vector,
+          input.content,
+          {
+            agentId: input.agentId,
+            projectId: input.projectId,
+            limit: 10,
+            signal: opts.signal,
+          },
+        );
+        const topRrf = similar[0]?.rrfScore ?? null;
+        const passesGate2 = shouldRunReconciler({
+          source: input.source,
+          topRrfScore: topRrf,
+        });
+        if (passesGate2) {
+          reconcilerCallOutput = await reconciler.decide({
+            candidateContent: input.content,
+            similar,
+            signal: opts.signal,
+          });
+        }
+      }
+    }
+
+    // Telemetry note: reconciler cost fires AFTER the resulting mutation,
+    // so a failed mutation doesn't leave a misleading cost row. See the
+    // `fireMemoryCostTelemetry` calls at each branch terminus below.
+
+    // Branch by reconciler decision.
+    if (reconcilerCallOutput) {
+      // reconciler is guaranteed non-undefined here — we only set
+      // reconcilerCallOutput inside the `if (reconciler && !isPreEnriched)`
+      // block above. Type narrowing across blocks doesn't carry, so alias
+      // explicitly.
+      const recon = reconciler!;
+      const { decision, inputTokens: rInput, outputTokens: rOutput } = reconcilerCallOutput;
+
+      // Reconciler validated targetMemoryId is in the similar set (see
+      // reconciliation.ts:decide), so this lookup never returns undefined
+      // when the action requires a target.
+      const target = decision.targetMemoryId
+        ? similar.find((m) => m.id === decision.targetMemoryId) ?? null
+        : null;
+
+      if (decision.action === "NOOP" && target) {
+        // Candidate dropped; existing memory stays as-is. Return the
+        // existing memory so the caller's downstream behavior (SSE event,
+        // logging) treats this as success — the user's preference IS
+        // captured, just under target's id.
+        await recon.writeAudit({
+          userId: input.userId,
+          sessionId: input.sessionId,
+          decision: "NOOP",
+          targetMemoryId: target.id,
+          resultingMemoryId: target.id,
+          candidateContent: input.content,
+          reasoning: decision.reasoning,
+          model: recon.model,
+          inputTokens: rInput,
+          outputTokens: rOutput,
+        });
+        if (enrichmentOutput && input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "enricher", enrichmentOutput.inputTokens, enrichmentOutput.outputTokens);
+        }
+        if (input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "reconciler", rInput, rOutput);
+        }
+        return target as Memory;
+      }
+
+      if (decision.action === "UPDATE" && target && decision.mergedContent) {
+        // Atomic INSERT-new + UPDATE-old via supersede_memory RPC.
+        // supersedeMemory re-embeds the merged content (different from the
+        // candidate's content) — the candidate's just-computed embedding is
+        // not reusable here. Acceptable cost: UPDATE is the rarest branch.
+        const newMem = await supersedeMemory(target.id, decision.mergedContent);
+        await recon.writeAudit({
+          userId: input.userId,
+          sessionId: input.sessionId,
+          decision: "UPDATE",
+          targetMemoryId: target.id,
+          resultingMemoryId: newMem.id,
+          candidateContent: input.content,
+          reasoning: decision.reasoning,
+          model: recon.model,
+          inputTokens: rInput,
+          outputTokens: rOutput,
+        });
+        if (enrichmentOutput && input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "enricher", enrichmentOutput.inputTokens, enrichmentOutput.outputTokens);
+        }
+        if (input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "reconciler", rInput, rOutput);
+        }
+        return newMem;
+      }
+
+      if (decision.action === "DELETE" && target) {
+        if (isDeleteAuthorized()) {
+          // Operator opt-in via TRELLIS_MEMORY_ALLOW_DELETE=true. Dismiss
+          // the contradicted memory (status='dismissed' — preserved in DB
+          // for history but excluded from retrieval) and let the candidate
+          // INSERT below as the new active memory. The audit fires AFTER
+          // both mutations succeed.
+          await dismissMemory(input.userId, target.id);
+          // Fall through to INSERT below; audit happens after.
+        } else {
+          // v1 default. Convert to NOOP — both candidate and target are
+          // left untouched. Audit captures what Sonnet wanted to do for
+          // safety review before the operator opt-in is enabled.
+          await recon.writeAudit({
+            userId: input.userId,
+            sessionId: input.sessionId,
+            decision: "DELETE_SUPPRESSED",
+            targetMemoryId: target.id,
+            resultingMemoryId: target.id,
+            candidateContent: input.content,
+            reasoning: `[DELETE_SUPPRESSED] ${decision.reasoning}`,
+            model: recon.model,
+            inputTokens: rInput,
+            outputTokens: rOutput,
+          });
+          if (enrichmentOutput && input.sessionId) {
+            fireMemoryCostTelemetry(db, input.sessionId, "enricher", enrichmentOutput.inputTokens, enrichmentOutput.outputTokens);
+          }
+          if (input.sessionId) {
+            fireMemoryCostTelemetry(db, input.sessionId, "reconciler", rInput, rOutput);
+          }
+          return target as Memory;
+        }
+      }
+      // ADD or DELETE-authorized falls through to INSERT below.
+    }
+
     // Dedup index on (user_id, conversation_id, type, md5(content)) — migration
     // 202604220000002. WDK step retries re-extract the same memories from the
     // review tool call; the index collapses them to one row. On 23505 we look
@@ -245,7 +418,18 @@ export function createMemoryModule(
         enrichmentOutput.outputTokens,
       );
     }
+    // Reconciler telemetry for the ADD / DELETE-authorized branches.
+    if (reconcilerCallOutput && input.sessionId) {
+      fireMemoryCostTelemetry(
+        db,
+        input.sessionId,
+        'reconciler',
+        reconcilerCallOutput.inputTokens,
+        reconcilerCallOutput.outputTokens,
+      );
+    }
 
+    let resultRow: MemoryRow;
     if (error) {
       const isDupe =
         (error as { code?: string }).code === '23505' ||
@@ -272,14 +456,35 @@ export function createMemoryModule(
           `Failed to save memory and dedup row missing: ${error.message}`,
         );
       }
-      return rowToMemory(lookup.data as MemoryRow);
-    }
-
-    if (!data) {
+      resultRow = lookup.data as MemoryRow;
+    } else if (!data) {
       throw new Error('Failed to save memory: no row returned');
+    } else {
+      resultRow = data as MemoryRow;
     }
 
-    return rowToMemory(data as MemoryRow);
+    // Sprint M Piece 2: audit row for ADD / DELETE-authorized branches.
+    // (NOOP / UPDATE / DELETE_SUPPRESSED returned earlier with their own
+    // audit rows.) Audit AFTER the INSERT succeeds so a failed INSERT
+    // doesn't leave a misleading audit trail.
+    if (reconcilerCallOutput && reconciler) {
+      const action = reconcilerCallOutput.decision.action;
+      const auditDecision = action === "DELETE" ? "DELETE" : "ADD";
+      await reconciler.writeAudit({
+        userId: input.userId,
+        sessionId: input.sessionId,
+        decision: auditDecision,
+        targetMemoryId: reconcilerCallOutput.decision.targetMemoryId,
+        resultingMemoryId: resultRow.id,
+        candidateContent: input.content,
+        reasoning: reconcilerCallOutput.decision.reasoning,
+        model: reconciler.model,
+        inputTokens: reconcilerCallOutput.inputTokens,
+        outputTokens: reconcilerCallOutput.outputTokens,
+      });
+    }
+
+    return rowToMemory(resultRow);
   }
 
   async function embedQuery(query: string, signal?: AbortSignal): Promise<number[]> {

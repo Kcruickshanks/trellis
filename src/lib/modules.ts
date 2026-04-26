@@ -9,6 +9,7 @@ import { createEmbeddingModule } from "./embedding";
 import { createSessionModule } from "./session";
 import { createMemoryModule } from "./memory";
 import { createEnricher } from "./memory/enrichment";
+import { createReconciler } from "./memory/reconciliation";
 import { createToolsModule } from "./tools";
 import { createProjectModule } from "./project";
 import { createWorkflowModule } from "./workflow";
@@ -31,7 +32,16 @@ const sessionModule = createSessionModule(db);
 // the composition root — preserves Layer 2 isolation (memory module's
 // implementation never imports from agent-execution).
 const memoryEnricher = createEnricher({ agentExecution });
-const memoryModule = createMemoryModule(db, embeddingModule, memoryEnricher);
+// Sprint M Piece 2: Mem0-style reconciliation on save. Same wiring pattern
+// as the enricher — memory/reconciliation.ts owns the Sonnet decision +
+// audit logic; modules.ts hands it agentExecution + db.
+const memoryReconciler = createReconciler({ agentExecution, db });
+const memoryModule = createMemoryModule(
+  db,
+  embeddingModule,
+  memoryEnricher,
+  memoryReconciler,
+);
 const toolsModule = createToolsModule();
 const projectModule = createProjectModule(db);
 const workflowModule = createWorkflowModule(db);

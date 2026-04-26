@@ -1,6 +1,11 @@
 import type { Database } from "../../db";
 import type { EmbeddingModule } from "../../embedding/types";
 import type { Enricher, EnrichmentOutput, MemoryCategory } from "../enrichment";
+import type {
+  Reconciler,
+  ReconciliationCallOutput,
+  ReconciliationDecision,
+} from "../reconciliation";
 import type { MemoryModule } from "../types";
 
 export const MOCK_VECTOR = new Array(1024).fill(0.1);
@@ -51,6 +56,39 @@ export function createMockEnricher(
         return null;
       }
       return defaultOutput;
+    },
+  };
+}
+
+/**
+ * Mock reconciler with configurable decision. Returns the decision (or null)
+ * from `decide()`. Captures `writeAudit` calls for inspection. Used by
+ * memory.test.ts integration tests + reconciliation.test.ts unit tests.
+ */
+export function createMockReconciler(
+  decision: ReconciliationDecision | null,
+  options?: { inputTokens?: number; outputTokens?: number; model?: string },
+): Reconciler & {
+  decideCalls: number;
+  auditCalls: Array<Parameters<Reconciler["writeAudit"]>[0]>;
+} {
+  const auditCalls: Array<Parameters<Reconciler["writeAudit"]>[0]> = [];
+  let decideCalls = 0;
+  return {
+    get decideCalls() { return decideCalls; },
+    auditCalls,
+    model: options?.model ?? "claude-sonnet-4-mock",
+    decide: async (): Promise<ReconciliationCallOutput | null> => {
+      decideCalls++;
+      if (!decision) return null;
+      return {
+        decision,
+        inputTokens: options?.inputTokens ?? 200,
+        outputTokens: options?.outputTokens ?? 50,
+      };
+    },
+    writeAudit: async (input) => {
+      auditCalls.push(input);
     },
   };
 }
@@ -120,12 +158,25 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
   db: Database;
   memories: MemoryRow[];
   rpcCalls: Array<{ fn: string; args: Record<string, unknown> }>;
+  reconciliationAudits: Array<Record<string, unknown>>;
 } {
   const memories = [...initialMemories];
   const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  const reconciliationAudits: Array<Record<string, unknown>> = [];
 
   const db = {
     from: (table: string) => {
+      // Sprint M Piece 2: audit-row writes from reconciler.writeAudit.
+      // Mock just appends to the audits array so tests can assert what
+      // was logged.
+      if (table === "memory_reconciliations") {
+        return {
+          insert: async (data: Record<string, unknown>) => {
+            reconciliationAudits.push(data);
+            return { data: null, error: null };
+          },
+        };
+      }
       if (table !== "memories") throw new Error(`Unexpected table: ${table}`);
 
       return {
@@ -304,7 +355,7 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
     },
   } as unknown as Database;
 
-  return { db, memories, rpcCalls };
+  return { db, memories, rpcCalls, reconciliationAudits };
 }
 
 /** A minimal mock MemoryModule for use in orchestrator tests */

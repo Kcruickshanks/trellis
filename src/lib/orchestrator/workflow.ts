@@ -134,6 +134,31 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
       if (agent) agentMeta[agent.id] = { archetype: agent.archetype, role: agent.role };
     }
 
+    // Open the workspace panel BEFORE persisting briefs (which emits the
+    // `decomposition` SSE event). The two events MUST land at the client in
+    // this order:
+    //   1. `workspace_open`  → openSkeletonRun → skeletonMode=true, panel opens
+    //   2. `decomposition`   → exitSkeletonIntoRealRun → skeletonMode=false, cards populate
+    //
+    // Reverse order regression: pre-fix the emit was AFTER persistBriefsStep,
+    // so on the wire `decomposition` arrived first (cards briefly visible),
+    // then `workspace_open` flipped skeletonMode=true again — TaskPanel
+    // re-rendered the skeleton over the populated cards, leaving the user
+    // with "your team is planning this…" stuck on screen until the stream
+    // ended at the first checkpoint and ChatPanel.tsx's last-resort cleanup
+    // fired closeSkeletonGracefully(). Kyle reported this 2026-04-26 from a
+    // preview-test of PR #20 ("blinking task cards"). Introduced in commit
+    // 8d1da46 (WDK Stage 3 cutover, 2026-04-21); pre-existing for 5 days.
+    //
+    // Legacy orchestrator emits workspace_open at index.ts:797/810 BEFORE
+    // entering handleSingleAgent / handleTeam (which internally emit
+    // decomposition). This placement matches that legacy ordering. Direct
+    // route is unaffected — streamDirectAnswerStep emits its own
+    // workspace_close and never sees workspace_open. Gap-block path
+    // currently doesn't emit workspace_open at all (separate, smaller bug
+    // tracked for a follow-up — gap card surfaces via chat regardless).
+    await emitEventStep({ type: "workspace_open" });
+
     currentPhase = "persistBriefs";
     await persistBriefsStep(
       input.trellisRunId,
@@ -144,18 +169,6 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
       agentMeta,
       isFirstDispatch,
     );
-
-    // Open the workspace panel before anything streams so the task cards the
-    // user just saw in the decomposition event materialize inside the panel
-    // skeleton instead of fighting a closed panel. Legacy orchestrator did
-    // this at `src/lib/orchestrator/index.ts:760-761`; the WDK rewrite only
-    // emitted `workspace_close` on the direct-answer path, leaving the
-    // dispatch paths without the complementary open. Result was a UI flicker
-    // where the panel stayed shut until the first specialist's agent_start
-    // or text chunk arrived (seconds into the run). Covers both single-agent
-    // and team dispatch — the single-agent path skips kickoff below but
-    // still benefits from an early-open panel.
-    await emitEventStep({ type: "workspace_open" });
 
     // Both dispatch kinds get a team-lead kickoff greeting. Ports legacy
     // parity: the pre-WDK `handleMessage` generator emitted a kickoff bubble

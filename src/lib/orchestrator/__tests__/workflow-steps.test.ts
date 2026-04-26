@@ -592,3 +592,40 @@ describe("dispatchSpecialistTeamStep (Option C Chunk 1) — writer-contention re
     expect(teamStepSource).not.toMatch(/systemPrompt:\s*handoff\.systemPrompt/);
   });
 });
+
+describe("workflow.ts — workspace_open ordering (Kyle 2026-04-26 task-cards-blanking fix)", () => {
+  // The dispatch path emits two SSE events that the client interprets as
+  // skeleton-mode transitions:
+  //   workspace_open  → openSkeletonRun → skeletonMode = true (panel opens, cards hidden)
+  //   decomposition   → exitSkeletonIntoRealRun → skeletonMode = false (cards populate)
+  //
+  // These MUST land at the client in workspace_open → decomposition order.
+  // If reversed, the client briefly populates cards (decomposition) then
+  // immediately re-hides them under the skeleton (workspace_open) — the user
+  // sees "your team is planning this…" stuck on screen for the rest of the
+  // specialist run, until the stream's last-resort cleanup in ChatPanel.tsx
+  // fires closeSkeletonGracefully() at stream end.
+  //
+  // `persistBriefsStep` is the function in workflow-steps.ts that emits the
+  // `decomposition` event (workflow-steps.ts:862-869). So the workflow body
+  // MUST call `emitEventStep({type:"workspace_open"})` BEFORE the
+  // `await persistBriefsStep(...)` line.
+
+  it("workflow.ts emits workspace_open BEFORE persistBriefsStep", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const url = await import("node:url");
+    const here = path.dirname(url.fileURLToPath(import.meta.url));
+    const source = fs.readFileSync(path.join(here, "..", "workflow.ts"), "utf-8");
+
+    // Find the workspace_open emit position and the persistBriefsStep call
+    // position. The first must come before the second on the dispatch path.
+    const workspaceOpenIdx = source.indexOf('emitEventStep({ type: "workspace_open" })');
+    const persistBriefsIdx = source.indexOf("await persistBriefsStep(");
+
+    expect(workspaceOpenIdx).toBeGreaterThan(0);
+    expect(persistBriefsIdx).toBeGreaterThan(0);
+    // Order assertion — this is the regression guard.
+    expect(workspaceOpenIdx).toBeLessThan(persistBriefsIdx);
+  });
+});

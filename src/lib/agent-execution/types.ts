@@ -127,27 +127,7 @@ export interface AgentResult {
 export type StreamChunk =
   | { type: "text"; content: string }
   | { type: "truncated" }
-  | {
-      type: "usage";
-      inputTokens: number;
-      outputTokens: number;
-      /** Chunk 0.5 diagnostic — Anthropic's cache_read_input_tokens. Optional for backward compat. */
-      cacheReadTokens?: number;
-      /** Chunk 0.5 diagnostic — Anthropic's cache_creation_input_tokens. */
-      cacheCreationTokens?: number;
-      /** Chunk 0.5 diagnostic — model id used. */
-      model?: string;
-      /** Chunk 0.5 diagnostic — staticPrefix byte length. */
-      staticPrefixLen?: number;
-      /** Chunk 0.5 diagnostic — cheap deterministic hash of staticPrefix (sum-of-charcodes mod 2^32). */
-      staticPrefixHash?: number;
-      /** Chunk 0.5 diagnostic — variableSuffix byte length. */
-      variableSuffixLen?: number;
-      /** Chunk 0.5 diagnostic — serialized tools[] byte length. */
-      toolsLen?: number;
-      /** Chunk 0.5 diagnostic — cheap deterministic hash of serialized tools[]. */
-      toolsHash?: number;
-    }
+  | { type: "usage"; inputTokens: number; outputTokens: number }
   | { type: "tool_call"; name: string; input: Record<string, unknown> }
   | { type: "server_tool_start"; toolName: string; query?: string }
   | { type: "source_url"; url: string; title?: string; toolName?: string };

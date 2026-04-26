@@ -187,34 +187,6 @@ export async function emitEventStep(event: OrchestratorEvent): Promise<void> {
   await emitToStream(event);
 }
 
-/**
- * Chunk 0.5 diagnostic — when a `usage` chunk carries the per-turn cache +
- * prefix-signature fields, mirror them onto a `cache_debug` SSE event so the
- * numbers flow into the HAR alongside Vercel logs. No-op when the chunk is
- * the legacy shape (no cache fields present). Will be removed when the
- * diagnostic surface is folded into structured telemetry.
- */
-async function maybeEmitCacheDebug(
-  chunk: { type: "usage" } & Record<string, unknown>,
-  ctx: { runId?: string; agentId?: string },
-): Promise<void> {
-  if (typeof chunk.cacheReadTokens !== "number") return;
-  await emitToStream({
-    type: "cache_debug",
-    runId: ctx.runId,
-    agentId: ctx.agentId,
-    model: typeof chunk.model === "string" ? chunk.model : undefined,
-    inputTokens: (chunk.inputTokens as number) ?? 0,
-    outputTokens: (chunk.outputTokens as number) ?? 0,
-    cacheReadTokens: (chunk.cacheReadTokens as number) ?? 0,
-    cacheCreationTokens: (chunk.cacheCreationTokens as number) ?? 0,
-    staticPrefixLen: (chunk.staticPrefixLen as number) ?? 0,
-    staticPrefixHash: (chunk.staticPrefixHash as number) ?? 0,
-    variableSuffixLen: (chunk.variableSuffixLen as number) ?? 0,
-    toolsLen: (chunk.toolsLen as number) ?? 0,
-    toolsHash: (chunk.toolsHash as number) ?? 0,
-  });
-}
 
 /**
  * Run `fn` with a fresh AbortController whose signal is aborted on scope
@@ -997,7 +969,6 @@ export async function streamDirectAnswerStep(
       } else if (chunk.type === "usage") {
         stepInputTokens += chunk.inputTokens;
         stepOutputTokens += chunk.outputTokens;
-        await maybeEmitCacheDebug(chunk as never, { runId: input.trellisRunId });
       }
     }
 
@@ -1210,7 +1181,6 @@ export async function dispatchSpecialistStep(
         // Accumulate locally; logTokens fires once at step-end so retry never double-bills.
         stepInputTokens += chunk.inputTokens;
         stepOutputTokens += chunk.outputTokens;
-        await maybeEmitCacheDebug(chunk as never, { runId: input.trellisRunId, agentId: agent.id });
       } else if (chunk.type === "server_tool_start") {
         recordToolUse(toolCounts, chunk.toolName);
         await toolLifecycle.open(chunk.toolName, "searching...");
@@ -1504,7 +1474,6 @@ export async function rerunSpecialistStep(
       } else if (chunk.type === "usage") {
         stepInputTokens += chunk.inputTokens;
         stepOutputTokens += chunk.outputTokens;
-        await maybeEmitCacheDebug(chunk as never, { runId: input.trellisRunId, agentId: agent.id });
       } else if (chunk.type === "server_tool_start") {
         recordToolUse(toolCounts, chunk.toolName);
         await toolLifecycle.open(chunk.toolName, "searching...");
@@ -1944,7 +1913,6 @@ export async function synthesizeStep(
       } else if (chunk.type === "usage") {
         stepInputTokens += chunk.inputTokens;
         stepOutputTokens += chunk.outputTokens;
-        await maybeEmitCacheDebug(chunk as never, { runId: input.trellisRunId });
       }
     }
 

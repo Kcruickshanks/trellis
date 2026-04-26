@@ -267,15 +267,15 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       .filter((b): b is Anthropic.ToolUseBlock => b.type === "tool_use")
       .map((b) => ({ name: b.name, input: b.input as Record<string, unknown> }));
 
-    // Chunk 0.5 diagnostic: log usage cache fields for cache visibility (mirror
-    // of the streamAgent log). Front-loaded format so values fit in Vercel's
-    // log-table preview window. See streamAgent comment for rationale.
+    // Chunk 0.5 — lightweight cache log. Mirror of the streamAgent surface
+    // (see comment there for rationale). Bounded (one warn per non-streaming
+    // LLM call). Front-loaded format.
     {
       const cr = (response.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0;
       const cw = (response.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0;
-      const it = response.usage.input_tokens;
-      const ot = response.usage.output_tokens;
-      console.warn(`CACHE r=${cr} w=${cw} i=${it} o=${ot} ${response.model}`);
+      console.warn(
+        `CACHE r=${cr} w=${cw} i=${response.usage.input_tokens} o=${response.usage.output_tokens} ${response.model}`,
+      );
     }
 
     return {
@@ -307,21 +307,6 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       console.warn("[agent-exec] No tools passed to agent");
     }
 
-    // Chunk 0.5 cache-debug: precompute prefix/tools length + hash here so we
-    // can consolidate them with the per-turn CACHE log later. Vercel's log
-    // table only shows the LATEST warn per step, so we emit one combined line.
-    const _spLen = config.systemBlocks.staticPrefix.length;
-    const _vsLen = config.systemBlocks.variableSuffix.length;
-    let _spHash = 0;
-    for (let i = 0; i < config.systemBlocks.staticPrefix.length; i++) {
-      _spHash = (_spHash * 31 + config.systemBlocks.staticPrefix.charCodeAt(i)) | 0;
-    }
-    const _toolsJson = sdkTools ? JSON.stringify(sdkTools) : "";
-    let _toolsHash = 0;
-    for (let i = 0; i < _toolsJson.length; i++) {
-      _toolsHash = (_toolsHash * 31 + _toolsJson.charCodeAt(i)) | 0;
-    }
-    const _prefixSig = `sp=${_spLen}/h${_spHash} vs=${_vsLen} tools=${_toolsJson.length}/h${_toolsHash}`;
 
     const sdkMessages: SdkMessageParam[] = messages.map((m) => ({
       role: m.role,
@@ -507,34 +492,20 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       totalInputTokens += finalMessage.usage.input_tokens;
       totalOutputTokens += finalMessage.usage.output_tokens;
 
-      // Chunk 0.5 diagnostic: per-turn cache + prefix-signature emit. Surfaces
-      // both as a Vercel log line AND as an SSE `usage` chunk that flows into
-      // the HAR — so cache hits/misses can be verified from either source.
-      // Goes per-turn (not at end of stream) so multi-turn dispatches expose
-      // whether turns 2+ hit the cache (they should: same prefix as turn 1).
+      // Chunk 0.5 — lightweight cache log. One line per Anthropic turn carrying
+      // cache_read / cache_creation / input / output tokens + model id. Format
+      // is front-loaded so the cache values fit in Vercel's log-table preview
+      // window (~30 char message column) for grep-and-filter-based cost
+      // analysis. Bounded (one warn per LLM turn). Cheap. Useful when
+      // re-investigating cache behavior or debugging a regression in the
+      // prompt-cache split contract. See `Streaming & Reliability` invariant
+      // in CLAUDE.md for the cache-membership rules this surface verifies.
       {
         const cr = (finalMessage.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0;
         const cw = (finalMessage.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0;
-        const it = finalMessage.usage.input_tokens;
-        const ot = finalMessage.usage.output_tokens;
-        console.warn(`CACHE r=${cr} w=${cw} i=${it} o=${ot} ${_prefixSig} ${activeModel}`);
-        // Per-turn usage chunk with cache + prefix signature. The
-        // workflow-steps consumer accumulates inputTokens/outputTokens across
-        // chunks already, so emitting per-turn is safe; we drop the
-        // end-of-stream totals emit below to avoid double-counting.
-        yield {
-          type: "usage",
-          inputTokens: it,
-          outputTokens: ot,
-          cacheReadTokens: cr,
-          cacheCreationTokens: cw,
-          model: activeModel,
-          staticPrefixLen: _spLen,
-          staticPrefixHash: _spHash,
-          variableSuffixLen: _vsLen,
-          toolsLen: _toolsJson.length,
-          toolsHash: _toolsHash,
-        };
+        console.warn(
+          `CACHE r=${cr} w=${cw} i=${finalMessage.usage.input_tokens} o=${finalMessage.usage.output_tokens} ${activeModel}`,
+        );
       }
 
       if (finalMessage.stop_reason === "max_tokens") {
@@ -662,14 +633,13 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       break;
     }
 
-    // Chunk 0.5 diagnostic: per-turn usage chunks now emit inside the loop
-    // (carrying that turn's cache + prefix-signature numbers). The
-    // end-of-stream totals emit was dropped to avoid double-counting — the
-    // workflow-steps consumer accumulates inputTokens/outputTokens across
-    // chunks. `totalInputTokens` / `totalOutputTokens` locals are kept for
-    // intra-function reasoning; nothing is yielded from them here.
-    void totalInputTokens;
-    void totalOutputTokens;
+    if (totalInputTokens > 0 || totalOutputTokens > 0) {
+      yield {
+        type: "usage",
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+      };
+    }
   }
 
   return { executeAgent, streamAgent };

@@ -307,6 +307,26 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       console.warn("[agent-exec] No tools passed to agent");
     }
 
+    // Chunk 0.5 cache-debug: log the byte-length of staticPrefix + variableSuffix
+    // and a hash of staticPrefix. If staticPrefix bytes truly are stable, the
+    // length AND hash should match across dispatches of the same agent. If they
+    // don't, something is leaking into the cached prefix. Front-loaded format
+    // for Vercel log-table preview window.
+    {
+      const sp = config.systemBlocks.staticPrefix;
+      const vs = config.systemBlocks.variableSuffix;
+      // Cheap deterministic hash — sum of char codes. Not crypto-grade; just enough
+      // to see byte-level differences across dispatches at a glance.
+      let h = 0;
+      for (let i = 0; i < sp.length; i++) h = (h * 31 + sp.charCodeAt(i)) | 0;
+      const toolsJson = sdkTools ? JSON.stringify(sdkTools) : "";
+      let th = 0;
+      for (let i = 0; i < toolsJson.length; i++) th = (th * 31 + toolsJson.charCodeAt(i)) | 0;
+      console.warn(
+        `PREFIX sp=${sp.length}/h${h} vs=${vs.length} tools=${toolsJson.length}/h${th}`,
+      );
+    }
+
     const sdkMessages: SdkMessageParam[] = messages.map((m) => ({
       role: m.role,
       content: m.content,

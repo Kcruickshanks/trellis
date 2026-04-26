@@ -335,6 +335,65 @@ export function buildMemoryBlock(memories: ScoredMemory[], tokenBudget = 800): s
 }
 
 /**
+ * Chunk 0.6 — Temporal + Project context options threaded into every assembler
+ * that emits a system prompt. Computed once in the API adapter (`new Date()`
+ * lives there, project name fetched via the project module) and passed
+ * through. Layer 2 isolation is preserved: the orchestrator threads strings,
+ * not module references.
+ *
+ * All fields are optional and nullable. When `currentDate` is missing OR
+ * `trainingCutoff` is missing, the Temporal Context block is skipped — caller
+ * compatibility for tests / legacy paths that don't supply the fields. When
+ * `projectName` is missing, the Project Context block is skipped — most
+ * non-projectful conversations fall here.
+ *
+ * Stability: same inputs → byte-identical output blocks (per master plan §4.6.5
+ * cache-friendliness pin). Date math is NOT done here; pre-computed in the
+ * adapter via `monthsSinceCutoff`.
+ */
+export interface TemporalProjectContext {
+  /** Today's date, formatted "Saturday, April 25, 2026" via `formatCurrentDate`. */
+  currentDate?: string | null;
+  /** Reliable knowledge cutoff label, e.g. "January 2025". */
+  trainingCutoff?: string | null;
+  /** Integer months elapsed from cutoff to today (>= 0). */
+  monthsElapsedSinceCutoff?: number | null;
+  /** Project name when this run is scoped to a project. */
+  projectName?: string | null;
+  /** Optional project description / brief, appended after the project name. */
+  projectBrief?: string | null;
+}
+
+/**
+ * Build the Temporal Context section. Empty string when any of the three
+ * required fields is missing (caller compatibility — never throws).
+ */
+export function buildTemporalContextBlock(
+  ctx: TemporalProjectContext | undefined,
+): string {
+  if (!ctx) return "";
+  const { currentDate, trainingCutoff, monthsElapsedSinceCutoff } = ctx;
+  if (!currentDate || !trainingCutoff || monthsElapsedSinceCutoff == null) return "";
+  const elapsed = monthsElapsedSinceCutoff;
+  const elapsedPhrase =
+    elapsed === 0 ? "this month" : elapsed === 1 ? "1 month before today" : `${elapsed} months before today`;
+  return `\n\n## Temporal Context\nToday is ${currentDate}. Your training data has a cutoff of ${trainingCutoff} — that's ${elapsedPhrase}. When the user names a subject that changes frequently (products, prices, versions, policy, news, sports rosters, public figures' roles, current events), assume your knowledge may be stale and verify before asserting.`;
+}
+
+/**
+ * Build the Project Context section. Empty string when no project is in
+ * scope. Project brief is appended verbatim after the name when present.
+ */
+export function buildProjectContextBlock(
+  ctx: TemporalProjectContext | undefined,
+): string {
+  if (!ctx?.projectName) return "";
+  const trimmedBrief = ctx.projectBrief?.trim();
+  const briefSuffix = trimmedBrief ? ` ${trimmedBrief}` : "";
+  return `\n\n## Project Context\nYou're working in the user's "${ctx.projectName}" project.${briefSuffix}`;
+}
+
+/**
  * Compile a system prompt for an agent, either from structured fields
  * or falling back to the stored systemPrompt string.
  *
@@ -359,6 +418,15 @@ export function compileSystemPrompt(
    * focused on methodology, not conversational rules.
    */
   displayName?: string | null,
+  /**
+   * Chunk 0.6 — Temporal + Project Context. When present, injects two
+   * sections AFTER Platform Context and BEFORE the PCP block: today's date +
+   * model cutoff + months elapsed (anchors the prompt to "now"); and the
+   * active project name (anchors long conversations to scope). Optional —
+   * older callers / tests that don't pass it produce the same output as
+   * before. See `TemporalProjectContext` and master plan §4.6.
+   */
+  temporal?: TemporalProjectContext,
 ): string {
   const hasStructuredFields = typeof agent.steps === 'string' && agent.steps.trim() !== '';
 
@@ -395,6 +463,13 @@ export function compileSystemPrompt(
   prompt += `\n\n## Platform Context
 You are part of Trellis, an AI team platform where users build personalized teams of specialized AI agents. Each agent has a defined role and expertise. The user interacts with their team through a shared chat interface. You do not need to explain this unless the user asks about the tool or platform.`;
 
+  // Chunk 0.6 — Temporal Context anchors the prompt to "today" so the model
+  // knows its training-data prior is stale. Project Context anchors the
+  // prompt to the user's current scope. Both come BEFORE the PCP block: they
+  // shape the world the model sees, before user-specific identity context.
+  prompt += buildTemporalContextBlock(temporal);
+  prompt += buildProjectContextBlock(temporal);
+
   if (contextSections && contextSections.length > 0) {
     prompt += buildPcpBlock(contextSections);
   }
@@ -426,8 +501,17 @@ export function assembleDirectHandoff(
   memoryBlock?: string,
   workspaceBlock?: string | null,
   displayName?: string | null,
+  /** Chunk 0.6 — Temporal + Project Context, injected after the team-lead identity prompt. */
+  temporal?: TemporalProjectContext,
 ): HandoffEnvelope {
   let systemPrompt = directPrompt;
+
+  // Chunk 0.6 — anchor the team lead to "today" + active project before any
+  // memory / PCP / voice rendering. Direct mode bypasses `compileSystemPrompt`
+  // (it uses the team-lead's own `directPrompt` as identity); inject the same
+  // blocks here so the team-lead surface gets the same anchoring as specialists.
+  systemPrompt += buildTemporalContextBlock(temporal);
+  systemPrompt += buildProjectContextBlock(temporal);
 
   if (memoryBlock) {
     systemPrompt += memoryBlock;
@@ -582,9 +666,13 @@ export function assembleAgentHandoff(
   brief?: TaskBrief,
   priorWork?: PriorAgentWork,
   workspaceBlock?: string | null,
+  /** Chunk 0.6 — Temporal + Project Context threaded into compileSystemPrompt. */
+  temporal?: TemporalProjectContext,
 ): HandoffEnvelope {
   // R5: build base prompt, inject memory block, then PCP, then guardrail (must be last)
-  let basePrompt = compileSystemPrompt(agent);
+  // Chunk 0.6 — `temporal` injects Temporal + Project Context inside compileSystemPrompt
+  // (between Platform Context and the PCP block).
+  let basePrompt = compileSystemPrompt(agent, undefined, undefined, temporal);
   if (memoryBlock) basePrompt += memoryBlock;
   if (contextSections && contextSections.length > 0) basePrompt += buildPcpBlock(contextSections);
 
@@ -1511,6 +1599,8 @@ export function assembleReviewHandoff(
    * preview). Paired with the "only propose NEW memories" prompt rule below.
    */
   memoryBlock?: string,
+  /** Chunk 0.6 — Temporal + Project Context, anchors the review surface to "now". */
+  temporal?: TemporalProjectContext,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
   // Check if any specialist is a researcher — triggers research-specific review criteria
   const researcherOutputs = specialistOutputs.filter((o) => o.archetype === "researcher");
@@ -1565,6 +1655,12 @@ Rule 3 vs rule 4 — classify by asking "could this be verified from training kn
 
 If the claim is recent or specific enough that you couldn't verify from training knowledge alone, it's external state → rule 3.`;
   }
+
+  // Chunk 0.6 — Temporal + Project Context anchored before memory/PCP/voice.
+  // Same insertion shape as assembleDirectHandoff / assembleSynthesisHandoff
+  // (review surface bypasses compileSystemPrompt; inject explicitly).
+  systemPrompt += buildTemporalContextBlock(temporal);
+  systemPrompt += buildProjectContextBlock(temporal);
 
   // Memory block BEFORE PCP — matches the ordering in assembleDirectHandoff and
   // assembleSynthesisHandoff. Lets the reviewer see what's already remembered
@@ -1626,8 +1722,10 @@ export function assembleRevisionHandoff(
   contextSections?: ContextSection[],
   workspaceBlock?: string | null,
   priorWork?: PriorAgentWork,
+  /** Chunk 0.6 — Temporal + Project Context threaded into compileSystemPrompt. */
+  temporal?: TemporalProjectContext,
 ): HandoffEnvelope {
-  let systemPrompt = compileSystemPrompt(agent, contextSections);
+  let systemPrompt = compileSystemPrompt(agent, contextSections, undefined, temporal);
   if (!agent.isTeamLead) {
     // Mirror `assembleAgentHandoff`'s composition: verification protocol →
     // optional slim voice block (prose archetypes only) → guardrail.
@@ -1695,6 +1793,8 @@ export function assembleSynthesisHandoff(
   memoryBlock?: string,
   briefMode = false,
   displayName?: string | null,
+  /** Chunk 0.6 — Temporal + Project Context, anchors synthesis to "now". */
+  temporal?: TemporalProjectContext,
 ): HandoffEnvelope {
   let systemPrompt = directPrompt;
 
@@ -1720,6 +1820,12 @@ ${lengthRule}
 **Length sanity check — you do NOT produce deliverables.** If you're about to write a blog, analysis, strategy doc, code, research findings, or review yourself — STOP. Those belong in specialist tabs, never in the chat bubble. If you're over ~200 words in briefMode or ~400 words in full synthesis, you've slid into content production instead of coaching — cut back.
 
 If the original request required a deliverable your team couldn't produce (no Writer, no Analyst, etc.), ACKNOWLEDGE the gap in 1-2 sentences and stop. Do NOT substitute the missing specialist's work yourself. The [CREATE_AGENT] flow handles missing roles; your job is to point at what DID get done and flag what's missing for next turn.`;
+
+  // Chunk 0.6 — Temporal + Project Context. Synthesis surface bypasses
+  // compileSystemPrompt; inject explicitly so the team lead's closing words
+  // are anchored to "today" and the active project.
+  systemPrompt += buildTemporalContextBlock(temporal);
+  systemPrompt += buildProjectContextBlock(temporal);
 
   if (memoryBlock) {
     systemPrompt += memoryBlock;

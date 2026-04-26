@@ -15,11 +15,24 @@ import {
   conversationModule,
   sessionModule,
   userModule,
+  projectModule,
   createOrchestratorForTeam,
 } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import { isWdkOrchestratorEnabledForUser } from "@/lib/feature-flags";
 import { startWdkOrchestratorRun } from "@/lib/orchestrator/wdk-runner";
+import {
+  formatCurrentDate,
+  getTrainingCutoff,
+  monthsSinceCutoff,
+} from "@/lib/agent-execution/model-cutoffs";
+
+// Chunk 0.6 — Sonnet 4 is the primary text-generation model for direct mode,
+// synthesis, review, and most specialist dispatches. Use its reliable knowledge
+// cutoff for the Temporal Context block. Per-agent cutoff lookup (Haiku-fallback,
+// future model swaps) is a future-sprint concern; pinning to Sonnet 4 here
+// covers the smoking-gun case (master plan §6.11) while keeping plumbing simple.
+const PRIMARY_TEXT_MODEL_ID = "claude-sonnet-4-20250514";
 
 const BodySchema = z.object({
   message: z.string().min(1).optional(),
@@ -107,6 +120,35 @@ export async function POST(req: NextRequest) {
     conversationId = newConv.id;
   }
 
+  // ─── Chunk 0.6 — Temporal + Project Context plumbing ─────────────────────
+  // Today's date + Sonnet 4's reliable knowledge cutoff get computed ONCE here
+  // and threaded through into every assembler. `new Date()` lives in the
+  // adapter (not in Layer 1) so the orchestrator stays Layer-2-isolated.
+  // Project name fetched via `projectModule.getProject` ONLY when projectId is
+  // set; degrades to null if the lookup fails so a missing project never
+  // breaks the request.
+  const now = new Date();
+  const currentDate = formatCurrentDate(now);
+  const trainingCutoff = getTrainingCutoff(PRIMARY_TEXT_MODEL_ID);
+  const monthsElapsedSinceCutoff = monthsSinceCutoff(now, trainingCutoff);
+
+  let projectName: string | null = null;
+  let projectBrief: string | null = null;
+  if (projectId) {
+    try {
+      const project = await projectModule.getProject(projectId);
+      if (project) {
+        projectName = project.name;
+        projectBrief = project.description ?? null;
+      }
+    } catch (err) {
+      console.warn(
+        "[chat] projectModule.getProject failed — Project Context will be omitted:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
   // ─── Stage 3 WDK routing branch ────────────────────────────────────────
   //
   // Users on the allowlist go through the WDK workflow. Everyone else falls
@@ -123,6 +165,11 @@ export async function POST(req: NextRequest) {
         projectId: projectId ?? null,
         executionMode,
         displayName,
+        currentDate,
+        trainingCutoff,
+        monthsElapsedSinceCutoff,
+        projectName,
+        projectBrief,
         activeRunId: activeRunId ?? null,
         resumeRunId: resumeRunId ?? null,
         retryOfRunId: retryOfRunId ?? null,
@@ -159,7 +206,7 @@ export async function POST(req: NextRequest) {
         const sessionPayload = JSON.stringify({ type: "session_id", id: activeSession.id });
         controller.enqueue(encoder.encode(`data: ${sessionPayload}\n\n`));
 
-        for await (const event of orchestrator.handleMessage(message ?? "", conversationId, user.id, activeSession.id, { executionMode, activeRunId, resumeRunId, displayName })) {
+        for await (const event of orchestrator.handleMessage(message ?? "", conversationId, user.id, activeSession.id, { executionMode, activeRunId, resumeRunId, displayName, currentDate, trainingCutoff, monthsElapsedSinceCutoff, projectName, projectBrief })) {
           const payload = JSON.stringify(event);
           controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
         }

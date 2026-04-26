@@ -5,10 +5,21 @@ import {
   sessionModule,
   userModule,
   workflowModule,
+  projectModule,
 } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 import { isWdkOrchestratorEnabledForUser } from "@/lib/feature-flags";
 import { startWdkOrchestratorRun } from "@/lib/orchestrator/wdk-runner";
+import {
+  formatCurrentDate,
+  getTrainingCutoff,
+  monthsSinceCutoff,
+} from "@/lib/agent-execution/model-cutoffs";
+
+// Chunk 0.6 — same model id used as the chat route's primary text-gen model.
+// Retries inherit the original run's project / message but compute "today"
+// fresh so the retry sees current date rather than the original failed run's.
+const PRIMARY_TEXT_MODEL_ID = "claude-sonnet-4-20250514";
 
 // Stage 3 retry-from-step endpoint. User clicks "Retry from here" on a
 // failed run; client POSTs { retryOfRunId } and we start a fresh workflow
@@ -91,6 +102,31 @@ export async function POST(req: NextRequest) {
     userModule.getDisplayName(user.id).catch(() => null),
   ]);
 
+  // Chunk 0.6 — Temporal + Project Context for the retry. Computed fresh
+  // (today's date for the retry, not the original failed run's date) so
+  // prompts stay anchored to "now" even on retries hours / days later.
+  const now = new Date();
+  const currentDate = formatCurrentDate(now);
+  const trainingCutoff = getTrainingCutoff(PRIMARY_TEXT_MODEL_ID);
+  const monthsElapsedSinceCutoff = monthsSinceCutoff(now, trainingCutoff);
+
+  let projectName: string | null = null;
+  let projectBrief: string | null = null;
+  if (originalRun.projectId) {
+    try {
+      const project = await projectModule.getProject(originalRun.projectId);
+      if (project) {
+        projectName = project.name;
+        projectBrief = project.description ?? null;
+      }
+    } catch (err) {
+      console.warn(
+        "[chat.retry] projectModule.getProject failed — Project Context will be omitted:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
   try {
     return await startWdkOrchestratorRun({
       userId: user.id,
@@ -101,6 +137,11 @@ export async function POST(req: NextRequest) {
       projectId: originalRun.projectId,
       executionMode: originalRun.executionMode,
       displayName,
+      currentDate,
+      trainingCutoff,
+      monthsElapsedSinceCutoff,
+      projectName,
+      projectBrief,
       activeRunId: null,
       resumeRunId: null,
       retryOfRunId,

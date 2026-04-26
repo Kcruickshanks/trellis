@@ -42,6 +42,7 @@ import {
   parseTeamLeadDecision,
   buildMemoryBlock,
   buildWorkspaceContextBlock,
+  type TemporalProjectContext,
   buildWorkspaceContextSummary,
   briefToUserMessage,
 } from "./prompt-assembler";
@@ -210,6 +211,21 @@ async function withStepAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promis
   }
 }
 
+/**
+ * Chunk 0.6 — extract the Temporal/Project subset of `OrchestratorWorkflowInput`
+ * for passing into prompt-assembler functions. Mirrors `temporalFromCtx` in the
+ * legacy orchestrator. Pure projection — no DB, no I/O.
+ */
+function temporalFromInput(input: OrchestratorWorkflowInput): TemporalProjectContext {
+  return {
+    currentDate: input.currentDate,
+    trainingCutoff: input.trainingCutoff,
+    monthsElapsedSinceCutoff: input.monthsElapsedSinceCutoff,
+    projectName: input.projectName,
+    projectBrief: input.projectBrief,
+  };
+}
+
 // ─── Input / output types (plain, serializable) ─────────────────────────────
 
 export interface OrchestratorWorkflowInput {
@@ -223,6 +239,24 @@ export interface OrchestratorWorkflowInput {
   message: string;
   executionMode: "auto" | "interactive";
   displayName: string | null;
+  /**
+   * Chunk 0.6 Temporal Context — today's date, the model cutoff, months elapsed.
+   * Computed once in the API adapter (`new Date()` lives there). Threaded into
+   * every prompt-assembler callsite via this input so every prompt is anchored
+   * to "now". Null on the rare path where the adapter omitted them (legacy
+   * compatibility). See `agent-execution/model-cutoffs.ts` for helpers + the
+   * full rationale on master plan §4.6.
+   */
+  currentDate: string | null;
+  trainingCutoff: string | null;
+  monthsElapsedSinceCutoff: number | null;
+  /**
+   * Chunk 0.6 Project Context — name + optional one-liner of the project this
+   * run is scoped to. Computed by the API adapter via `projectModule.getProject`.
+   * Null when no project is in scope.
+   */
+  projectName: string | null;
+  projectBrief: string | null;
   /** The workspace panel's currently-displayed run, for workspace-handoff injection. */
   activeRunId: string | null;
   /** Bug 7 auto-resume: load from an awaiting_gap run's persisted user_message. */
@@ -892,6 +926,7 @@ export async function streamDirectAnswerStep(
     memoryBlock,
     context.workspaceHandoffBlock,
     input.displayName,
+    temporalFromInput(input),
   );
 
   let hasYieldedText = false;
@@ -1037,6 +1072,7 @@ export async function dispatchSpecialistStep(
     brief,
     priorWork,
     context.workspaceHandoffBlock,
+    temporalFromInput(input),
   );
 
   let hasYieldedText = false;
@@ -1387,6 +1423,7 @@ export async function rerunSpecialistStep(
       context.baseSections,
       context.workspaceHandoffBlock,
       priorWork,
+      temporalFromInput(input),
     );
 
     // Load-bearing — same rationale as dispatchSpecialistStep. UPSERT on
@@ -1680,6 +1717,7 @@ export async function reviewOutputsStep(
     toolUsage,
     input.displayName,
     memoryBlock,
+    temporalFromInput(input),
   );
 
   const result = await agentExecution.executeAgent(
@@ -1830,6 +1868,7 @@ export async function synthesizeStep(
     memoryBlock,
     briefMode,
     input.displayName,
+    temporalFromInput(input),
   );
 
   let hasYieldedText = false;

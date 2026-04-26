@@ -1001,7 +1001,14 @@ export function createOrchestrator({
       );
       // Log review token usage
       session.logTokens(sessionId, reviewResponse.inputTokens, reviewResponse.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-      reviewResult = parseReviewToolCall(reviewResponse.toolCalls?.[0]);
+      // Sprint M Piece 3: agentId enum validation. Mirrors the WDK path in
+      // workflow-steps.ts:reviewOutputsStep. Single source of truth on
+      // agentIds is `specialistOutputs[].agentId` + the "team_lead" sentinel.
+      const validAgentIds = new Set<string>([
+        ...specialistOutputs.map((o) => o.agentId),
+        "team_lead",
+      ]);
+      reviewResult = parseReviewToolCall(reviewResponse.toolCalls?.[0], validAgentIds);
     } catch (err) {
       console.warn('[orchestrator] review failed, defaulting to approve:', err instanceof Error ? err.message : err);
     }
@@ -1017,6 +1024,11 @@ export function createOrchestrator({
 
     // ── Process extracted memories (R1+R2) ────────────────────────────────
     if (reviewResult.memories?.length) {
+      // Sprint M Piece 3: find the team lead's actual agent UUID for
+      // sentinel translation. Mirrors workflow-steps.ts:reviewOutputsStep
+      // (the WDK path); the legacy orchestrator must produce identically
+      // attributed memories during the Stage 4 transition window.
+      const legacyTeamLead = team.agents.find((a) => a.isTeamLead);
       for (const extracted of reviewResult.memories) {
         try {
           // R1: only user_explicit and user_approved auto-save at high confidence
@@ -1024,8 +1036,14 @@ export function createOrchestrator({
             extracted.confidence === "high" &&
             (extracted.source === "user_explicit" || extracted.source === "user_approved");
 
+          const resolvedAgentId =
+            extracted.agentId === "team_lead"
+              ? legacyTeamLead?.id
+              : extracted.agentId;
+
           const saved = await memory.saveMemory({
             userId,
+            agentId: resolvedAgentId,
             sessionId,
             conversationId,
             type: extracted.type,

@@ -2201,7 +2201,12 @@ export async function reviewOutputsStep(
     .catch((err) => console.warn("[wdk.review]", err instanceof Error ? err.message : err));
 
   const toolCall: ToolCall | undefined = result.toolCalls?.find((t) => t.name === "submit_review");
-  const parsed = parseReviewToolCall(toolCall);
+  // Sprint M Piece 3: validate agentId against the dispatch's specialist
+  // set + the "team_lead" sentinel. Single source of truth on agentIds is
+  // `outputs[].agentId` (= briefs[].agentId, validated at the routing layer
+  // and during dispatch).
+  const validAgentIds = new Set<string>([...outputs.map((o) => o.agentId), "team_lead"]);
+  const parsed = parseReviewToolCall(toolCall, validAgentIds);
 
   await workflowModule
     .setReview({
@@ -2224,9 +2229,18 @@ export async function reviewOutputsStep(
           extracted.confidence === "high" &&
           (extracted.source === "user_explicit" || extracted.source === "user_approved");
 
+        // Sprint M Piece 3: per-agent attribution. Sonnet picks an agentId
+        // from the dynamic enum (specialist UUIDs + "team_lead" sentinel).
+        // Translate the sentinel to the team lead's actual UUID so the FK
+        // to agents.id is satisfied. The team lead is guaranteed present
+        // by the FatalError guard at the top of reviewOutputsStep.
+        const resolvedAgentId =
+          extracted.agentId === "team_lead" ? teamLead.id : extracted.agentId;
+
         const saved = await memoryModule.saveMemory(
           {
             userId: input.userId,
+            agentId: resolvedAgentId,
             sessionId: input.sessionId,
             conversationId: input.conversationId,
             projectId: input.projectId ?? undefined,

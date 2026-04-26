@@ -908,6 +908,24 @@ export interface ExtractedMemory {
   confidence: MemoryConfidence;
   source: MemorySource;
   contextQualifier?: string;
+  /**
+   * Sprint M Piece 3: per-agent memory attribution.
+   *
+   * One of:
+   *   - A specialist's `agentId` (UUID) — when the memory is about something
+   *     that came from this specialist's interaction.
+   *   - The literal string `"team_lead"` — when the team lead extracts a
+   *     cross-cutting observation that doesn't belong to a specific
+   *     specialist (e.g., a preference that applies team-wide). The caller
+   *     translates this sentinel to the team lead's actual agent UUID
+   *     before passing to `memoryModule.saveMemory`.
+   *
+   * Pre-Sprint-M memories had no attribution (saved with agent_id=null).
+   * The dynamic review tool's enum makes this field required, so all
+   * memories captured under the WDK path post-Piece-3 carry agent
+   * attribution.
+   */
+  agentId: string;
 }
 
 export interface ReviewResult {
@@ -1713,56 +1731,93 @@ export function briefToUserMessage(brief: TaskBrief): string {
   return sections.join('\n\n');
 }
 
-/** The tool definition used by the review step */
-const REVIEW_TOOL: Tool = {
-  name: "submit_review",
-  description: "Submit the review verdict and any memory candidates extracted from this interaction.",
-  input_schema: {
-    type: "object",
-    properties: {
-      verdict: {
-        type: "string",
-        enum: ["approve", "revise", "ask_user"],
-        description: "approve = ready to present; revise = send back to specialist; ask_user = need more info",
-      },
-      feedback: {
-        type: "string",
-        description: "Specific revision instruction for the specialist. Required when verdict is 'revise'.",
-      },
-      question: {
-        type: "string",
-        description: "Question to ask the user. Required when verdict is 'ask_user'.",
-      },
-      memories: {
-        type: "array",
-        description: "Memory candidates from this interaction. May be empty — only include things clearly worth remembering.",
-        items: {
-          type: "object",
-          properties: {
-            type: { type: "string", enum: ["lesson", "knowledge", "habit", "decision"] },
-            content: { type: "string", description: "What to remember." },
-            confidence: {
-              type: "string",
-              enum: ["high", "medium"],
-              description: "high = user explicitly stated/corrected; medium = inferred pattern or approved output",
+/**
+ * Sprint M Piece 3: dynamic review tool factory.
+ *
+ * The `agentId` enum on the memories[] schema MUST list the actual agent
+ * UUIDs that ran in this dispatch + the literal "team_lead" sentinel.
+ * Built at runtime so Sonnet can attribute extracted memories to the
+ * specific specialist who learned them. Hallucinated agentIds are
+ * impossible at the API level (Anthropic enforces enum at the schema
+ * boundary) — see CLAUDE.md `Routing` invariant on the same dynamic-enum
+ * pattern in `team_lead_decision`.
+ *
+ * The team lead's own UUID is included in the enum (alongside the
+ * "team_lead" sentinel) for cross-cutting team-wide observations the
+ * lead extracts during review.
+ *
+ * Single source of truth: enum is derived from `specialistOutputs[].agentId`,
+ * the same set the routing layer's `team_lead_decision` produced — see
+ * Chunk 1.5's close-handoff note: "Piece 3's review tool's dynamic agentId
+ * enum and `dependsOn` reference the SAME briefs[].agentId. Don't introduce
+ * a separate 'valid agentIds for memory attribution' registry."
+ */
+export function buildReviewTool(specialistOutputs: AgentOutput[]): Tool {
+  const specialistEnum = specialistOutputs.map((o) => o.agentId);
+  const agentIdEnum: string[] = [...specialistEnum, "team_lead"];
+
+  // Build the per-id description so Sonnet can map UUID → agent name +
+  // archetype when picking the right attribution. "team_lead" is described
+  // separately as the sentinel for cross-team observations.
+  const agentDescriptionLines = specialistOutputs.map(
+    (o) => `${o.agentId} = ${o.agentName} (${o.role})`,
+  );
+
+  return {
+    name: "submit_review",
+    description: "Submit the review verdict and any memory candidates extracted from this interaction.",
+    input_schema: {
+      type: "object",
+      properties: {
+        verdict: {
+          type: "string",
+          enum: ["approve", "revise", "ask_user"],
+          description: "approve = ready to present; revise = send back to specialist; ask_user = need more info",
+        },
+        feedback: {
+          type: "string",
+          description: "Specific revision instruction for the specialist. Required when verdict is 'revise'.",
+        },
+        question: {
+          type: "string",
+          description: "Question to ask the user. Required when verdict is 'ask_user'.",
+        },
+        memories: {
+          type: "array",
+          description: "Memory candidates from this interaction. May be empty — only include things clearly worth remembering.",
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", enum: ["lesson", "knowledge", "habit", "decision"] },
+              content: { type: "string", description: "What to remember." },
+              confidence: {
+                type: "string",
+                enum: ["high", "medium"],
+                description: "high = user explicitly stated/corrected; medium = inferred pattern or approved output",
+              },
+              source: {
+                type: "string",
+                enum: ["user_explicit", "user_approved", "system_detected"],
+                description: "user_explicit = direct instruction/correction; user_approved = from accepted output; system_detected = inferred pattern",
+              },
+              contextQualifier: {
+                type: "string",
+                description: "Optional context qualifier, e.g. 'for client emails', 'when researching'.",
+              },
+              agentId: {
+                type: "string",
+                enum: agentIdEnum,
+                description: `Which agent learned this memory. Pick the specialist whose interaction surfaced it, or "team_lead" for cross-cutting observations not tied to one specialist. ${agentDescriptionLines.join("; ")}${agentDescriptionLines.length > 0 ? "; " : ""}team_lead = your own meta-observation.`,
+              },
             },
-            source: {
-              type: "string",
-              enum: ["user_explicit", "user_approved", "system_detected"],
-              description: "user_explicit = direct instruction/correction; user_approved = from accepted output; system_detected = inferred pattern",
-            },
-            contextQualifier: {
-              type: "string",
-              description: "Optional context qualifier, e.g. 'for client emails', 'when researching'.",
-            },
+            required: ["type", "content", "confidence", "source", "agentId"],
           },
-          required: ["type", "content", "confidence", "source"],
         },
       },
+      required: ["verdict"],
     },
-    required: ["verdict"],
-  },
-};
+  };
+}
 
 const VALID_MEMORY_TYPES = new Set(["lesson", "knowledge", "habit", "decision"]);
 const VALID_SOURCES = new Set(["user_explicit", "user_approved", "system_detected"]);
@@ -1771,8 +1826,22 @@ const VALID_CONFIDENCE = new Set(["high", "medium"]);
 /**
  * Parse a review tool call result into a ReviewResult.
  * Defaults to "approve" if the tool call is missing or malformed.
+ *
+ * Sprint M Piece 3: when `validAgentIds` is provided, agentId on each
+ * extracted memory is validated against the dynamic enum. Memories with
+ * an agentId not in the set are dropped with a warn-log (defensive — the
+ * Anthropic API should reject these at the schema layer, but a hallucinated
+ * value still slipping through would corrupt agent_id FK on the DB).
+ *
+ * When validAgentIds is undefined (legacy / pre-Piece-3 callers) the
+ * agentId field is treated as optional and defaults to "team_lead" — old
+ * memories captured under those code paths persist with team-lead
+ * attribution rather than null.
  */
-export function parseReviewToolCall(toolCall: ToolCall | undefined): ReviewResult {
+export function parseReviewToolCall(
+  toolCall: ToolCall | undefined,
+  validAgentIds?: Set<string>,
+): ReviewResult {
   if (!toolCall || toolCall.name !== "submit_review") {
     return { verdict: "approve" };
   }
@@ -1785,27 +1854,56 @@ export function parseReviewToolCall(toolCall: ToolCall | undefined): ReviewResul
   }
 
   const memoriesRaw = Array.isArray(input.memories) ? input.memories : [];
-  const memories: ExtractedMemory[] = memoriesRaw
-    .filter(
-      (m): m is Record<string, unknown> =>
-        typeof m === "object" &&
-        m !== null &&
-        typeof m.type === "string" &&
-        VALID_MEMORY_TYPES.has(m.type) &&
-        typeof m.content === "string" &&
-        (m.content as string).trim() !== "" &&
-        typeof m.confidence === "string" &&
-        VALID_CONFIDENCE.has(m.confidence) &&
-        typeof m.source === "string" &&
-        VALID_SOURCES.has(m.source),
-    )
-    .map((m) => ({
-      type: m.type as MemoryType,
-      content: (m.content as string).trim(),
-      confidence: m.confidence as MemoryConfidence,
-      source: m.source as MemorySource,
-      contextQualifier: typeof m.contextQualifier === "string" ? m.contextQualifier : undefined,
-    }));
+  const memories: ExtractedMemory[] = [];
+  for (const m of memoriesRaw) {
+    if (
+      typeof m !== "object" ||
+      m === null ||
+      typeof (m as Record<string, unknown>).type !== "string" ||
+      !VALID_MEMORY_TYPES.has((m as Record<string, unknown>).type as string) ||
+      typeof (m as Record<string, unknown>).content !== "string" ||
+      ((m as Record<string, unknown>).content as string).trim() === "" ||
+      typeof (m as Record<string, unknown>).confidence !== "string" ||
+      !VALID_CONFIDENCE.has((m as Record<string, unknown>).confidence as string) ||
+      typeof (m as Record<string, unknown>).source !== "string" ||
+      !VALID_SOURCES.has((m as Record<string, unknown>).source as string)
+    ) {
+      continue;
+    }
+    const mem = m as Record<string, unknown>;
+
+    // Sprint M Piece 3: agentId validation against the dynamic enum.
+    let agentId: string;
+    if (validAgentIds) {
+      const candidate = typeof mem.agentId === "string" ? mem.agentId : null;
+      if (!candidate || !validAgentIds.has(candidate)) {
+        // Defensive: schema-layer enforcement should already prevent this
+        // — but if a hallucinated id ever slips through, we'd corrupt
+        // memories.agent_id (FK violation at write time, OR a UUID that
+        // doesn't exist in agents). Drop the memory with a breadcrumb
+        // rather than save it with the wrong id.
+        console.warn(
+          "[parseReviewToolCall] dropping memory with invalid agentId:",
+          candidate,
+        );
+        continue;
+      }
+      agentId = candidate;
+    } else {
+      // Legacy / pre-Piece-3 callers: default to team_lead attribution.
+      agentId = typeof mem.agentId === "string" ? mem.agentId : "team_lead";
+    }
+
+    memories.push({
+      type: mem.type as MemoryType,
+      content: (mem.content as string).trim(),
+      confidence: mem.confidence as MemoryConfidence,
+      source: mem.source as MemorySource,
+      contextQualifier:
+        typeof mem.contextQualifier === "string" ? mem.contextQualifier : undefined,
+      agentId,
+    });
+  }
 
   return {
     verdict: verdict as ReviewVerdict,
@@ -1863,7 +1961,29 @@ IMPORTANT: The specialist's full output is visible in the user's workspace panel
 
 Use the submit_review tool to record your verdict and any memories worth saving. Be pragmatic — if the output is 80%+ there, approve it. Only use ask_user when genuinely ambiguous, not when the answer is obvious from context.
 
-Before adding to the \`memories\` array: only propose memories that are NEW. Scan the \`## About This User\` (PCP) and \`## What You Remember\` (memory) blocks above — if the fact already appears there in any form, SKIP. Only propose facts the user revealed in THIS interaction (just-stated, just-corrected, just-revealed). Most reviews produce 0 or 1 new memories; 3+ usually means you're re-cataloging known facts, which clutters memory and makes every conversation feel like a first meeting. When in doubt, skip — deeper reconciliation is a future-sprint concern, not yours.`;
+# Memory extraction discipline
+
+Memories capture durable insights ABOUT THE USER — their preferences, context, role, decisions, and patterns. They do NOT capture research findings, market data, technical knowledge, or facts about the world. Research outputs already live in the user's workspace panel where they belong.
+
+Before adding any candidate to the \`memories\` array, run this self-check on it:
+
+> *"Is this fact ABOUT THE USER's context (their preferences, role, industry, tools, working environment, past decisions, patterns of feedback), or is this a fact ABOUT THE WORLD (research findings, market data, current state of external systems, technical knowledge true regardless of who's asking)? If world: DO NOT extract — let it stay in the workspace output."*
+
+✅ DO extract:
+- "User prefers casual, jargon-free tone" (lesson)
+- "User works in B2B SaaS marketing" (knowledge — about the user)
+- "User approves blog drafts in 2 rounds, prefers concrete examples" (habit)
+- "User chose Postgres over Mongo for project X" (decision)
+
+❌ DO NOT extract:
+- "B2B SaaS CAC averaged $X in Q3 2026" (research finding — workspace, not memory)
+- "Competitor Y launched product Z in October" (world state — workspace, not memory)
+- "The Stripe API v2 deprecated endpoint X" (external technical knowledge — workspace, not memory)
+- "Postgres handles JSON better than Mongo" (general world knowledge — workspace, not memory)
+
+Each candidate must be tagged with the agent who learned it (agentId field). Pick the specialist whose interaction surfaced the insight, or "team_lead" for cross-cutting team-wide observations you noticed during review.
+
+Before adding to the \`memories\` array: only propose memories that are NEW. Scan the \`## About This User\` (PCP) and \`## What You Remember\` (memory) blocks above — if the fact already appears there in any form, SKIP. Only propose facts the user revealed in THIS interaction (just-stated, just-corrected, just-revealed). Most reviews produce 0 or 1 new memories; 3+ usually means you're re-cataloging known facts, which clutters memory and makes every conversation feel like a first meeting. When in doubt, skip — duplicate accumulation is what reconciliation handles automatically.`;
 
   if (hasResearcher) {
     // Build a per-researcher tool activity summary so the LLM can judge evidence-based, not format-based.
@@ -1937,12 +2057,20 @@ If the claim is recent or specific enough that you couldn't verify from training
     outputSections.push(`## ${o.agentName} (${o.role}) Output\n${o.content}`);
   }
 
+  // Sprint M Piece 3: dynamic review tool — agentId enum is built from the
+  // ACTUAL specialist UUIDs that ran in this dispatch + the "team_lead"
+  // sentinel. Sonnet must pick one when extracting any memory; the schema
+  // forbids null / "the writer" / hallucinated values. Single source of
+  // truth: specialistOutputs[].agentId — same set the routing layer's
+  // team_lead_decision tool produced.
+  const reviewTool = buildReviewTool(specialistOutputs);
+
   return {
     ...makeEnvelope(staticPrefix, variableSuffix, [
       ...(history ?? []),
       { role: "user", content: outputSections.join("\n\n") },
     ]),
-    tool: REVIEW_TOOL,
+    tool: reviewTool,
     toolChoice: { type: "tool", name: "submit_review" },
   };
 }

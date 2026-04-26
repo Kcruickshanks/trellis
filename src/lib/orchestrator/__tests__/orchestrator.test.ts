@@ -1674,7 +1674,8 @@ describe("orchestrator — memory events", () => {
           briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }],
         });
         return reviewResult("approve", {
-          memories: [{ type: "lesson", content: "Always use formal tone", confidence: "high", source: "user_explicit" }],
+          // Sprint M Piece 3: agentId required by dynamic enum.
+          memories: [{ type: "lesson", content: "Always use formal tone", confidence: "high", source: "user_explicit", agentId: "team_lead" }],
         });
       },
       streamAgent: async function* () {
@@ -1712,7 +1713,8 @@ describe("orchestrator — memory events", () => {
           briefs: [{ agentId: "reviewer", agentName: "Casey", task: "Proofread this", focus: "Grammar", avoidance: "Do not rewrite" }],
         });
         return reviewResult("approve", {
-          memories: [{ type: "habit", content: "User prefers shorter responses", confidence: "medium", source: "system_detected" }],
+          // Sprint M Piece 3: agentId required by dynamic enum.
+          memories: [{ type: "habit", content: "User prefers shorter responses", confidence: "medium", source: "system_detected", agentId: "team_lead" }],
         });
       },
       streamAgent: async function* () {

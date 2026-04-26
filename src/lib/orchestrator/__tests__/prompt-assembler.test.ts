@@ -7,6 +7,7 @@ import {
   briefToUserMessage,
   compileSystemPrompt,
   parseReviewToolCall,
+  buildReviewTool,
   assembleReviewHandoff,
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
@@ -22,7 +23,7 @@ import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts, Pr
 import { createToolCounts, recordToolUse } from "../types";
 import type { ContextSection } from "../../context-profile/types";
 import type { ScoredMemory } from "../../memory/types";
-import type { ToolCall } from "../../agent-execution/types";
+import type { CustomTool, ToolCall } from "../../agent-execution/types";
 
 const history: ChatMessage[] = [
   { role: "user", content: "Earlier question" },
@@ -1952,6 +1953,195 @@ describe("parseReviewToolCall — memory extraction", () => {
     expect(result.verdict).toBe("revise");
     expect(result.feedback).toBe("needs more depth");
     expect(result.memories).toHaveLength(1);
+  });
+
+  // ─── Sprint M Piece 3: per-agent attribution ─────────────────────────
+
+  it("Piece 3: defaults agentId to 'team_lead' when no validAgentIds passed (back-compat)", () => {
+    const result = parseReviewToolCall(makeToolCall({
+      verdict: "approve",
+      memories: [{ type: "lesson", content: "x", confidence: "high", source: "user_explicit" }],
+    }));
+    expect(result.memories?.[0].agentId).toBe("team_lead");
+  });
+
+  it("Piece 3: passes through specialist agentId when in the validAgentIds set", () => {
+    const result = parseReviewToolCall(
+      makeToolCall({
+        verdict: "approve",
+        memories: [{ type: "lesson", content: "x", confidence: "high", source: "user_explicit", agentId: "casey-uuid" }],
+      }),
+      new Set<string>(["casey-uuid", "morgan-uuid", "team_lead"]),
+    );
+    expect(result.memories).toHaveLength(1);
+    expect(result.memories?.[0].agentId).toBe("casey-uuid");
+  });
+
+  it("Piece 3: passes through 'team_lead' sentinel when validAgentIds includes it", () => {
+    const result = parseReviewToolCall(
+      makeToolCall({
+        verdict: "approve",
+        memories: [{ type: "lesson", content: "x", confidence: "high", source: "user_explicit", agentId: "team_lead" }],
+      }),
+      new Set<string>(["casey-uuid", "team_lead"]),
+    );
+    expect(result.memories?.[0].agentId).toBe("team_lead");
+  });
+
+  it("Piece 3: drops memories with hallucinated agentId not in validAgentIds set", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = parseReviewToolCall(
+        makeToolCall({
+          verdict: "approve",
+          memories: [
+            { type: "lesson", content: "valid", confidence: "high", source: "user_explicit", agentId: "casey-uuid" },
+            { type: "lesson", content: "hallucinated", confidence: "high", source: "user_explicit", agentId: "ghost-uuid" },
+          ],
+        }),
+        new Set<string>(["casey-uuid", "team_lead"]),
+      );
+      expect(result.memories).toHaveLength(1);
+      expect(result.memories?.[0].content).toBe("valid");
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("Piece 3: drops memories missing agentId when validAgentIds is set (schema enforcement)", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = parseReviewToolCall(
+        makeToolCall({
+          verdict: "approve",
+          memories: [
+            // Missing agentId entirely — Anthropic schema layer should reject,
+            // but the parser is defensive.
+            { type: "lesson", content: "x", confidence: "high", source: "user_explicit" },
+          ],
+        }),
+        new Set<string>(["casey-uuid", "team_lead"]),
+      );
+      expect(result.memories).toBeUndefined();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});
+
+describe("buildReviewTool — dynamic agentId enum (Sprint M Piece 3)", () => {
+  it("builds the agentId enum from specialist UUIDs + 'team_lead' sentinel", () => {
+    const outputs = [
+      { agentId: "casey-uuid", agentName: "Casey", role: "Writer", content: "draft", archetype: "writer" as const },
+      { agentId: "morgan-uuid", agentName: "Morgan", role: "Researcher", content: "report", archetype: "researcher" as const },
+    ];
+    const tool = buildReviewTool(outputs) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { enum: string[] } } };
+        };
+      };
+    };
+    expect(schema.properties.memories.items.properties.agentId.enum).toEqual([
+      "casey-uuid",
+      "morgan-uuid",
+      "team_lead",
+    ]);
+  });
+
+  it("makes agentId required at the schema level (no nullable / undefined)", () => {
+    const outputs = [
+      { agentId: "casey-uuid", agentName: "Casey", role: "Writer", content: "draft", archetype: "writer" as const },
+    ];
+    const tool = buildReviewTool(outputs) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: { items: { required: string[] } };
+      };
+    };
+    expect(schema.properties.memories.items.required).toEqual([
+      "type",
+      "content",
+      "confidence",
+      "source",
+      "agentId",
+    ]);
+  });
+
+  it("handles empty specialist list (only 'team_lead' in enum — degenerate but valid)", () => {
+    const tool = buildReviewTool([]) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { enum: string[] } } };
+        };
+      };
+    };
+    expect(schema.properties.memories.items.properties.agentId.enum).toEqual([
+      "team_lead",
+    ]);
+  });
+
+  it("description includes the UUID → agentName + role mapping (Sonnet attribution helper)", () => {
+    const outputs = [
+      { agentId: "casey-uuid", agentName: "Casey", role: "Writer", content: "draft", archetype: "writer" as const },
+      { agentId: "morgan-uuid", agentName: "Morgan", role: "Researcher", content: "report", archetype: "researcher" as const },
+    ];
+    const tool = buildReviewTool(outputs) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { description: string } } };
+        };
+      };
+    };
+    const desc = schema.properties.memories.items.properties.agentId.description;
+    expect(desc).toContain("casey-uuid = Casey");
+    expect(desc).toContain("morgan-uuid = Morgan");
+    expect(desc).toContain("team_lead");
+  });
+});
+
+describe("assembleReviewHandoff — Sprint M Piece 3 ABOUT_USER discipline", () => {
+  it("system prompt includes the ABOUT_USER vs ABOUT_WORLD self-check phrasing", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    expect(envelope.systemPrompt).toContain("ABOUT THE USER");
+    expect(envelope.systemPrompt).toContain("ABOUT THE WORLD");
+  });
+
+  it("system prompt includes the DO / DO NOT extraction examples", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    // DO examples
+    expect(envelope.systemPrompt).toContain("User prefers casual");
+    expect(envelope.systemPrompt).toContain("User works in B2B SaaS");
+    // DO NOT examples (research findings, world knowledge)
+    expect(envelope.systemPrompt).toContain("research finding");
+    expect(envelope.systemPrompt).toContain("workspace");
+  });
+
+  it("system prompt instructs each candidate to be tagged with agentId", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    expect(envelope.systemPrompt).toContain("agentId");
+    expect(envelope.systemPrompt).toContain("team_lead");
+  });
+
+  it("review tool agentId enum includes the specialist UUIDs from sampleOutputs", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    const schema = (envelope.tool as CustomTool).input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { enum: string[] } } };
+        };
+      };
+    };
+    // sampleOutputs is defined elsewhere in this file with at least one
+    // specialist; the enum MUST include those UUIDs + "team_lead".
+    expect(schema.properties.memories.items.properties.agentId.enum).toContain("team_lead");
+    for (const o of sampleOutputs) {
+      expect(schema.properties.memories.items.properties.agentId.enum).toContain(o.agentId);
+    }
   });
 });
 

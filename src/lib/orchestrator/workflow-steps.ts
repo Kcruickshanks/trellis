@@ -391,6 +391,42 @@ export function buildToolUsageSummary(outputs: SpecialistDispatchResult[]): stri
 }
 
 /**
+ * Decide whether to dispatch a multi-agent team in parallel (`dispatchSpecialistTeamStep`)
+ * vs. sequentially (the for-loop over `dispatchSpecialistStep`).
+ *
+ * Parallel dispatch is enabled iff:
+ *   1. `executionMode === "auto"` — interactive checkpoints inherently serialize
+ *      (only one specialist suspends at a time), so they must run sequentially.
+ *   2. More than one brief — single-agent dispatches stay on `dispatchSpecialistStep`.
+ *   3. Team isn't a Researcher → Writer pipeline — when both archetypes are
+ *      present, the writer needs the researcher's output as input, so they MUST
+ *      run sequentially. Mirrors the legacy parallel/sequential gating at
+ *      `index.ts:1659-1661`.
+ *
+ * Pure function — no I/O, no module access. Safe to test in isolation and to
+ * call from the workflow body.
+ */
+export function shouldUseParallelDispatch(args: {
+  executionMode: "auto" | "interactive";
+  briefs: ReadonlyArray<TaskBrief>;
+  team: TeamTemplate;
+}): boolean {
+  if (args.executionMode !== "auto") return false;
+  if (args.briefs.length <= 1) return false;
+
+  const archetypes = new Set<string>();
+  for (const brief of args.briefs) {
+    const agent = args.team.agents.find((a) => a.id === brief.agentId);
+    if (agent?.archetype) archetypes.add(agent.archetype);
+  }
+  const hasResearcher = archetypes.has("researcher");
+  const hasWriter = archetypes.has("writer") || archetypes.has("communicator");
+  if (hasResearcher && hasWriter) return false;
+
+  return true;
+}
+
+/**
  * Bind the workflow module's `addToolActivity` / `markToolActivityDone`
  * methods into the abstract `ToolLifecycleWrites` interface the tracker
  * expects. Two reasons this lives here and not in tool-lifecycle.ts:
@@ -1322,6 +1358,439 @@ export async function dispatchSpecialistStep(
     }
     throw err;
   }
+    }),
+  );
+}
+
+/**
+ * Parallel auto-mode team dispatch (Option C Chunk 1 / Stage 3.5-parallel).
+ *
+ * Why a separate step instead of N parallel `dispatchSpecialistStep` calls
+ * ----------------------------------------------------------------------
+ * `getWritable()` creates a fresh transform stream per call. If we tried to
+ * `Promise.all([dispatchSpecialistStep(...), dispatchSpecialistStep(...)])`,
+ * each step would acquire its own writer and writes from the underlying
+ * specialists' streams would interleave non-deterministically. That's the
+ * exact failure shape of the 2026-04-22 "kickoff bubble missing" race.
+ *
+ * The team-step solves that by owning ONE writer (via `withStepWriter`) and
+ * controlling the wire-order itself: emit pre-stream events upfront, run all
+ * specialists' Anthropic streams in parallel into LOCAL per-agent buffers,
+ * then drain the buffers through the single writer in deterministic order.
+ *
+ * Determinism and replay
+ * ----------------------
+ * - `"use step"` makes the team-step a single replayable unit. WDK memoizes
+ *   the `Promise<SpecialistDispatchResult[]>` return value; on replay, the
+ *   step is skipped and the memoized array is reused.
+ * - On retry (transient failure pre-text), the entire step re-executes:
+ *   pre-stream events re-emit (clients dedup via runId+agentId+pair-keys),
+ *   `appendSpecialistOutput` UPSERT is no-op, all N specialists re-bill
+ *   Anthropic. Acceptable because retry only happens before any specialist
+ *   yielded text (post-text-yield converts to FatalError per the same rule
+ *   as dispatchSpecialistStep).
+ * - All DB writes are atomic / idempotent per CLAUDE.md Database & Workflow
+ *   invariants — `appendSpecialistOutput` UNIQUE on (run, agent, revision),
+ *   `setTaskStatus` atomic JSONB merge RPC, `addSourceUrl` UNIQUE on
+ *   (output_id, url), `addMessage` PK collision returns existing row.
+ *
+ * Gating
+ * ------
+ * Routed by `shouldUseParallelDispatch` from the workflow body. Sequential
+ * pipelines (Researcher → Writer / Communicator), single-agent dispatches,
+ * and interactive mode all stay on `dispatchSpecialistStep`'s for-loop.
+ */
+export async function dispatchSpecialistTeamStep(
+  input: OrchestratorWorkflowInput,
+  briefs: TaskBrief[],
+  context: RunContext,
+): Promise<SpecialistDispatchResult[]> {
+  "use step";
+
+  if (briefs.length === 0) return [];
+
+  // Resolve agents upfront — fail fast on any missing agent before kicking
+  // off DB writes / Anthropic streams.
+  const briefsWithAgents = briefs.map((brief) => {
+    const agent = input.team.agents.find((a) => a.id === brief.agentId);
+    if (!agent) {
+      throw new FatalError(
+        `[wdk.dispatchSpecialistTeam] agent ${brief.agentId} not found in team`,
+      );
+    }
+    return { brief, agent };
+  });
+
+  return withStepWriter(async () =>
+    withStepAbort(async (signal) => {
+      // ── Phase 1: pre-stream events for every specialist (serialized through
+      //    the team-step's single writer; mirrors legacy parallel pattern at
+      //    `index.ts:1892-1901`). Phase 1 emits hit the wire BEFORE Promise.all
+      //    starts so the client renders all task tabs as "running" upfront.
+      for (const { agent } of briefsWithAgents) {
+        const verb = ROLE_VERBS[agent.role] ?? "working";
+        await emitToStream({
+          type: "task_status",
+          agentId: agent.id,
+          agentName: agent.name,
+          status: "running",
+          runId: input.trellisRunId,
+        });
+        await emitToStream({
+          type: "status",
+          content: `${agent.name} is ${verb}...`,
+          agent: agent.name,
+        });
+        await emitToStream({
+          type: "agent_start",
+          agent: agent.name,
+          role: agent.role,
+          agentId: agent.id,
+          runId: input.trellisRunId,
+        });
+        // Load-bearing: every downstream write (updateSpecialistContent,
+        // addToolActivity, addSourceUrl, markSpecialistDone) targets a row
+        // that has to exist. Same shape + rationale as dispatchSpecialistStep.
+        await workflowModule.appendSpecialistOutput({
+          runId: input.trellisRunId,
+          output: {
+            agentId: agent.id,
+            agentName: agent.name,
+            role: agent.role,
+            archetype: agent.archetype ?? undefined,
+            type: "text",
+            content: "",
+            toolActivities: [],
+            sourceUrls: [],
+            status: "running",
+            startedAt: new Date().toISOString(),
+          },
+        });
+        await workflowModule
+          .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "running" })
+          .catch((err) =>
+            console.warn(
+              "[wdk.dispatchSpecialistTeam] setTaskStatus running:",
+              err instanceof Error ? err.message : err,
+            ),
+          );
+      }
+
+      // ── Phase 2: run all specialists in parallel, buffering events locally.
+      //    Per-specialist tool lifecycle trackers emit through a LOCAL sink
+      //    (push-to-array) so concurrent tool events from different agents
+      //    don't interleave on the wire. The team-step drains the buffers
+      //    in deterministic order in Phase 3.
+      type AgentRunResult = {
+        agent: (typeof briefsWithAgents)[number]["agent"];
+        events: OrchestratorEvent[];
+        fullContent: string;
+        toolCounts: ToolCounts;
+        wasTruncated: boolean;
+        inputTokens: number;
+        outputTokens: number;
+        sourceUrlsForDb: Array<{ url: string; title?: string; toolName?: string }>;
+      };
+
+      const priorWorkMap = toPriorWorkMap(context.priorWorkByAgent);
+
+      const results = await Promise.all(
+        briefsWithAgents.map(async ({ brief, agent }): Promise<AgentRunResult> => {
+          const events: OrchestratorEvent[] = [];
+          const sourceUrlsForDb: Array<{ url: string; title?: string; toolName?: string }> = [];
+          let fullContent = "";
+          let wasTruncated = false;
+          let inputTokens = 0;
+          let outputTokens = 0;
+          let hasYieldedText = false;
+          const toolCounts = createToolCounts();
+
+          // Local emit sink — pushes events into the agent's local buffer.
+          // The team-step drains the buffer through the writer post-Promise.all.
+          // Critical: do NOT pass the writer-bound `emitToStream` here — that
+          // would re-introduce the kickoff-bubble-missing-class race.
+          const localEmit = async (event: OrchestratorEvent): Promise<void> => {
+            events.push(event);
+          };
+
+          const toolLifecycle = createToolLifecycleTracker({
+            runId: input.trellisRunId,
+            agentId: agent.id,
+            emit: localEmit,
+            writes: makeToolLifecycleWrites(
+              "wdk.dispatchSpecialistTeam",
+              input.trellisRunId,
+              agent.id,
+            ),
+          });
+
+          try {
+            // Each specialist works independently — no inter-agent context
+            // (priorAgentOutputs: []). The workflow.ts gating guarantees the
+            // team is non-sequential (no Researcher → Writer dependency).
+            const memoryBlock = await buildAgentMemoryBlock(
+              input.userId,
+              input.projectId,
+              context.memoryQuery,
+              agent.archetype ?? "custom",
+              signal,
+            );
+
+            const priorWork = priorWorkMap.get(agent.id);
+
+            const handoff = assembleAgentHandoff(
+              agent,
+              briefToUserMessage(brief),
+              context.history,
+              [],
+              context.baseSections,
+              memoryBlock,
+              brief,
+              priorWork,
+              context.workspaceHandoffBlock,
+              temporalFromInput(input),
+            );
+
+            const resolvedTools = toolsModule.resolveToolsForAgent(
+              agent.archetype,
+              agent.toolConfig ?? undefined,
+            );
+
+            for await (const chunk of agentExecution.streamAgent(
+              {
+                systemBlocks: handoff.systemBlocks,
+                model: agent.model,
+                tools: resolvedTools.tools.length > 0 ? resolvedTools.tools : undefined,
+                toolExecutor: resolvedTools.executor,
+                signal,
+              },
+              handoff.messages,
+            )) {
+              if (chunk.type === "text") {
+                fullContent += chunk.content;
+                hasYieldedText = true;
+                events.push({
+                  type: "text",
+                  content: chunk.content,
+                  runId: input.trellisRunId,
+                  agentId: agent.id,
+                });
+              } else if (chunk.type === "truncated") {
+                wasTruncated = true;
+              } else if (chunk.type === "usage") {
+                inputTokens += chunk.inputTokens;
+                outputTokens += chunk.outputTokens;
+              } else if (chunk.type === "server_tool_start") {
+                recordToolUse(toolCounts, chunk.toolName);
+                await toolLifecycle.open(chunk.toolName, "searching...");
+              } else if (chunk.type === "tool_call") {
+                recordToolUse(toolCounts, chunk.name);
+                await toolLifecycle.open(chunk.name, "executing...");
+              } else if (chunk.type === "source_url") {
+                events.push({
+                  type: "source_url",
+                  url: chunk.url,
+                  title: chunk.title,
+                  toolName: chunk.toolName,
+                  runId: input.trellisRunId,
+                  agentId: agent.id,
+                });
+                sourceUrlsForDb.push({
+                  url: chunk.url,
+                  title: chunk.title,
+                  toolName: chunk.toolName,
+                });
+              }
+            }
+
+            await toolLifecycle.closeLatest();
+
+            if (wasTruncated) {
+              fullContent +=
+                "\n\n[Note: This response was cut off before it could finish and may be incomplete.]";
+            }
+
+            return {
+              agent,
+              events,
+              fullContent,
+              toolCounts,
+              wasTruncated,
+              inputTokens,
+              outputTokens,
+              sourceUrlsForDb,
+            };
+          } catch (err) {
+            // User cancel: re-throw raw — workflow's top-level catch routes
+            // to finalize "cancelled" without surfacing a failure UI.
+            if (err instanceof Error && err.name === "APIUserAbortError") throw err;
+            // Throw-after-text: at least one specialist (this one) yielded
+            // text before failing. Convert to FatalError so WDK does NOT retry
+            // the whole team-step (which would re-bill every specialist).
+            // Promise.all rejects with this FatalError → workflow's top-level
+            // catch routes to handleFailureStep → "Retry from here" UX.
+            if (hasYieldedText) {
+              const reason = err instanceof Error ? err.message : String(err);
+              throw new FatalError(
+                `[wdk.dispatchSpecialistTeam] step failed after text committed (agent=${agent.name}): ${reason.slice(0, 200)}`,
+              );
+            }
+            // Pre-text throw: re-throw raw so WDK retries. Re-bills all N
+            // specialists on retry — acceptable because (a) no DB content has
+            // been persisted yet (UPSERTs are no-op), (b) no text reached the
+            // wire (events are buffered locally), and (c) the alternative
+            // (FatalError on every transient fail) would surface a failure UI
+            // to the user for hiccups that retry would resolve.
+            throw err;
+          }
+        }),
+      );
+
+      // ── Phase 3: drain buffered events in deterministic order.
+      //    Iterate `briefsWithAgents` (input order, stable across replays)
+      //    so the wire emits as: agent[0] events → agent[0] done → agent[1]
+      //    events → agent[1] done → ... Mirrors the legacy parallel path's
+      //    drain-loop at `index.ts:1994-2006`.
+      let totalInputTokens = 0;
+      let totalOutputTokens = 0;
+
+      for (const { agent } of briefsWithAgents) {
+        const result = results.find((r) => r.agent.id === agent.id);
+        if (!result) {
+          // Defensive — Promise.all resolved with all results in input order,
+          // so this branch shouldn't execute. Throw FatalError if it does so
+          // the failure surfaces clearly rather than corrupting downstream state.
+          throw new FatalError(
+            `[wdk.dispatchSpecialistTeam] missing result for ${agent.id} after Promise.all`,
+          );
+        }
+        totalInputTokens += result.inputTokens;
+        totalOutputTokens += result.outputTokens;
+
+        // Drain locally-buffered events through the single team-step writer.
+        // Wire order is: text/source_url/tool_activity for THIS agent, then
+        // agent_done + task_status=done. Clients route to the right tab via
+        // `agentId` on each event.
+        for (const event of result.events) {
+          await emitToStream(event);
+        }
+
+        // Persist source URLs (held until post-stream so the addSourceUrl
+        // network calls don't compete with text-streaming latency).
+        for (const src of result.sourceUrlsForDb) {
+          await workflowModule
+            .addSourceUrl({
+              runId: input.trellisRunId,
+              agentId: agent.id,
+              source: src,
+            })
+            .catch((err) =>
+              console.warn(
+                "[wdk.dispatchSpecialistTeam] addSourceUrl:",
+                err instanceof Error ? err.message : err,
+              ),
+            );
+        }
+
+        // Load-bearing: persist final content + flip status to done. Same
+        // contract as dispatchSpecialistStep — silent-catch here would mean
+        // text-on-screen but empty-row-in-DB on a hard refresh. Throw.
+        await workflowModule.updateSpecialistContent({
+          runId: input.trellisRunId,
+          agentId: agent.id,
+          content: result.fullContent,
+        });
+        await workflowModule.markSpecialistDone({
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+
+        // Persist chat message — silent-warn shape (PK collision is the
+        // dedup guard; deterministic id via messageIdFor is replay-safe).
+        const dispatchMessageId = messageIdFor("dispatch", input.trellisRunId, agent.id, 0);
+        await conversationModule
+          .addMessage(input.conversationId, {
+            id: dispatchMessageId,
+            role: "assistant",
+            agentId: agent.id,
+            content: result.fullContent,
+            workflowRunId: input.trellisRunId,
+          })
+          .catch((err) =>
+            console.warn(
+              "[wdk.dispatchSpecialistTeam] addMessage:",
+              err instanceof Error ? err.message : err,
+            ),
+          );
+
+        await emitToStream({
+          type: "agent_done",
+          agent: agent.name,
+          runId: input.trellisRunId,
+          agentId: agent.id,
+        });
+        await emitToStream({
+          type: "task_status",
+          agentId: agent.id,
+          agentName: agent.name,
+          status: "done",
+          runId: input.trellisRunId,
+        });
+        await workflowModule
+          .setTaskStatus({ runId: input.trellisRunId, agentId: agent.id, status: "done" })
+          .catch((err) =>
+            console.warn(
+              "[wdk.dispatchSpecialistTeam] setTaskStatus done:",
+              err instanceof Error ? err.message : err,
+            ),
+          );
+      }
+
+      // updateLastAgent uses the last brief's agent (input order) — same
+      // contract as the sequential path. Cosmetic; silent-warn on failure.
+      const lastAgent = briefsWithAgents[briefsWithAgents.length - 1].agent;
+      await conversationModule
+        .updateLastAgent(input.conversationId, lastAgent.id)
+        .catch((err) =>
+          console.warn(
+            "[wdk.dispatchSpecialistTeam] updateLastAgent:",
+            err instanceof Error ? err.message : err,
+          ),
+        );
+
+      // logTokens once per step — never inside the per-specialist try (would
+      // double-count on FatalError-converted partial-completion replays).
+      // Same guarantee as dispatchSpecialistStep's pattern.
+      if (totalInputTokens > 0 || totalOutputTokens > 0) {
+        sessionModule
+          .logTokens(input.sessionId, totalInputTokens, totalOutputTokens)
+          .catch((err) =>
+            console.warn(
+              "[wdk.dispatchSpecialistTeam] logTokens:",
+              err instanceof Error ? err.message : err,
+            ),
+          );
+      }
+
+      // Return SpecialistDispatchResult[] in input-brief order — workflow body
+      // appends them to `completedOutputs` and feeds them into review/synthesis.
+      return briefsWithAgents.map(({ agent }): SpecialistDispatchResult => {
+        const result = results.find((r) => r.agent.id === agent.id);
+        if (!result) {
+          throw new FatalError(
+            `[wdk.dispatchSpecialistTeam] missing result for ${agent.id} on return mapping`,
+          );
+        }
+        return {
+          agentId: agent.id,
+          agentName: agent.name,
+          role: agent.role,
+          archetype: agent.archetype ?? null,
+          fullContent: result.fullContent,
+          toolCounts: result.toolCounts,
+          wasTruncated: result.wasTruncated,
+        };
+      });
     }),
   );
 }

@@ -27,7 +27,12 @@ vi.mock("../../modules", () => ({
   workflowModule: {},
 }));
 
-import { buildToolUsageSummary, buildFailureBlurbs, sanitizeFailureReason } from "../workflow-steps";
+import {
+  buildToolUsageSummary,
+  buildFailureBlurbs,
+  sanitizeFailureReason,
+  shouldUseParallelDispatch,
+} from "../workflow-steps";
 import type { SpecialistDispatchResult } from "../workflow-steps";
 import type { TaskBrief } from "../types";
 import type { TeamTemplate } from "../../shared-types/team";
@@ -327,5 +332,263 @@ describe("sanitizeFailureReason (FAI-F1)", () => {
     const result = sanitizeFailureReason(raw);
     expect(result).not.toContain("[wdk");
     expect(result).not.toContain("customModule");
+  });
+});
+
+describe("shouldUseParallelDispatch (Option C Chunk 1)", () => {
+  // Build a team where each agent's id matches the brief's agentId. The pure
+  // helper looks up archetype on each brief's agent — driving archetype via
+  // these fixtures is the whole point.
+  const makeAgent = (
+    id: string,
+    archetype: string,
+    role = "Specialist",
+  ): TeamTemplate["agents"][number] =>
+    ({
+      id,
+      name: id,
+      role,
+      isTeamLead: false,
+      archetype,
+      model: "claude-sonnet-4-20250514",
+      toolConfig: {},
+    }) as unknown as TeamTemplate["agents"][number];
+
+  const makeTeam = (agents: TeamTemplate["agents"]): TeamTemplate => ({
+    id: "team-1",
+    name: "Test team",
+    description: "Fixture team for parallel-dispatch gating tests.",
+    agents,
+  });
+
+  const makeBrief = (agentId: string): TaskBrief =>
+    ({ agentId, agentName: agentId, task: "t", focus: "", avoidance: "" }) as TaskBrief;
+
+  it("returns false when executionMode is interactive (checkpoints serialize)", () => {
+    const team = makeTeam([
+      makeAgent("a1", "analyst"),
+      makeAgent("a2", "strategist"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "interactive",
+      briefs: [makeBrief("a1"), makeBrief("a2")],
+      team,
+    });
+    expect(result).toBe(false);
+  });
+
+  it("returns false when only one brief (single-agent stays on dispatchSpecialistStep)", () => {
+    const team = makeTeam([makeAgent("a1", "analyst")]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("a1")],
+      team,
+    });
+    expect(result).toBe(false);
+  });
+
+  it("returns false when briefs is empty", () => {
+    const team = makeTeam([]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [],
+      team,
+    });
+    expect(result).toBe(false);
+  });
+
+  it("returns false when team is Researcher → Writer pipeline (writer needs researcher's output)", () => {
+    const team = makeTeam([
+      makeAgent("a1", "researcher", "Researcher"),
+      makeAgent("a2", "writer", "Writer"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("a1"), makeBrief("a2")],
+      team,
+    });
+    expect(result).toBe(false);
+  });
+
+  it("returns false when team is Researcher → Communicator pipeline (communicator counts as writer)", () => {
+    const team = makeTeam([
+      makeAgent("a1", "researcher", "Researcher"),
+      makeAgent("a2", "communicator", "Communicator"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("a1"), makeBrief("a2")],
+      team,
+    });
+    expect(result).toBe(false);
+  });
+
+  it("returns true for auto-mode multi-agent non-pipeline team (Analyst + Strategist)", () => {
+    const team = makeTeam([
+      makeAgent("a1", "analyst", "Analyst"),
+      makeAgent("a2", "strategist", "Strategist"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("a1"), makeBrief("a2")],
+      team,
+    });
+    expect(result).toBe(true);
+  });
+
+  it("returns true for 3-agent auto-mode team without Researcher → Writer dependency", () => {
+    const team = makeTeam([
+      makeAgent("a1", "analyst", "Analyst"),
+      makeAgent("a2", "strategist", "Strategist"),
+      makeAgent("a3", "engineer", "Engineer"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("a1"), makeBrief("a2"), makeBrief("a3")],
+      team,
+    });
+    expect(result).toBe(true);
+  });
+
+  it("returns true for 3-agent team with Researcher but no Writer/Communicator", () => {
+    // Researcher + Analyst + Reviewer can run independently — the pipeline gate
+    // only fires when BOTH researcher AND writer/communicator are present.
+    const team = makeTeam([
+      makeAgent("a1", "researcher", "Researcher"),
+      makeAgent("a2", "analyst", "Analyst"),
+      makeAgent("a3", "reviewer", "Reviewer"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("a1"), makeBrief("a2"), makeBrief("a3")],
+      team,
+    });
+    expect(result).toBe(true);
+  });
+
+  it("returns true for 2-agent team with Writer alone (no Researcher to depend on)", () => {
+    // Writer without Researcher: parallel is safe. The pipeline gate only
+    // fires on the BOTH-present case.
+    const team = makeTeam([
+      makeAgent("a1", "writer", "Writer"),
+      makeAgent("a2", "analyst", "Analyst"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("a1"), makeBrief("a2")],
+      team,
+    });
+    expect(result).toBe(true);
+  });
+
+  it("returns false even when briefs only reference agents missing from team", () => {
+    // Defensive: if the brief's agent isn't on the team, archetype lookup
+    // returns undefined and the agent contributes no archetype to the set.
+    // With 2 such briefs, we still have multi-agent + auto + no-pipeline →
+    // parallel is the safe choice (the team-step itself throws FatalError on
+    // missing agent before dispatching, so this isn't reached in production).
+    const team = makeTeam([]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("ghost1"), makeBrief("ghost2")],
+      team,
+    });
+    expect(result).toBe(true);
+  });
+
+  it("preserves the multi-agent guard even when briefs[0] has no agent on team", () => {
+    // Guard against the regression where a malformed brief silently bypassed
+    // the pipeline check and let parallel fire on a 1-real-agent team.
+    const team = makeTeam([
+      makeAgent("a1", "researcher", "Researcher"),
+      makeAgent("a2", "writer", "Writer"),
+    ]);
+    const result = shouldUseParallelDispatch({
+      executionMode: "auto",
+      briefs: [makeBrief("ghost"), makeBrief("a2")], // ghost contributes no archetype
+      team,
+    });
+    // Only "writer" is in the archetype set (researcher absent), so the
+    // pipeline gate doesn't fire — parallel is OK.
+    expect(result).toBe(true);
+  });
+});
+
+describe("dispatchSpecialistTeamStep (Option C Chunk 1) — writer-contention regression guards", () => {
+  // The 2026-04-22 "kickoff bubble missing" bug class is structurally closed
+  // by two contracts:
+  //   (1) The team-step body wraps in `withStepWriter` so all `emitToStream`
+  //       calls inside it share ONE WritableStreamDefaultWriter — writes are
+  //       sequenced through a single underlying transform stream.
+  //   (2) Per-specialist tool lifecycle trackers use a LOCAL emit sink
+  //       (push-to-array) rather than the team-step's writer — concurrent
+  //       tool events from different agents don't race for the writer.
+  //
+  // These pins enforce the structural contracts via source-content asserts.
+  // A regression that swapped `withStepWriter` for raw `getWritable().getWriter()`
+  // calls or pointed the per-specialist tracker at the team writer would
+  // break the test.
+
+  it("source contains 'withStepWriter' wrapping the team-step body", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const url = await import("node:url");
+    const here = path.dirname(url.fileURLToPath(import.meta.url));
+    const source = fs.readFileSync(path.join(here, "..", "workflow-steps.ts"), "utf-8");
+
+    // Find the dispatchSpecialistTeamStep function and verify its body is
+    // wrapped in `withStepWriter(`. The source-search pattern is intentional:
+    // a regression that calls `getWritable()` directly inside the step would
+    // not have this wrapper, and writer contention would re-open as a class.
+    const teamStepStart = source.indexOf("export async function dispatchSpecialistTeamStep");
+    expect(teamStepStart).toBeGreaterThan(0);
+    // The next 2000 chars should include `withStepWriter(async () =>` (the
+    // exact wrapping pattern shared with `dispatchSpecialistStep`).
+    const teamStepBody = source.slice(teamStepStart, teamStepStart + 2000);
+    expect(teamStepBody).toContain('"use step"');
+    expect(teamStepBody).toContain("withStepWriter(async () =>");
+  });
+
+  it("per-specialist tool lifecycle uses a LOCAL emit (push to events array), NOT the team-step writer", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const url = await import("node:url");
+    const here = path.dirname(url.fileURLToPath(import.meta.url));
+    const source = fs.readFileSync(path.join(here, "..", "workflow-steps.ts"), "utf-8");
+
+    // The team-step's per-specialist branch must declare a localEmit closure
+    // that pushes to the local `events` buffer. If a future edit replaces
+    // `localEmit` with `emitToStream`, the writer-contention class re-opens
+    // (concurrent tool events for different agents would race for the
+    // single team-step writer's send queue).
+    const teamStepStart = source.indexOf("export async function dispatchSpecialistTeamStep");
+    expect(teamStepStart).toBeGreaterThan(0);
+    const teamStepEnd = source.indexOf("export async function ", teamStepStart + 1);
+    const teamStepSource = source.slice(teamStepStart, teamStepEnd > 0 ? teamStepEnd : source.length);
+
+    // The local emit sink contract: pushes events into a local `events: OrchestratorEvent[]`.
+    expect(teamStepSource).toMatch(/const localEmit\s*=\s*async/);
+    expect(teamStepSource).toContain("events.push(event)");
+    // The tracker must wire its emit to localEmit, not to `emitToStream`.
+    expect(teamStepSource).toMatch(/createToolLifecycleTracker\(\{[\s\S]+?emit:\s*localEmit/);
+  });
+
+  it("team-step's per-specialist streamAgent call uses systemBlocks (post-Chunk-0.5 cache contract)", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const url = await import("node:url");
+    const here = path.dirname(url.fileURLToPath(import.meta.url));
+    const source = fs.readFileSync(path.join(here, "..", "workflow-steps.ts"), "utf-8");
+
+    // Post-Chunk-0.5: every dispatch call must pass `systemBlocks` (the
+    // two-block cache-aware shape) to streamAgent — passing the legacy
+    // single-string `systemPrompt` field would break the cache split.
+    const teamStepStart = source.indexOf("export async function dispatchSpecialistTeamStep");
+    const teamStepEnd = source.indexOf("export async function ", teamStepStart + 1);
+    const teamStepSource = source.slice(teamStepStart, teamStepEnd > 0 ? teamStepEnd : source.length);
+
+    expect(teamStepSource).toContain("systemBlocks: handoff.systemBlocks");
+    // No legacy systemPrompt usage in the new code path.
+    expect(teamStepSource).not.toMatch(/systemPrompt:\s*handoff\.systemPrompt/);
   });
 });

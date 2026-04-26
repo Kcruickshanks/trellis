@@ -141,7 +141,7 @@ export function createOrchestrator({
       );
       const result = await agentExecution.executeAgent(
         {
-          systemPrompt: envelope.systemPrompt,
+          systemBlocks: envelope.systemBlocks,
           model: TEAM_LEAD_DECISION_MODEL,
           maxTokens: 2048,
           tools: [envelope.tool],
@@ -417,7 +417,7 @@ export function createOrchestrator({
 
     for await (const chunk of agentExecution.streamAgent(
       {
-        systemPrompt: revisionEnvelope.systemPrompt,
+        systemBlocks: revisionEnvelope.systemBlocks,
         model: agent.model,
         tools: resolved.tools.length > 0 ? resolved.tools : undefined,
         toolExecutor: resolved.executor,
@@ -883,7 +883,7 @@ export function createOrchestrator({
     lastStreamTruncated = false;
     for await (const chunk of agentExecution.streamAgent(
       {
-        systemPrompt: envelope.systemPrompt,
+        systemBlocks: envelope.systemBlocks,
         tools: directResolved.tools.length > 0 ? directResolved.tools : undefined,
         toolExecutor: directResolved.executor,
       },
@@ -993,7 +993,7 @@ export function createOrchestrator({
       const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage, displayName, undefined, temporal);
       const reviewResponse = await agentExecution.executeAgent(
         {
-          systemPrompt: reviewEnvelope.systemPrompt,
+          systemBlocks: reviewEnvelope.systemBlocks,
           tools: [reviewEnvelope.tool],
           toolChoice: reviewEnvelope.toolChoice,
         },
@@ -1096,7 +1096,7 @@ export function createOrchestrator({
         );
         let closingContent = "";
         for await (const chunk of agentExecution.streamAgent(
-          { systemPrompt: closingEnvelope.systemPrompt },
+          { systemBlocks: closingEnvelope.systemBlocks },
           closingEnvelope.messages,
         )) {
           if (chunk.type === "text") {
@@ -1158,7 +1158,7 @@ export function createOrchestrator({
           const revisionDebouncer = createContentDebouncer();
           let revisedContent = "";
           for await (const chunk of agentExecution.streamAgent(
-            { systemPrompt: revisionEnvelope.systemPrompt, model: lastAgent.model },
+            { systemBlocks: revisionEnvelope.systemBlocks, model: lastAgent.model },
             revisionEnvelope.messages,
           )) {
             if (chunk.type === "text") {
@@ -1212,7 +1212,10 @@ export function createOrchestrator({
       const questionPrompt = `${directAnswerPrompt}\n\nAsk the user this specific question to proceed: ${reviewResult.question}`;
       let fullContent = "";
       for await (const chunk of agentExecution.streamAgent(
-        { systemPrompt: questionPrompt },
+        // Chunk 0.5: ad-hoc question prompt — wrap as one-block SystemBlocks
+        // (whole prompt cached, no variable suffix). One-shot interactive
+        // path; not the dominant cache target.
+        { systemBlocks: { staticPrefix: questionPrompt, variableSuffix: "" } },
         [...history, { role: "user" as const, content: userMessage }],
       )) {
         if (chunk.type === "text") {
@@ -1251,7 +1254,7 @@ export function createOrchestrator({
 
     let fullContent = "";
     for await (const chunk of agentExecution.streamAgent(
-      { systemPrompt: synthesisEnvelope.systemPrompt },
+      { systemBlocks: synthesisEnvelope.systemBlocks },
       synthesisEnvelope.messages,
     )) {
       if (chunk.type === "text") {
@@ -1515,7 +1518,7 @@ export function createOrchestrator({
     const agentToolCounts = createToolCounts();
     for await (const chunk of agentExecution.streamAgent(
       {
-        systemPrompt: envelope.systemPrompt,
+        systemBlocks: envelope.systemBlocks,
         model: agent.model,
         tools: agentResolved.tools.length > 0 ? agentResolved.tools : undefined,
         toolExecutor: agentResolved.executor,
@@ -1774,7 +1777,7 @@ export function createOrchestrator({
 
         for await (const chunk of agentExecution.streamAgent(
           {
-            systemPrompt: envelope.systemPrompt,
+            systemBlocks: envelope.systemBlocks,
             model: agent.model,
             tools: agentTools.tools.length > 0 ? agentTools.tools : undefined,
             toolExecutor: agentTools.executor,
@@ -1915,7 +1918,7 @@ export function createOrchestrator({
 
           for await (const chunk of agentExecution.streamAgent(
             {
-              systemPrompt: envelope.systemPrompt,
+              systemBlocks: envelope.systemBlocks,
               model: agent.model,
               tools: resolved.tools.length > 0 ? resolved.tools : undefined,
               toolExecutor: resolved.executor,

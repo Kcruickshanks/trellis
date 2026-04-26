@@ -187,6 +187,7 @@ export async function emitEventStep(event: OrchestratorEvent): Promise<void> {
   await emitToStream(event);
 }
 
+
 /**
  * Run `fn` with a fresh AbortController whose signal is aborted on scope
  * exit. Used by step bodies to propagate cancellation to every outbound
@@ -717,7 +718,7 @@ export async function decideRoute(
 
   const result = await agentExecution.executeAgent(
     {
-      systemPrompt: handoff.systemPrompt,
+      systemBlocks: handoff.systemBlocks,
       model: TEAM_LEAD_DECISION_MODEL,
       tools: [handoff.tool],
       toolChoice: handoff.toolChoice,
@@ -953,7 +954,7 @@ export async function streamDirectAnswerStep(
 
     for await (const chunk of agentExecution.streamAgent(
       {
-        systemPrompt: handoff.systemPrompt,
+        systemBlocks: handoff.systemBlocks,
         model: teamLead.model,
         signal,
       },
@@ -1154,7 +1155,7 @@ export async function dispatchSpecialistStep(
 
     for await (const chunk of agentExecution.streamAgent(
       {
-        systemPrompt: handoff.systemPrompt,
+        systemBlocks: handoff.systemBlocks,
         model: agent.model,
         tools: effectiveTools.length > 0 ? effectiveTools : undefined,
         toolExecutor: resolvedTools.executor,
@@ -1451,7 +1452,7 @@ export async function rerunSpecialistStep(
 
     for await (const chunk of agentExecution.streamAgent(
       {
-        systemPrompt: handoff.systemPrompt,
+        systemBlocks: handoff.systemBlocks,
         model: agent.model,
         tools: resolvedTools.tools.length > 0 ? resolvedTools.tools : undefined,
         toolExecutor: resolvedTools.executor,
@@ -1722,7 +1723,7 @@ export async function reviewOutputsStep(
 
   const result = await agentExecution.executeAgent(
     {
-      systemPrompt: handoff.systemPrompt,
+      systemBlocks: handoff.systemBlocks,
       model: TEAM_LEAD_DECISION_MODEL,
       tools: [handoff.tool],
       toolChoice: handoff.toolChoice,
@@ -1897,7 +1898,7 @@ export async function synthesizeStep(
 
     for await (const chunk of agentExecution.streamAgent(
       {
-        systemPrompt: handoff.systemPrompt,
+        systemBlocks: handoff.systemBlocks,
         model: teamLead.model,
         signal,
       },

@@ -49,7 +49,7 @@ const BAD_REQUEST_ERR = new Error("400 Bad Request: invalid_request_error");
 
 function buildConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
   return {
-    systemPrompt: "You are a test agent.",
+    systemBlocks: { staticPrefix: "You are a test agent.", variableSuffix: "" },
     ...overrides,
   };
 }
@@ -525,5 +525,113 @@ describe("streamAgent — AE-F4 turn-scoped source URL dedup", () => {
       url: string;
     }>;
     expect(urlChunks.map((c) => c.url).sort()).toEqual([URL_A, URL_B].sort());
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Chunk 0.5 — wire-shape pins for the cache split.
+//
+// These tests pin the EXACT shape of the `system` content array and the
+// `tools` array that agent-execution sends to Anthropic. If these shapes
+// drift (e.g., someone removes `cache_control` or wraps the system in a
+// string), the cache stops hitting and the chunk's whole reason for
+// existing evaporates — but the rest of the suite would still pass.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("Chunk 0.5 — system content array and tool caching wire shape", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("sends `system` as a 2-element array when variableSuffix is non-empty; cache_control on first only", async () => {
+    mockCreate.mockResolvedValueOnce(mockSdkResponse("ok"));
+
+    const mod = createAgentExecutionModule();
+    await mod.executeAgent(
+      {
+        systemBlocks: {
+          staticPrefix: "STATIC PREFIX content (cacheable)",
+          variableSuffix: "VARIABLE SUFFIX content (per-request)",
+        },
+      },
+      buildMessages(),
+    );
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    const params = mockCreate.mock.calls[0][0] as { system: unknown[] };
+    expect(Array.isArray(params.system)).toBe(true);
+    expect(params.system).toHaveLength(2);
+    // First block: cached prefix.
+    expect(params.system[0]).toEqual({
+      type: "text",
+      text: "STATIC PREFIX content (cacheable)",
+      cache_control: { type: "ephemeral" },
+    });
+    // Second block: uncached suffix — NO cache_control.
+    expect(params.system[1]).toEqual({
+      type: "text",
+      text: "VARIABLE SUFFIX content (per-request)",
+    });
+  });
+
+  it("sends `system` as a 1-element array (cache_control only) when variableSuffix is empty", async () => {
+    mockCreate.mockResolvedValueOnce(mockSdkResponse("ok"));
+
+    const mod = createAgentExecutionModule();
+    await mod.executeAgent(
+      { systemBlocks: { staticPrefix: "ONLY STATIC", variableSuffix: "" } },
+      buildMessages(),
+    );
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    const params = mockCreate.mock.calls[0][0] as { system: unknown[] };
+    expect(Array.isArray(params.system)).toBe(true);
+    expect(params.system).toHaveLength(1);
+    expect(params.system[0]).toEqual({
+      type: "text",
+      text: "ONLY STATIC",
+      cache_control: { type: "ephemeral" },
+    });
+  });
+
+  it("attaches cache_control: ephemeral to the LAST tool entry only when tools are passed", async () => {
+    mockCreate.mockResolvedValueOnce(mockSdkResponse("ok"));
+
+    const mod = createAgentExecutionModule();
+    await mod.executeAgent(
+      {
+        systemBlocks: { staticPrefix: "x", variableSuffix: "" },
+        tools: [
+          { name: "tool_a", description: "a", input_schema: { type: "object", properties: {} } },
+          { name: "tool_b", description: "b", input_schema: { type: "object", properties: {} } },
+          { name: "tool_c", description: "c", input_schema: { type: "object", properties: {} } },
+        ],
+      },
+      buildMessages(),
+    );
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    const params = mockCreate.mock.calls[0][0] as { tools: Array<Record<string, unknown>> };
+    expect(params.tools).toHaveLength(3);
+    // First two tools — no cache_control.
+    expect(params.tools[0]).not.toHaveProperty("cache_control");
+    expect(params.tools[1]).not.toHaveProperty("cache_control");
+    // Last tool — cache_control: ephemeral. Caches all tool defs cumulatively.
+    expect(params.tools[2]).toMatchObject({
+      cache_control: { type: "ephemeral" },
+    });
+  });
+
+  it("does not crash when tools array is empty / undefined (no cache_control attached)", async () => {
+    mockCreate.mockResolvedValueOnce(mockSdkResponse("ok"));
+
+    const mod = createAgentExecutionModule();
+    await mod.executeAgent(
+      { systemBlocks: { staticPrefix: "x", variableSuffix: "" } },
+      buildMessages(),
+    );
+
+    const params = mockCreate.mock.calls[0][0] as { tools?: unknown };
+    expect(params.tools).toBeUndefined();
   });
 });

@@ -278,7 +278,7 @@ Respond ONLY by calling the grade tool. Include all ${scenario.rubric.length} ru
 
   const result = await agentExecution.executeAgent(
     {
-      systemPrompt: graderPrompt,
+      systemBlocks: { staticPrefix: graderPrompt, variableSuffix: "" },
       model: GRADER_MODEL,
       maxTokens: 2048,
       tools: [GRADE_TOOL],
@@ -324,7 +324,7 @@ describeIfRun("VPR regression corpus — SPECIALIST_VERIFICATION_PROTOCOL", () =
 
         const result = await agentExecution.executeAgent(
           {
-            systemPrompt: envelope.systemPrompt,
+            systemBlocks: envelope.systemBlocks,
             model: DISPATCH_MODEL,
             maxTokens: 4096,
           },

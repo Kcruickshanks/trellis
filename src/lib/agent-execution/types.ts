@@ -56,10 +56,36 @@ export interface ToolCall {
   input: Record<string, unknown>;
 }
 
+/**
+ * Two-block system prompt for Anthropic's prompt cache (Chunk 0.5).
+ *
+ * Anthropic's cumulative-prefix caching matches byte-for-byte against the
+ * cached portion. By splitting the system prompt into a stable "staticPrefix"
+ * + a per-request "variableSuffix", we get cache hits on the prefix across
+ * dispatches even as memory/PCP/temporal/project context vary downstream.
+ *
+ * The agent-execution module sends the prefix as a `cache_control: ephemeral`
+ * text block and (when non-empty) the suffix as a second uncached text block.
+ * Empty suffix → 1-element system array (Anthropic rejects empty text blocks).
+ *
+ * Cache breakpoint placement: at the END of the static prefix, between the
+ * two blocks. Tools (when present) get an additional cache_control on their
+ * LAST entry — caches the whole tool schema cumulatively for free.
+ */
+export interface SystemBlocks {
+  /** Cached portion. Byte-stable across requests for cache hits. */
+  staticPrefix: string;
+  /** Uncached portion. Per-request: temporal/project context, memory, PCP, voice comm-style, workspace block. */
+  variableSuffix: string;
+}
+
 /** Configuration for an agent call */
 export interface AgentConfig {
-  /** System prompt that defines this agent's behavior */
-  systemPrompt: string;
+  /**
+   * Two-block system prompt: cached static prefix + uncached variable suffix.
+   * See `SystemBlocks` for the split contract.
+   */
+  systemBlocks: SystemBlocks;
   /** Which Claude model to use */
   model?: string;
   /** Max tokens for the response */

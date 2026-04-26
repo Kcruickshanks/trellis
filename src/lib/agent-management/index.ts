@@ -159,10 +159,14 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
       { role: "user" as const, content: message },
     ];
 
-    // Stream the LLM response via agentExecution (the only module touching the SDK)
+    // Stream the LLM response via agentExecution (the only module touching the SDK).
+    // Chunk 0.5: interview path keeps a single static block — interview prompts
+    // are per-agent and the interview client is intentionally separate from
+    // the orchestrator's cache split. Wrap the legacy string as a one-block
+    // SystemBlocks (whole prompt cached, suffix empty).
     const stream = agentExecution.streamAgent(
       {
-        systemPrompt,
+        systemBlocks: { staticPrefix: systemPrompt, variableSuffix: "" },
         model: INTERVIEW_MODEL,
         maxTokens: INTERVIEW_MAX_TOKENS,
         tools: [EXTRACT_TOOL],

@@ -87,7 +87,7 @@ describeIfCorpus("orchestrator — Haiku validation corpus (commit 7)", () => {
 
       const result = await agentExecution.executeAgent(
         {
-          systemPrompt: envelope.systemPrompt,
+          systemBlocks: envelope.systemBlocks,
           model: process.env.TRELLIS_ROUTING_MODEL ?? "claude-haiku-4-5-20251001",
           maxTokens: 2048,
           tools: [envelope.tool],

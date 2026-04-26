@@ -38,7 +38,7 @@ import type { AgentConfig, ChatMessage, StreamChunk } from "../types";
 
 function buildConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
   return {
-    systemPrompt: "You are a test agent.",
+    systemBlocks: { staticPrefix: "You are a test agent.", variableSuffix: "" },
     ...overrides,
   };
 }

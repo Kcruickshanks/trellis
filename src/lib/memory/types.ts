@@ -1,7 +1,16 @@
+import type { MemoryCategory } from "./enrichment";
+
 export type MemoryType = 'lesson' | 'knowledge' | 'habit' | 'decision';
 export type MemorySource = 'user_explicit' | 'user_approved' | 'system_detected';
 export type MemoryConfidence = 'high' | 'medium';
 export type MemoryStatus = 'confirmed' | 'pending' | 'dismissed' | 'superseded';
+
+/**
+ * Sprint M Piece 1: tier marks raw observations vs Piece 4's consolidated
+ * generalizations. Default 'raw'. Consolidated rows ride the +0.4 retrieval
+ * boost (Piece 4) and exclude their parents from hybrid_memory_search.
+ */
+export type MemoryTier = 'raw' | 'consolidated';
 
 export interface Memory {
   id: string;
@@ -21,6 +30,16 @@ export interface Memory {
   pinned: boolean;
   accessCount: number;
   lastAccessedAt: Date | null;
+  // Sprint M Piece 1: enrichment fields. Nullable so enrichment-failure rows
+  // still save. category constrained to the 6-value enum at the DB level.
+  category: MemoryCategory | null;
+  keywords: string[] | null;
+  contextDescription: string | null;
+  // Sprint M Piece 1 (column lands here, Piece 4 starts using). Tier defaults
+  // 'raw' on every save; Piece 4 consolidations insert rows with
+  // tier='consolidated' + parentMemoryIds set.
+  tier: MemoryTier;
+  parentMemoryIds: string[] | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -47,6 +66,19 @@ export interface NewMemory {
   sourceMessage?: string;
   confidence: MemoryConfidence;
   status?: MemoryStatus;
+  /**
+   * Sprint M Piece 1: pre-enriched values. When ANY of these is provided,
+   * saveMemory skips the Haiku enrichment call and uses the caller-provided
+   * values directly (Piece 4 consolidation pre-enriches because Sonnet
+   * already produces these fields as part of the consolidation tool call).
+   */
+  category?: MemoryCategory | null;
+  keywords?: string[] | null;
+  contextDescription?: string | null;
+  /** Sprint M Piece 4: 'raw' (default) or 'consolidated' (set by consolidation flow). */
+  tier?: MemoryTier;
+  /** Sprint M Piece 4: which raw memories this consolidation generalizes. */
+  parentMemoryIds?: string[];
 }
 
 export interface RetrievalOptions {

@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
 import { createMemoryModule } from "../index";
-import { createMockEmbedding, createMockMemoryDb, makeMemoryRow } from "./helpers";
+import {
+  createMockEmbedding,
+  createMockEnricher,
+  createMockMemoryDb,
+  makeMemoryRow,
+} from "./helpers";
 
 describe("createMemoryModule", () => {
   describe("saveMemory", () => {
@@ -43,6 +48,289 @@ describe("createMemoryModule", () => {
         status: "pending",
       });
       expect(memories[0].status).toBe("pending");
+    });
+
+    // Sprint M Piece 1: A-MEM enrichment integration. Pin the parallel-save
+    // shape, the persisted enrichment fields, the pre-enriched bypass path,
+    // graceful degrade on enricher failure, and cost-telemetry firing.
+
+    it("Piece 1: persists enrichment fields when enricher is wired and succeeds", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "less formal please, drop the jargon",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(enricher.callCount).toBe(1);
+      expect(memories[0].category).toBe("voice_and_style");
+      expect(memories[0].keywords).toEqual(["tone", "writing", "voice"]);
+      expect(memories[0].context_description).toBe("Test memory enrichment fixture.");
+    });
+
+    it("Piece 1: persists null enrichment fields when no enricher is wired (back-compat)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      // No enricher passed — back-compat with pre-Sprint-M callers (tests, etc).
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "test",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(memories[0].category).toBeNull();
+      expect(memories[0].keywords).toBeNull();
+      expect(memories[0].context_description).toBeNull();
+    });
+
+    it("Piece 1: defaults tier='raw' on every fresh save", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding(), createMockEnricher("success"));
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(memories[0].tier).toBe("raw");
+    });
+
+    it("Piece 1: skips enricher when caller pre-enriches (consolidation pre-fills these)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "consolidated content",
+        source: "system_detected",
+        confidence: "high",
+        category: "voice_and_style",
+        keywords: ["consolidated", "pre-enriched", "bypass"],
+        contextDescription: "Pre-enriched by Piece 4 consolidator.",
+        tier: "consolidated",
+        parentMemoryIds: ["raw-1", "raw-2"],
+      });
+      // Enricher MUST NOT be called when caller pre-enriches.
+      expect(enricher.callCount).toBe(0);
+      expect(memories[0].category).toBe("voice_and_style");
+      expect(memories[0].keywords).toEqual([
+        "consolidated",
+        "pre-enriched",
+        "bypass",
+      ]);
+      expect(memories[0].context_description).toBe(
+        "Pre-enriched by Piece 4 consolidator.",
+      );
+      expect(memories[0].tier).toBe("consolidated");
+      expect(memories[0].parent_memory_ids).toEqual(["raw-1", "raw-2"]);
+    });
+
+    it("Piece 1: degrades gracefully when enricher returns null (Haiku fail)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("returns-null");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "less formal please",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      // Memory saves with null enrichment fields — retrieval still works via
+      // embedding + raw-content keyword.
+      expect(enricher.callCount).toBe(1);
+      expect(memories[0].category).toBeNull();
+      expect(memories[0].keywords).toBeNull();
+      expect(memories[0].context_description).toBeNull();
+      // Memory itself persisted — graceful degrade, not a hard error.
+      expect(memories[0].content).toBe("less formal please");
+    });
+
+    it("Piece 1: degrades gracefully when enricher throws (defensive — should not happen)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("throws");
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+        await mod.saveMemory({
+          userId: "user-1",
+          type: "lesson",
+          content: "test",
+          source: "user_explicit",
+          confidence: "high",
+        });
+        // Memory still saves; warning logged.
+        expect(memories.length).toBe(1);
+        expect(memories[0].category).toBeNull();
+        const warned = warnSpy.mock.calls.some((args) =>
+          String(args[0]).includes("enrichment rejected"),
+        );
+        expect(warned).toBe(true);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("Piece 1: still fails when embedding rejects (existing contract preserved)", async () => {
+      const { db } = createMockMemoryDb();
+      const failingEmbedding = {
+        ...createMockEmbedding(),
+        embed: async () => {
+          throw new Error("voyage 503 transient");
+        },
+      };
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, failingEmbedding, enricher);
+      await expect(
+        mod.saveMemory({
+          userId: "user-1",
+          type: "lesson",
+          content: "x",
+          source: "user_explicit",
+          confidence: "high",
+        }),
+      ).rejects.toThrow(/Failed to embed memory: voyage 503 transient/);
+    });
+
+    it("Piece 1: fires increment_memory_cost RPC when sessionId + enrichment ran", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        sessionId: "session-7",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      // Fire-and-forget RPC: give the chain a microtask to resolve.
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(1);
+      expect(costCalls[0].args).toEqual({
+        p_session_id: "session-7",
+        p_operation: "enricher",
+        p_input_tokens: 100,
+        p_output_tokens: 30,
+      });
+    });
+
+    it("Piece 1: skips cost telemetry when enricher returned null (no Haiku tokens to log)", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("returns-null");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        sessionId: "session-7",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(0);
+    });
+
+    it("Piece 1: skips cost telemetry when no sessionId (cron consolidation path)", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        // no sessionId
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(0);
+    });
+
+    it("Piece 1: skips cost telemetry when caller pre-enriches (no Haiku ran)", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        sessionId: "session-7",
+        type: "lesson",
+        content: "x",
+        source: "system_detected",
+        confidence: "high",
+        category: "voice_and_style",
+        keywords: ["a", "b", "c"],
+        contextDescription: "ok",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(0);
+    });
+
+    it("Piece 1: parallel-save — embedding + enrichment overlap (Promise.allSettled concurrency pin)", async () => {
+      const { db } = createMockMemoryDb();
+      // Structural pin: a shared counter increments on entry and decrements
+      // on exit of each function. If saveMemory awaits embedding before
+      // enrichment (serial), `maxConcurrent` never exceeds 1. With
+      // Promise.allSettled (parallel), both increment before either
+      // decrements → maxConcurrent === 2. Robust against CI timing variance.
+      let concurrent = 0;
+      let maxConcurrent = 0;
+      const slowEmbedding = {
+        callCount: 0,
+        embed: async () => {
+          concurrent++;
+          maxConcurrent = Math.max(maxConcurrent, concurrent);
+          await new Promise((r) => setTimeout(r, 5));
+          concurrent--;
+          return [...new Array(1024).fill(0.1)];
+        },
+        embedBatch: async () => [],
+      };
+      const slowEnricher = {
+        get callCount() { return 1; },
+        enrich: async () => {
+          concurrent++;
+          maxConcurrent = Math.max(maxConcurrent, concurrent);
+          await new Promise((r) => setTimeout(r, 5));
+          concurrent--;
+          return {
+            result: {
+              category: "voice_and_style" as const,
+              keywords: ["a", "b", "c"],
+              contextDescription: "ok",
+            },
+            inputTokens: 1,
+            outputTokens: 1,
+          };
+        },
+      };
+      const mod = createMemoryModule(db, slowEmbedding, slowEnricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(maxConcurrent).toBe(2);
     });
   });
 

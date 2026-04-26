@@ -5,6 +5,7 @@ import type {
   MemoryModule,
   MemorySource,
   MemoryStatus,
+  MemoryTier,
   MemoryType,
   NewMemory,
   SaveMemoryOptions,
@@ -12,6 +13,7 @@ import type {
   ListOptions,
   RetrievalOptions,
 } from "./types";
+import type { Enricher, EnrichmentOutput, MemoryCategory } from "./enrichment";
 
 interface MemoryRow {
   id: string;
@@ -31,6 +33,12 @@ interface MemoryRow {
   pinned: boolean;
   access_count: number;
   last_accessed_at: string | null;
+  // Sprint M Piece 1
+  category: string | null;
+  keywords: string[] | null;
+  context_description: string | null;
+  tier: string;
+  parent_memory_ids: string[] | null;
   created_at: string;
   updated_at: string;
 }
@@ -60,6 +68,11 @@ function rowToMemory(row: MemoryRow): Memory {
     pinned: row.pinned,
     accessCount: row.access_count,
     lastAccessedAt: row.last_accessed_at ? new Date(row.last_accessed_at) : null,
+    category: (row.category as MemoryCategory | null) ?? null,
+    keywords: row.keywords ?? null,
+    contextDescription: row.context_description ?? null,
+    tier: ((row.tier as MemoryTier | undefined) ?? 'raw'),
+    parentMemoryIds: row.parent_memory_ids ?? null,
     createdAt: new Date(row.created_at),
     updatedAt: new Date(row.updated_at),
   };
@@ -84,9 +97,110 @@ function computeFinalScore(
   return rrfScore * 0.5 + recencyWeight * 0.25 + importanceWeight * 0.25;
 }
 
-export function createMemoryModule(db: Database, embedding: EmbeddingModule): MemoryModule {
+/**
+ * Fire-and-forget cost telemetry. Per CLAUDE.md `Database & Workflow`
+ * invariant on Supabase RPC error logging: use `.then(onFulfilled, onRejected)`,
+ * NOT `.catch()`. The RPC builder is not a Promise and surfaces errors via
+ * `result.error` on the fulfilled path; .catch() would silently miss the
+ * primary failure surface (signature mismatch, constraint violation, etc.).
+ */
+function fireMemoryCostTelemetry(
+  db: Database,
+  sessionId: string,
+  operation: string,
+  inputTokens: number,
+  outputTokens: number,
+): void {
+  db.rpc('increment_memory_cost', {
+    p_session_id: sessionId,
+    p_operation: operation,
+    p_input_tokens: inputTokens,
+    p_output_tokens: outputTokens,
+  })
+    .then(
+      (result) => {
+        const err = (result as { error?: { message?: string } } | null | undefined)?.error;
+        if (err) {
+          console.warn(
+            "[memory] increment_memory_cost failed:",
+            err.message ?? err,
+          );
+        }
+      },
+      (err: unknown) =>
+        console.warn(
+          "[memory] increment_memory_cost failed:",
+          err instanceof Error ? err.message : err,
+        ),
+    );
+}
+
+export function createMemoryModule(
+  db: Database,
+  embedding: EmbeddingModule,
+  enricher?: Enricher,
+): MemoryModule {
   async function saveMemory(input: NewMemory, opts: SaveMemoryOptions = {}): Promise<Memory> {
-    const vector = await embedding.embed(input.content, opts.signal);
+    // Sprint M Piece 1: A-MEM enrichment.
+    //
+    // Pre-enriched callers (Piece 4 consolidation pre-fills these because
+    // Sonnet already produced them as part of the consolidation tool call)
+    // bypass the Haiku enrichment call and use the caller-provided values
+    // directly. Detect pre-enrichment via ANY of the three fields being set;
+    // partial pre-enrichment is unusual but we honor whatever the caller
+    // supplied and skip the Haiku call.
+    const isPreEnriched =
+      input.category !== undefined ||
+      input.keywords !== undefined ||
+      input.contextDescription !== undefined;
+
+    let vector: number[];
+    let category: string | null = input.category ?? null;
+    let keywords: string[] | null = input.keywords ?? null;
+    let contextDescription: string | null = input.contextDescription ?? null;
+    let enrichmentOutput: EnrichmentOutput | null = null;
+
+    if (enricher && !isPreEnriched) {
+      // Parallel: embedding + enrichment via Promise.allSettled. Latency
+      // bounded by the slower of the two (~500ms Haiku, ~200ms Voyage).
+      // If embedding rejects, we fail loudly (existing contract). If
+      // enrichment rejects or returns null, we degrade gracefully — the
+      // memory still saves with empty enrichment fields and retrieval
+      // continues to work via embeddings + raw-content keyword.
+      const [embedSettled, enrichSettled] = await Promise.allSettled([
+        embedding.embed(input.content, opts.signal),
+        enricher.enrich(input.content, opts.signal),
+      ]);
+
+      if (embedSettled.status === 'rejected') {
+        const reason = embedSettled.reason;
+        throw new Error(
+          `Failed to embed memory: ${reason instanceof Error ? reason.message : String(reason)}`,
+        );
+      }
+      vector = embedSettled.value;
+
+      if (enrichSettled.status === 'fulfilled' && enrichSettled.value) {
+        enrichmentOutput = enrichSettled.value;
+        category = enrichmentOutput.result.category;
+        keywords = enrichmentOutput.result.keywords;
+        contextDescription = enrichmentOutput.result.contextDescription;
+      } else if (enrichSettled.status === 'rejected') {
+        // The enricher itself wraps in try/catch + returns null; this branch
+        // covers a rejection that escaped (e.g., a synchronous throw before
+        // the promise was constructed). Defensive — same graceful degrade.
+        console.warn(
+          "[memory.saveMemory] enrichment rejected:",
+          enrichSettled.reason instanceof Error
+            ? enrichSettled.reason.message
+            : enrichSettled.reason,
+        );
+      }
+    } else {
+      // Sequential: just embed. Either enricher is not wired (test path) or
+      // the caller pre-enriched (Piece 4 consolidation).
+      vector = await embedding.embed(input.content, opts.signal);
+    }
 
     // Dedup index on (user_id, conversation_id, type, md5(content)) — migration
     // 202604220000002. WDK step retries re-extract the same memories from the
@@ -108,9 +222,29 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
         confidence: input.confidence,
         status: input.status ?? 'confirmed',
         embedding: JSON.stringify(vector),
+        category,
+        keywords,
+        context_description: contextDescription,
+        tier: input.tier ?? 'raw',
+        parent_memory_ids: input.parentMemoryIds ?? null,
       })
       .select('*')
       .single();
+
+    // Fire cost telemetry AFTER the memory persists. We only telemetry when
+    // the enricher actually ran (not when the caller pre-enriched), and
+    // when we have a sessionId to attribute the cost to. Cron consolidation
+    // (Piece 4) runs without a session and skips telemetry — Vercel native
+    // billing covers cron observability per master plan §11 lean call.
+    if (enrichmentOutput && input.sessionId) {
+      fireMemoryCostTelemetry(
+        db,
+        input.sessionId,
+        'enricher',
+        enrichmentOutput.inputTokens,
+        enrichmentOutput.outputTokens,
+      );
+    }
 
     if (error) {
       const isDupe =

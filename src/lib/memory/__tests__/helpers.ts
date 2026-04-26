@@ -1,5 +1,6 @@
 import type { Database } from "../../db";
 import type { EmbeddingModule } from "../../embedding/types";
+import type { Enricher, EnrichmentOutput, MemoryCategory } from "../enrichment";
 import type { MemoryModule } from "../types";
 
 export const MOCK_VECTOR = new Array(1024).fill(0.1);
@@ -16,6 +17,40 @@ export function createMockEmbedding(): EmbeddingModule & { callCount: number } {
     embedBatch: async (texts) => {
       callCount += texts.length;
       return texts.map(() => [...MOCK_VECTOR]);
+    },
+  };
+}
+
+/**
+ * Mock enricher with a configurable behavior. Default: returns a fixed
+ * enrichment result so saveMemory tests can exercise the parallel-save path.
+ */
+export function createMockEnricher(
+  behavior: 'success' | 'returns-null' | 'throws' = 'success',
+  overrides?: Partial<EnrichmentOutput>,
+): Enricher & { callCount: number } {
+  let callCount = 0;
+  const defaultOutput: EnrichmentOutput = {
+    result: {
+      category: "voice_and_style" as MemoryCategory,
+      keywords: ["tone", "writing", "voice"],
+      contextDescription: "Test memory enrichment fixture.",
+    },
+    inputTokens: 100,
+    outputTokens: 30,
+    ...overrides,
+  };
+  return {
+    get callCount() { return callCount; },
+    enrich: async () => {
+      callCount++;
+      if (behavior === 'throws') {
+        throw new Error("mock enricher: synthetic failure");
+      }
+      if (behavior === 'returns-null') {
+        return null;
+      }
+      return defaultOutput;
     },
   };
 }
@@ -39,6 +74,11 @@ interface MemoryRow {
   access_count: number;
   last_accessed_at: string | null;
   embedding: string | null;
+  category: string | null;
+  keywords: string[] | null;
+  context_description: string | null;
+  tier: string;
+  parent_memory_ids: string[] | null;
   created_at: string;
   updated_at: string;
 }
@@ -65,6 +105,11 @@ export function makeMemoryRow(overrides: Partial<MemoryRow> = {}): MemoryRow {
     access_count: 0,
     last_accessed_at: null,
     embedding: JSON.stringify(new Array(1024).fill(0.1)),
+    category: null,
+    keywords: null,
+    context_description: null,
+    tier: "raw",
+    parent_memory_ids: null,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     ...overrides,
@@ -191,6 +236,12 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
           }
         });
       }
+      if (fn === "increment_memory_cost") {
+        // Sprint M Piece 1: cost telemetry sink. Mock just records the call —
+        // the JSONB-merge SQL is exercised by integration tests, not unit
+        // tests. The mock returns a normal `{data, error}` shape so the
+        // .then(onFulfilled, onRejected) breadcrumb path stays exercised.
+      }
       if (fn === "supersede_memory") {
         // MEM-F2: mirror the migration 202604230000001 Postgres function
         // semantics. INSERT a new row with metadata copied from old, then
@@ -288,6 +339,11 @@ export function createMockMemoryModule(): MemoryModule {
         pinned: false,
         accessCount: 0,
         lastAccessedAt: null,
+        category: null,
+        keywords: null,
+        contextDescription: null,
+        tier: 'raw',
+        parentMemoryIds: null,
         createdAt: new Date(row.created_at),
         updatedAt: new Date(row.updated_at),
       };
@@ -315,6 +371,11 @@ export function createMockMemoryModule(): MemoryModule {
       pinned: false,
       accessCount: 0,
       lastAccessedAt: null,
+      category: null,
+      keywords: null,
+      contextDescription: null,
+      tier: 'raw' as const,
+      parentMemoryIds: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     }),
@@ -337,6 +398,11 @@ export function createMockMemoryModule(): MemoryModule {
       pinned: false,
       accessCount: 0,
       lastAccessedAt: null,
+      category: null,
+      keywords: null,
+      contextDescription: null,
+      tier: 'raw' as const,
+      parentMemoryIds: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     }),

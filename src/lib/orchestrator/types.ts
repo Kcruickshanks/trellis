@@ -323,6 +323,32 @@ export type OrchestratorEvent =
       runId: string;
       step: string;
       reason: string;
+    }
+  /**
+   * Chunk 0.5 diagnostic — per-turn cache + prefix-signature numbers. Surfaces
+   * Anthropic's `cache_read_input_tokens` / `cache_creation_input_tokens` plus
+   * the byte-length and a cheap deterministic hash of the cached prefix so we
+   * can verify the cache split actually fires from the HAR alone (the SSE
+   * `usage` chunk in `agent-execution` already carries these, but this event
+   * makes them user-visible at the SSE wire). Emitted once per Anthropic turn
+   * (a multi-tool dispatch produces multiple events). Client ignores; this is
+   * pure observability for the cache debug session. Will be removed or folded
+   * into structured telemetry in a follow-up chunk.
+   */
+  | {
+      type: "cache_debug";
+      runId?: string;
+      agentId?: string;
+      model?: string;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheCreationTokens: number;
+      staticPrefixLen: number;
+      staticPrefixHash: number;
+      variableSuffixLen: number;
+      toolsLen: number;
+      toolsHash: number;
     };
 
 /**

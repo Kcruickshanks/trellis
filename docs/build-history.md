@@ -2,7 +2,7 @@
 
 Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints in its "Recent Changes" section; older entries live here.
 
-**Current: Option C Chunks 0 + 0.6 + VPR live in CLAUDE.md "Recent Changes". Everything below is archive — Phases 1-11, Sprints 1-2, WDK Stages 1-3.5a, Workflow audit, and Fix-sprint Chunks 01-06.**
+**Current: Option C Chunks 0.6 + 0.5 + 1 live in CLAUDE.md "Recent Changes". Everything below is archive — Phases 1-11, Sprints 1-2, WDK Stages 1-3.5a, Workflow audit, Fix-sprint Chunks 01-06, VPR + gap-card fix, Option C Chunk 0.**
 
 ## Index
 
@@ -493,4 +493,49 @@ Sixth and final chunk of the six-chunk fix sprint from `plans/fix-sprint-from-au
 - **CLAUDE.md cleanup** (`c8fff53`). Removed a stale reference to a "Custom" archetype that doesn't exist in `archetypes.ts` (only the 7 named archetypes do). Closes Group H / Q1 from the audit.
 
 **Tests:** 517 → 558 → 559 (+42 across Chunk 06 commits). Typecheck clean throughout the chunk.
+
+## Shared Verification Protocol refactor (VPR) + gap-card replay-idempotence fix — 2026-04-24
+
+Two pieces of work shipped together on `refactor/verification-protocol-shared-block`. (a) The Verification Protocol Refactor (VPR) factors the Class A/B + Source-of-X + Error Recovery + Output Structure + Confidence Calibration shape out of six archetype `behavioralProtocol` strings into ONE shared `SPECIALIST_VERIFICATION_PROTOCOL` block, plus adds an instruction-hierarchy preamble to `SPECIALIST_GUARDRAIL`. Plan at `~/.claude/plans/shared-verification-protocol-refactor.md` (T1-T11.5, all checked). (b) A root-cause fix Kyle caught during VPR's preview-test run: the "Create [archetype]" gap-suggestion card rendered twice when the team lead identified a missing role (DoubleAskingForStrategistHAR.ha, `49fb4e3`).
+
+**(a) VPR — what shipped (13 commits, T1 → T11.5):**
+
+- **T1 — instruction-hierarchy preamble in `SPECIALIST_GUARDRAIL`** (`prompt-assembler.ts`). New 2-3 sentence preamble at the top of the GUARDRAIL block names the precedence order: (1) Specialist Rules > (2) archetype protocol > (3) Verification Protocol > (4) brief > (5) PCP/memory. The brief can scope WHAT a specialist does for a run; it does NOT override HOW they verify or the six Specialist Rules. Closes the C21 instruction-hierarchy-explicitness class from the meta-review (`plans/hi-please-review-system-starry-thacker.md`). Existing 6 GUARDRAIL bullets unchanged.
+
+- **T2 — `SPECIALIST_VERIFICATION_PROTOCOL` constant** (`prompt-assembler.ts`, ~420 tokens). Carries: (1) Class A/B classification shape + default-to-Class-A fallback + subject-level backstop against keyword-stripping; (2) the three-case User-Provided-Inputs-Primary pattern; (3) Error Recovery; (4) default Output Structure (flags → findings → gaps, with archetype-may-refine clause); (5) Confidence Calibration. Each archetype protocol continues to name its OWN Class A triggers, cross-domain examples, Source-of-X cases, domain-specific output sections, and any archetype-unique rules.
+
+- **T3 — inject the shared block in specialist assemblers ONLY** (`assembleAgentHandoff` + `assembleRevisionHandoff`). Block order in composed specialist prompts becomes `[interview systemPrompt]` → `[archetype behavioralProtocol (slimmer)]` → `Platform Context` → `memoryBlock` → `PCP` → **`SPECIALIST_VERIFICATION_PROTOCOL` (NEW)** → `SPECIALIST_GUARDRAIL` (with new preamble). Team-lead surfaces (direct / review / synthesis / decomposition / decision / intent-check) NOT touched — those aren't deliverable-production contexts and have their own dedicated prompts. `compileSystemPrompt` does NOT include the new block (same boundary contract as `SPECIALIST_GUARDRAIL`).
+
+- **T4-T9 — strip shared shape from six archetypes** (`archetypes.ts`). Researcher (T4), Writer (T5), Analyst (T6), Strategist (T7), Engineer (T8), Reviewer (T9) all shrink 15-45% each as they drop the shape that's now in the shared block. They KEEP their domain-specific Class A triggers, cross-domain examples, Source-of-X cases, and their archetype-unique refinements (Researcher's Tool Use / Stop Conditions / Iterative Search / Source Citation; Writer's Structure Before Prose / Match the Format / Revisions Replace; Analyst's Methodology-Visible-Conclusion-First / Confidence Levels / Actionable Output; Strategist's Framework Selection / Always Name One Risk Per Path / Prioritization Rationale; Engineer's Security / Error Handling / Produce the Right Deliverable Shape / Explain Trade-offs; Reviewer's What Review Means Here / Internal Quality Standards / What to Surface / fix-don't-annotate output override). Researcher specifically adopted the cleaner Tool Use + Output Structure prose from Kyle's `researcher-prompt-rewrite.md` draft WHILE PRESERVING the Class A/B naming + trigger list + domain-adaptive thresholds the draft omitted. `team_lead` archetype untouched (no `behavioralProtocol`).
+
+- **T10 — cross-archetype dedup assertion** (`prompt-assembler.test.ts`). Test pin: for each pair of archetypes, no shape-fragment string from the shared block appears in both protocols. Guards against drift back to per-archetype duplication.
+
+- **T11 — CLAUDE.md invariants + design-decisions entry.** Five new ⭐ Prompts invariants: shape lives in shared block (with archetype-specific triggers + examples per-archetype); instruction hierarchy explicit in GUARDRAIL preamble; shared block injected only by specialist assemblers, never by `compileSystemPrompt`; do NOT weaken Class A/B to single-keyword gating. design-decisions.md `[prompts]` ⭐ entry naming the meta-review and the per-archetype application map.
+
+- **T11.5 — live LLM regression corpus** (`verification-regression-corpus.test.ts`, gated behind `PROMPT_REGRESSION=true`). Five canned scenarios run Sonnet against the shared-block-equipped specialists and use Haiku as a structured grader. All 5 scenarios pass on the latest run: Class A time-varying subject (Intel/Mac), Class B evergreen concept (x86 architecture), user-provided data primacy (Q3 numbers), instruction-hierarchy conflict (avoidance vs Source Citation), revision persists the shared block. Cost ~$0.40 per full run; not in CI; Claude runs locally.
+
+**(b) Gap-card replay-idempotence fix (1 commit, `49fb4e3`).** Reported by Kyle on 2026-04-24 from the Strategist gap-block scenario. Captured in `DoubleAskingForStrategistHAR.ha` — two SSE streams replayed the same five WDK-indexed events. The team-lead bubble (keyed on UUIDv5 messageId from Chunk 05) survived; the gap-suggestion card (keyed on per-event `uuid()`) duplicated.
+
+- **Root cause: status-row handlers (`gap_suggestion`, `memory_saved`, `memory_suggestion`) violated the SSE-idempotence-under-replay invariant.** All three used `id: uuid()` per event in `setMessages`, so the local-state dedup could not match across replay.
+- **Fix.** Each handler now derives its `setMessages` row id from a server-stable key. `gap_suggestion`: `gap-suggestion:${pendingRunId}`; `memory_saved`: `memory-saved:${memoryId}`; `memory_suggestion`: `memory-suggestion:${memoryId}`. New ⭐ invariant added to Streaming & Reliability.
+
+Tests: 549 → **585 + 21 skipped** (+36 across VPR pins + corpus + gap-card SSE idempotence + memory-event idempotence). Typecheck clean.
+
+## Option C Chunk 0 — Voice-block-for-specialists tactical patch — 2026-04-25
+
+Pre-fix: `buildVoiceBlock` was injected only at conversational team-lead surfaces (direct / review / synthesis / interview). Specialist dispatch deliberately bypassed it on the principle that specialists produce deliverables, not chat. But Kyle's most-corrected agent is Casey the Writer ("less formal, drop the jargon, more human"), and the corrections never stuck because no anti-AI-ish writing rule reached Casey's prompt with structural weight. Chunk 0 ships the relief patch (1-2 days); Sprint M is the architectural fix (3-5 ships out).
+
+**What shipped (commit `27b3cbd` via PR #17, +736 / −22 across 6 files):**
+
+- **`src/lib/voice-block.ts`** — module-level `HUMAN_VOICE_RULES` constant (single source of truth for the 8 anti-AI-ish bullets). New `buildSpecialistVoiceBlock(contextSections?): { staticRules, communicationStyleLine }` returns the two-half shape designed for Chunk 0.5's cache split (static rules → cached prefix; comm-style line → variable suffix). Skip-list excludes greeting paragraph (specialists don't address user), identity-question handling, warmth-from-substance — none apply to specialist deliverables.
+- **`src/lib/orchestrator/prompt-assembler.ts`** — `PROSE_VOICE_ARCHETYPES = {writer, reviewer, strategist}` set + `buildSpecialistVoiceForAgent(agent, contextSections)` helper. Wired into `assembleAgentHandoff` + `assembleRevisionHandoff` BETWEEN `SPECIALIST_VERIFICATION_PROTOCOL` and `SPECIALIST_GUARDRAIL`. Soft 4500-token guard (`applyPromptBudgetGuard`) on the composed specialist prompt — over budget AND low-confidence memory present → strip via `stripLowConfidenceMemorySection`; otherwise log `[prompt-assembler.budget-overflow]`.
+- **Skip-list (no slim block)**: Researcher (reference docs with structure governed by Researcher's Output Structure + Sources sections), Analyst (data outputs are Methodology-First + Actionable Output, not prose), Engineer (code/config artifact-shapes, not prose). Locked per-archetype gating list in `docs/design-decisions.md` `[prompts]` ⭐ entry.
+
+**CLAUDE.md `Voice` section** overhauled (4 → 7 bullets) covering: two voice surfaces (full vs slim); structured `{staticRules, communicationStyleLine}` return shape rationale; injection-point composition order; soft 4500-token budget; displayName threading (full block only); `compileSystemPrompt` displayName signal.
+
+**Preview-test (2026-04-25) surfaced two architectural truths the patch was always going to be limited by:**
+1. **Interview-baked agent prompts can override late voice rules.** Kyle's Alex (Writer) had interview-generated `system_prompt` clauses that directly contradicted the slim block's "Prefer prose over bullet-lists" rule. Identity statements at the TOP of the prompt outrank late voice rules in transformer attention. Tactical fix: Alex's `system_prompt` rewritten directly in production DB (Supabase MCP UPDATE, scoped to Kyle's account). Structural fix: Sprint M Piece 7 (editable agent system_prompt UI + interview-flow rewrite that produces less prescriptive voice instructions).
+2. **Memory captures the corrections but never consolidates.** Supabase MCP query confirmed Kyle's user has 158 confirmed memories, 100% unattributed (`agent_id = null`), of which ~30 are explicitly about avoiding AI-ish writing patterns. None consolidated. Memory selector's 800-token budget admits ~5-8 per dispatch via hybrid retrieval; even those land as 5-8 separate ~50-100-token rules competing for Sonnet's attention, not one durable signal. Validates Sprint M scope (Pieces 3 + 4: per-agent attribution + consolidation).
+
+Tests: 585 → **619 + 21 skipped** (+34 across `voice-block.test.ts` + `prompt-assembler.test.ts`). Typecheck clean.
 

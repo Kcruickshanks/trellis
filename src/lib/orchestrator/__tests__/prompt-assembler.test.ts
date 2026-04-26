@@ -191,7 +191,13 @@ describe("assembleAgentHandoff", () => {
     expect(envelope.systemPrompt).toContain("Specialist Rules");
   });
 
-  it("Temporal Context lands BEFORE the verification protocol + guardrail (composition order preserved)", () => {
+  it("Chunk 0.5 split: Temporal Context lands in variableSuffix; guardrail lands in staticPrefix", () => {
+    // Pre-Chunk-0.5 the combined prompt rendered guardrail AFTER temporal
+    // (one big string, natural reading order). Post-Chunk-0.5 the cache
+    // split puts the static guardrail in the cached prefix and the
+    // per-request temporal in the variable suffix; in the COMBINED prompt
+    // the textual order flips. The cache split is what the user is paying
+    // for in this chunk — pin both halves' membership directly.
     const envelope = assembleAgentHandoff(
       riley, "Research X", history, [], undefined, undefined, undefined, undefined, undefined,
       {
@@ -200,10 +206,18 @@ describe("assembleAgentHandoff", () => {
         monthsElapsedSinceCutoff: 15,
       },
     );
+    // Membership pins (the load-bearing assertion for caching to work):
+    expect(envelope.systemBlocks.variableSuffix).toContain("## Temporal Context");
+    expect(envelope.systemBlocks.staticPrefix).toContain("Specialist Rules");
+    // Temporal MUST NOT leak into the cached prefix or the cache busts daily.
+    expect(envelope.systemBlocks.staticPrefix).not.toContain("## Temporal Context");
+    // Combined order regression: in the concatenated prompt, guardrail now
+    // appears BEFORE temporal (prefix-then-suffix layout).
     const temporalIdx = envelope.systemPrompt.indexOf("## Temporal Context");
     const guardrailIdx = envelope.systemPrompt.indexOf("Specialist Rules");
     expect(temporalIdx).toBeGreaterThan(-1);
-    expect(guardrailIdx).toBeGreaterThan(temporalIdx);
+    expect(guardrailIdx).toBeGreaterThan(-1);
+    expect(guardrailIdx).toBeLessThan(temporalIdx);
   });
 
   it("injects PCP into system prompt when contextSections provided", () => {
@@ -407,21 +421,36 @@ describe("assembleAgentHandoff", () => {
     expect(matches.length).toBeGreaterThanOrEqual(4);
   });
 
-  it("composes system prompt in order: base → memory → PCP → VERIFICATION_PROTOCOL → GUARDRAIL", () => {
+  it("Chunk 0.5 split: VERIFICATION + GUARDRAIL land in staticPrefix; memory + PCP land in variableSuffix", () => {
     const sections = [makeSection("identity", "Senior product manager")];
     const memoryBlock = "\n\n## What You Remember\n[Lessons — always follow these]\n- user prefers concise output (today)";
     const envelope = assembleAgentHandoff(riley, "Research AI", history, [], sections, memoryBlock);
-    const prompt = envelope.systemPrompt;
 
-    const memoryIdx = prompt.indexOf("## What You Remember");
-    const pcpIdx = prompt.indexOf("## About This User");
-    const verificationIdx = prompt.indexOf("## Verification Protocol (Specialist)");
-    const guardrailIdx = prompt.indexOf("IMPORTANT — Specialist Rules");
+    // Static (cached) prefix must include the verification protocol +
+    // guardrail and MUST NOT include memory or PCP (those vary per user).
+    expect(envelope.systemBlocks.staticPrefix).toContain("## Verification Protocol (Specialist)");
+    expect(envelope.systemBlocks.staticPrefix).toContain("IMPORTANT — Specialist Rules");
+    expect(envelope.systemBlocks.staticPrefix).not.toContain("## What You Remember");
+    expect(envelope.systemBlocks.staticPrefix).not.toContain("## About This User");
 
-    expect(memoryIdx).toBeGreaterThan(-1);
-    expect(pcpIdx).toBeGreaterThan(memoryIdx);
-    expect(verificationIdx).toBeGreaterThan(pcpIdx);
-    expect(guardrailIdx).toBeGreaterThan(verificationIdx);
+    // Variable (uncached) suffix must include memory + PCP and MUST NOT
+    // include verification or guardrail (those are byte-stable, belong in
+    // the cached prefix).
+    expect(envelope.systemBlocks.variableSuffix).toContain("## What You Remember");
+    expect(envelope.systemBlocks.variableSuffix).toContain("## About This User");
+    expect(envelope.systemBlocks.variableSuffix).not.toContain("## Verification Protocol (Specialist)");
+    expect(envelope.systemBlocks.variableSuffix).not.toContain("IMPORTANT — Specialist Rules");
+
+    // Within the prefix: verification → guardrail (guardrail is last so its
+    // Rule-priority preamble can reference everything above it).
+    const prefix = envelope.systemBlocks.staticPrefix;
+    expect(prefix.indexOf("## Verification Protocol (Specialist)")).toBeLessThan(
+      prefix.indexOf("IMPORTANT — Specialist Rules"),
+    );
+
+    // Within the suffix: memory → PCP (matches the pre-0.5 ordering).
+    const suffix = envelope.systemBlocks.variableSuffix;
+    expect(suffix.indexOf("## What You Remember")).toBeLessThan(suffix.indexOf("## About This User"));
   });
 
   // ─── Prior-work injection ──────────────────────────────────────────────
@@ -2612,5 +2641,252 @@ describe("parseTeamLeadDecision", () => {
     );
     expect(result!.briefs[0].relevantContext).toBe("User mentioned X earlier");
     expect(result!.briefs[0].downstreamNote).toBe("Morgan will use this for the blog");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Chunk 0.5 — prompt cache split. Pins the membership contract per the new
+// staticPrefix vs variableSuffix layout. The agent-execution module sends
+// staticPrefix as a `cache_control: ephemeral` block and variableSuffix as
+// an uncached block; if volatile content leaks into the prefix, the cache
+// busts and the chunk's whole reason for existing evaporates. These pins
+// are the load-bearing assertions for that contract.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("Chunk 0.5 — prompt cache split membership", () => {
+  const riley = contentTeam.agents[0]; // Researcher
+  const morgan = contentTeam.agents[1]; // Writer / Casey is reviewer in our team — depends on team layout
+
+  const fixedTemporal = {
+    currentDate: "Saturday, April 25, 2026",
+    trainingCutoff: "January 2025",
+    monthsElapsedSinceCutoff: 15,
+    projectName: "Marketing Q3",
+  };
+
+  const memBlock =
+    "\n\n## What You Remember\n[Lessons — always follow these]\n- user prefers concise output (today)";
+
+  const sections: ContextSection[] = [
+    makeSection("identity", "Senior product manager"),
+    makeSection("communication_style", "Direct, no fluff"),
+  ];
+
+  describe("assembleAgentHandoff (specialist)", () => {
+    it("staticPrefix contains the byte-stable shared content (archetype + Platform + Verification + Voice static + Guardrail)", () => {
+      const env = assembleAgentHandoff(
+        riley, "Research X", history, [], sections, memBlock, undefined, undefined, undefined,
+        fixedTemporal,
+      );
+      expect(env.systemBlocks.staticPrefix).toContain("## Platform Context");
+      expect(env.systemBlocks.staticPrefix).toContain("## Verification Protocol (Specialist)");
+      expect(env.systemBlocks.staticPrefix).toContain("IMPORTANT — Specialist Rules");
+    });
+
+    it("variableSuffix contains all per-request content (Temporal + Project + memory + PCP)", () => {
+      const env = assembleAgentHandoff(
+        riley, "Research X", history, [], sections, memBlock, undefined, undefined, undefined,
+        fixedTemporal,
+      );
+      expect(env.systemBlocks.variableSuffix).toContain("## Temporal Context");
+      expect(env.systemBlocks.variableSuffix).toContain("## Project Context");
+      expect(env.systemBlocks.variableSuffix).toContain("## What You Remember");
+      expect(env.systemBlocks.variableSuffix).toContain("## About This User");
+    });
+
+    it("staticPrefix MUST NOT contain Temporal/Project/memory/PCP (otherwise cache busts daily / per-user)", () => {
+      const env = assembleAgentHandoff(
+        riley, "Research X", history, [], sections, memBlock, undefined, undefined, undefined,
+        fixedTemporal,
+      );
+      expect(env.systemBlocks.staticPrefix).not.toContain("## Temporal Context");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## Project Context");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## What You Remember");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## About This User");
+    });
+
+    it("variableSuffix MUST NOT contain Verification/Guardrail (those belong in cached prefix)", () => {
+      const env = assembleAgentHandoff(
+        riley, "Research X", history, [], sections, memBlock, undefined, undefined, undefined,
+        fixedTemporal,
+      );
+      expect(env.systemBlocks.variableSuffix).not.toContain("## Verification Protocol (Specialist)");
+      expect(env.systemBlocks.variableSuffix).not.toContain("IMPORTANT — Specialist Rules");
+    });
+
+    it("staticPrefix is byte-stable across users with the same archetype (cross-user cache hit)", () => {
+      // Two different users (different PCP, different temporal, different memory)
+      // should produce IDENTICAL staticPrefix — that's the cross-user cache key.
+      const userA = assembleAgentHandoff(
+        riley, "Research A", history, [],
+        [makeSection("identity", "User A — pharma exec")],
+        "\n\n## What You Remember\n- A's lesson",
+        undefined, undefined, undefined,
+        { ...fixedTemporal, projectName: "Project A" },
+      );
+      const userB = assembleAgentHandoff(
+        riley, "Research B", history, [],
+        [makeSection("identity", "User B — biotech founder")],
+        "\n\n## What You Remember\n- B's lesson",
+        undefined, undefined, undefined,
+        { ...fixedTemporal, projectName: "Project B" },
+      );
+      expect(userA.systemBlocks.staticPrefix).toBe(userB.systemBlocks.staticPrefix);
+      expect(userA.systemBlocks.variableSuffix).not.toBe(userB.systemBlocks.variableSuffix);
+    });
+
+    it("staticPrefix is byte-stable across calls with the same agent (same-user cache hit)", () => {
+      const env1 = assembleAgentHandoff(riley, "First request", history, [], sections, memBlock, undefined, undefined, undefined, fixedTemporal);
+      const env2 = assembleAgentHandoff(riley, "Second request", history, [], sections, memBlock, undefined, undefined, undefined, fixedTemporal);
+      expect(env1.systemBlocks.staticPrefix).toBe(env2.systemBlocks.staticPrefix);
+    });
+
+    it("for a prose archetype (Writer), slim voice staticRules in prefix and commStyleLine in suffix", () => {
+      const writer = contentTeam.agents.find((a) => a.archetype === "writer")!;
+      const env = assembleAgentHandoff(
+        writer, "Draft a post", history, [],
+        [makeSection("communication_style", "Direct, no fluff")],
+        undefined, undefined, undefined, undefined,
+        fixedTemporal,
+      );
+      // Slim voice STATIC rules anchor in prefix
+      expect(env.systemBlocks.staticPrefix).toContain("## Voice & Tone");
+      expect(env.systemBlocks.staticPrefix).toContain("Skip the greeting theater");
+      // Comm style line lands in suffix (per-user, PCP-derived)
+      expect(env.systemBlocks.variableSuffix).toContain("Match this user's preferred communication style");
+      expect(env.systemBlocks.variableSuffix).toContain("Direct, no fluff");
+      // The static prefix MUST NOT contain the comm-style line (per-user variance breaks caching)
+      expect(env.systemBlocks.staticPrefix).not.toContain("Match this user's preferred communication style");
+    });
+
+    it("for a non-prose archetype (Researcher), neither voice block half is injected", () => {
+      // Researcher's archetype protocol governs output shape; voice rules
+      // would dilute the methodology discipline. Confirm neither half lands.
+      const env = assembleAgentHandoff(riley, "Research X", history, [], sections, memBlock);
+      expect(env.systemBlocks.staticPrefix).not.toContain("## Voice & Tone");
+      expect(env.systemBlocks.variableSuffix).not.toContain("Match this user's preferred communication style");
+    });
+
+    it("composed systemPrompt equals staticPrefix + variableSuffix (legacy field is the concatenation)", () => {
+      const env = assembleAgentHandoff(riley, "Research X", history, [], sections, memBlock, undefined, undefined, undefined, fixedTemporal);
+      expect(env.systemPrompt).toBe(env.systemBlocks.staticPrefix + env.systemBlocks.variableSuffix);
+    });
+  });
+
+  describe("assembleDirectHandoff (team-lead direct)", () => {
+    it("staticPrefix is the directPrompt (byte-stable per team)", () => {
+      const env = assembleDirectHandoff(
+        directAnswerPrompt, "Hi", history, sections, memBlock, undefined, "Kyle", fixedTemporal,
+      );
+      expect(env.systemBlocks.staticPrefix).toBe(directAnswerPrompt);
+    });
+
+    it("variableSuffix carries Temporal + Project + memory + PCP + Voice block", () => {
+      const env = assembleDirectHandoff(
+        directAnswerPrompt, "Hi", history, sections, memBlock, undefined, "Kyle", fixedTemporal,
+      );
+      expect(env.systemBlocks.variableSuffix).toContain("## Temporal Context");
+      expect(env.systemBlocks.variableSuffix).toContain("## Project Context");
+      expect(env.systemBlocks.variableSuffix).toContain("## What You Remember");
+      expect(env.systemBlocks.variableSuffix).toContain("## About This User");
+      expect(env.systemBlocks.variableSuffix).toContain("## Voice & Tone");
+      expect(env.systemBlocks.variableSuffix).toContain("Kyle"); // displayName in voice block greeting
+    });
+
+    it("staticPrefix does NOT contain anything that varies per request", () => {
+      const env = assembleDirectHandoff(
+        directAnswerPrompt, "Hi", history, sections, memBlock, undefined, "Kyle", fixedTemporal,
+      );
+      expect(env.systemBlocks.staticPrefix).not.toContain("## Temporal Context");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## Project Context");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## What You Remember");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## About This User");
+      expect(env.systemBlocks.staticPrefix).not.toContain("Kyle");
+    });
+  });
+
+  describe("assembleSynthesisHandoff (team-lead synthesis)", () => {
+    it("staticPrefix contains directPrompt + Presenting block (byte-stable per briefMode variant)", () => {
+      const outputs: AgentOutput[] = [
+        { agentId: "r", agentName: "Maya", role: "Researcher", content: "Findings here" },
+      ];
+      const env = assembleSynthesisHandoff(
+        directAnswerPrompt, "Hi", history, outputs, sections, memBlock, false, "Kyle", fixedTemporal,
+      );
+      expect(env.systemBlocks.staticPrefix).toContain("## Presenting Your Team's Work");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## Temporal Context");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## What You Remember");
+    });
+
+    it("staticPrefix is identical across calls when briefMode + directPrompt are the same", () => {
+      const outputs: AgentOutput[] = [
+        { agentId: "r", agentName: "Maya", role: "Researcher", content: "F" },
+      ];
+      const a = assembleSynthesisHandoff(directAnswerPrompt, "Q1", [], outputs, sections, memBlock, false, "Kyle", fixedTemporal);
+      const b = assembleSynthesisHandoff(directAnswerPrompt, "Q2", [], outputs, sections, memBlock, false, "Kyle", fixedTemporal);
+      expect(a.systemBlocks.staticPrefix).toBe(b.systemBlocks.staticPrefix);
+    });
+
+    it("briefMode=true vs false produce different staticPrefix (two cache variants)", () => {
+      const outputs: AgentOutput[] = [
+        { agentId: "r", agentName: "Maya", role: "Researcher", content: "F" },
+      ];
+      const briefEnv = assembleSynthesisHandoff(directAnswerPrompt, "Q", [], outputs, sections, memBlock, true, "Kyle", fixedTemporal);
+      const fullEnv = assembleSynthesisHandoff(directAnswerPrompt, "Q", [], outputs, sections, memBlock, false, "Kyle", fixedTemporal);
+      expect(briefEnv.systemBlocks.staticPrefix).not.toBe(fullEnv.systemBlocks.staticPrefix);
+    });
+  });
+
+  describe("assembleReviewHandoff", () => {
+    it("staticPrefix contains the review template; variableSuffix carries Temporal + memory + PCP + Voice", () => {
+      const outputs: AgentOutput[] = [
+        { agentId: "r", agentName: "Maya", role: "Researcher", content: "Findings" },
+      ];
+      const env = assembleReviewHandoff(
+        "Riley", "Original request", outputs, sections, [], [], undefined, "Kyle", memBlock, fixedTemporal,
+      );
+      // Static prefix has the review template (byte-stable).
+      expect(env.systemBlocks.staticPrefix).toContain("Riley, reviewing your team's work");
+      // Variable suffix carries per-request content.
+      expect(env.systemBlocks.variableSuffix).toContain("## Temporal Context");
+      expect(env.systemBlocks.variableSuffix).toContain("## What You Remember");
+      expect(env.systemBlocks.variableSuffix).toContain("## About This User");
+      expect(env.systemBlocks.variableSuffix).toContain("## Voice & Tone");
+    });
+  });
+
+  describe("assembleRevisionHandoff", () => {
+    it("staticPrefix contains archetype + Platform + Verification + Guardrail; variableSuffix has identity + Temporal + PCP", () => {
+      const env = assembleRevisionHandoff(
+        riley, "Original message", "Original output", "Make it more specific",
+        sections, undefined, undefined, fixedTemporal,
+      );
+      // Static prefix
+      expect(env.systemBlocks.staticPrefix).toContain("## Platform Context");
+      expect(env.systemBlocks.staticPrefix).toContain("## Verification Protocol (Specialist)");
+      expect(env.systemBlocks.staticPrefix).toContain("IMPORTANT — Specialist Rules");
+      // Variable suffix
+      expect(env.systemBlocks.variableSuffix).toContain("## Temporal Context");
+      expect(env.systemBlocks.variableSuffix).toContain("## Project Context");
+      expect(env.systemBlocks.variableSuffix).toContain("## About This User");
+      // Cross-contamination check
+      expect(env.systemBlocks.staticPrefix).not.toContain("## Temporal Context");
+      expect(env.systemBlocks.variableSuffix).not.toContain("IMPORTANT — Specialist Rules");
+    });
+  });
+
+  describe("Routing-decision assemblers (variableSuffix is empty for v1)", () => {
+    it("assembleTeamLeadDecision puts everything in staticPrefix, suffix is empty", () => {
+      const specialists: AgentTemplate[] = [riley];
+      const env = assembleTeamLeadDecision(directAnswerPrompt, "Research X", history, specialists, "", []);
+      expect(env.systemBlocks.variableSuffix).toBe("");
+      expect(env.systemBlocks.staticPrefix.length).toBeGreaterThan(100);
+    });
+
+    it("assembleDecomposition puts everything in staticPrefix, suffix is empty", () => {
+      const env = assembleDecomposition(directAnswerPrompt, "Write X", [], testSpecialists, "", false);
+      expect(env.systemBlocks.variableSuffix).toBe("");
+      expect(env.systemBlocks.staticPrefix.length).toBeGreaterThan(100);
+    });
   });
 });

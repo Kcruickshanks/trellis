@@ -1,7 +1,7 @@
-import type { ChatMessage } from "../agent-execution/types";
+import type { ChatMessage, SystemBlocks } from "../agent-execution/types";
 import type { ContextSection } from "../context-profile/types";
 
-export type { ChatMessage };
+export type { ChatMessage, SystemBlocks };
 
 export type { AgentTemplate, TeamTemplate } from "../shared-types/team";
 
@@ -21,8 +21,33 @@ export interface RouteDecision {
   outputTokens?: number;
 }
 
-/** What the prompt assembler builds for each agent call */
+/**
+ * What the prompt assembler builds for each agent call.
+ *
+ * Chunk 0.5: the envelope carries a two-block `systemBlocks` (cache-aware
+ * static prefix + variable suffix) for the agent-execution module's split
+ * system content array. The legacy `systemPrompt` field remains as a
+ * concatenation (`staticPrefix + variableSuffix`) for backward-compat with
+ * call sites and tests that read the composed prompt as one string. New code
+ * SHOULD pass `systemBlocks` to `executeAgent` / `streamAgent` so the cache
+ * split actually fires; reading `.systemPrompt` is fine for inspection /
+ * legacy logging but does not control caching.
+ */
 export interface HandoffEnvelope {
+  /**
+   * Cache-aware split. `staticPrefix` is byte-stable for shared static
+   * content (archetype protocol, Platform Context, verification, voice
+   * static rules, guardrail). `variableSuffix` carries everything that
+   * varies per request (interview-derived identity prompt, temporal +
+   * project context, memory, PCP, voice comm-style, workspace block).
+   */
+  systemBlocks: SystemBlocks;
+  /**
+   * Concatenation of `systemBlocks.staticPrefix + systemBlocks.variableSuffix`.
+   * Equivalent to the pre-Chunk-0.5 single-string system prompt. Kept for
+   * backward compatibility — tests assert membership against this and
+   * legacy callers that don't yet use `systemBlocks` can read this field.
+   */
   systemPrompt: string;
   messages: ChatMessage[];
 }

@@ -205,7 +205,10 @@ describe("orchestrator — handleSingleAgent silent-fallback removed (commit 3)"
         streamCallCount++;
         // Capture which agent's system prompt was used so we can assert
         // that NO specialist was dispatched (only the team lead's prompt).
-        dispatchedSpecialists.push(config.systemPrompt.slice(0, 30));
+        // Chunk 0.5: read the composed prompt from systemBlocks.
+        dispatchedSpecialists.push(
+          (config.systemBlocks.staticPrefix + config.systemBlocks.variableSuffix).slice(0, 30),
+        );
         yield { type: "text" as const, content: "Direct answer." };
       },
     });

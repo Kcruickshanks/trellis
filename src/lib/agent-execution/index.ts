@@ -6,6 +6,7 @@ import type {
   AgentResult,
   AgentExecutionModule,
   StreamChunk,
+  SystemBlocks,
   ToolCall,
   Tool,
 } from "./types";
@@ -135,9 +136,66 @@ export function isUserAbortError(err: unknown): boolean {
 /**
  * Prepare tools for the SDK. Both server tools and custom tools are included
  * in the ToolUnion type — cast through unknown to bridge our internal types.
+ *
+ * Chunk 0.5: when tools are present, attach `cache_control: ephemeral` to the
+ * LAST tool definition only. Anthropic's cumulative-prefix caching caches every
+ * tool definition up to (and including) the breakpoint, so one marker on the
+ * last entry covers the whole tool schema. Tools are static per archetype
+ * (the resolved tool list for a given archetype + toolConfig is deterministic
+ * across dispatches), so this is essentially free caching of ~200-500 tokens.
  */
 function prepareSdkTools(tools: Tool[]): SdkToolUnion[] {
-  return tools.map((t) => t as unknown as SdkToolUnion);
+  if (tools.length === 0) return [];
+  return tools.map((t, i) => {
+    const isLast = i === tools.length - 1;
+    if (isLast) {
+      // Spread + cache_control. Cast through unknown — `cache_control` is a
+      // valid field on every Anthropic tool variant but our internal Tool
+      // type doesn't model it (we let the SDK handle the union shape).
+      return { ...(t as object), cache_control: { type: "ephemeral" } } as unknown as SdkToolUnion;
+    }
+    return t as unknown as SdkToolUnion;
+  });
+}
+
+/**
+ * Build the Anthropic `system` content array from the cache-aware SystemBlocks.
+ *
+ * - Always emits a first text block with `cache_control: ephemeral` carrying
+ *   the static prefix. This is the cached portion.
+ * - Emits a second text block (no cache_control) for the variable suffix
+ *   only when it has content. Anthropic rejects empty text blocks, so we
+ *   skip the second element when `variableSuffix === ""`.
+ *
+ * The prefix is byte-stable across dispatches (in shared-content scope),
+ * so consecutive calls within the 5-minute cache TTL hit the cache and bill
+ * at 0.1× input price. The suffix varies per request — temporal context,
+ * project name, memory selections, PCP content, workspace block — and is
+ * never cached.
+ *
+ * NOTE: typed as the inline literal Anthropic expects (a TextBlockParam-like
+ * shape) so the SDK accepts it as the `system` parameter without any further
+ * casting. Anthropic's type accepts `string | TextBlockParam[]` for system.
+ */
+function buildSystemContent(blocks: SystemBlocks): Array<{
+  type: "text";
+  text: string;
+  cache_control?: { type: "ephemeral" };
+}> {
+  const parts: Array<{ type: "text"; text: string; cache_control?: { type: "ephemeral" } }> = [
+    {
+      type: "text",
+      text: blocks.staticPrefix,
+      cache_control: { type: "ephemeral" },
+    },
+  ];
+  if (blocks.variableSuffix.length > 0) {
+    parts.push({
+      type: "text",
+      text: blocks.variableSuffix,
+    });
+  }
+  return parts;
 }
 
 /** Check if a tool name corresponds to a server tool in the config */
@@ -159,13 +217,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
     const makeParams = (msgs: SdkMessageParam[], modelOverride?: string) => ({
       model: modelOverride ?? primaryModel,
       max_tokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-      system: [
-        {
-          type: "text" as const,
-          text: config.systemPrompt,
-          cache_control: { type: "ephemeral" as const },
-        },
-      ],
+      system: buildSystemContent(config.systemBlocks),
       messages: msgs,
       ...(sdkTools && { tools: sdkTools }),
       ...(config.toolChoice && { tool_choice: config.toolChoice as SdkToolChoice }),
@@ -290,13 +342,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
             {
               model: activeModel,
               max_tokens: maxTokens,
-              system: [
-                {
-                  type: "text" as const,
-                  text: config.systemPrompt,
-                  cache_control: { type: "ephemeral" as const },
-                },
-              ],
+              system: buildSystemContent(config.systemBlocks),
               messages: sdkMessages,
               ...(sdkTools && { tools: sdkTools }),
               ...(toolChoice && turn === 0 && { tool_choice: toolChoice }),

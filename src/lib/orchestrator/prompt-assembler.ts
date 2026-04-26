@@ -1,10 +1,29 @@
-import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, TaskBrief, DecompositionResult, ToolCounts, PriorAgentWork, WorkspaceRunContext } from "./types";
+import type { AgentTemplate, AgentOutput, ChatMessage, HandoffEnvelope, SystemBlocks, TaskBrief, DecompositionResult, ToolCounts, PriorAgentWork, WorkspaceRunContext } from "./types";
 import { hasAnyToolUse } from "./types";
 import type { ContextSection } from "../context-profile/types";
 import type { ScoredMemory, MemoryType, MemoryConfidence, MemorySource } from "../memory/types";
 import type { Tool, ToolCall } from "../agent-execution/types";
 import { getArchetype } from "../agent-management/archetypes";
 import { buildVoiceBlock, buildSpecialistVoiceBlock } from "../voice-block";
+
+/**
+ * Build a HandoffEnvelope from cache-aware blocks. Populates both the new
+ * `systemBlocks` field (for agent-execution's split system content array)
+ * AND the legacy `systemPrompt` field (concatenated, for backward compat
+ * with tests + legacy log surfaces). Internal helper — every assembler in
+ * this file routes through it.
+ */
+function makeEnvelope(
+  staticPrefix: string,
+  variableSuffix: string,
+  messages: ChatMessage[],
+): HandoffEnvelope {
+  return {
+    systemBlocks: { staticPrefix, variableSuffix },
+    systemPrompt: staticPrefix + variableSuffix,
+    messages,
+  };
+}
 
 /**
  * Prose-producing archetypes that receive the slim specialist voice block.
@@ -153,32 +172,32 @@ function estimateTokens(text: string): number {
 }
 
 /**
- * If the agent is a prose-producing specialist (Writer / Reviewer / Strategist),
- * compose the slim voice block (static rules + optional PCP-derived
- * communication-style line) into one string ready to splice between the
- * verification protocol and the specialist guardrail.
+ * Cache-aware halves of the slim specialist voice block for a specific agent.
  *
  * Returns `null` when the agent is the team lead OR a non-prose specialist
  * (Researcher / Analyst / Engineer) OR has no archetype set. Caller treats
  * `null` as "no slim voice block applies on this dispatch".
  *
- * Today the two halves of `SpecialistVoiceBlock` are concatenated here.
- * Chunk 0.5 splits the system prompt into a cached static prefix + variable
- * suffix; the static half ships in the prefix and the communication-style
- * line ships in the suffix. The factory's two-half return shape is built
- * for that future caller change.
+ * When non-null, returns `{staticRules, communicationStyleLine}`:
+ *   - `staticRules` is byte-identical for every user with the same archetype.
+ *     Chunk 0.5 lands it in the cached `staticPrefix`.
+ *   - `communicationStyleLine` is `null` when the user's PCP has no
+ *     `communication_style` section, else the per-user calibration line.
+ *     Chunk 0.5 lands it in the per-request `variableSuffix`.
+ *
+ * Pre-Chunk-0.5 the assembler concatenated both halves into one block; the
+ * shape was always `{staticRules, communicationStyleLine}` returned by the
+ * factory (Chunk 0 prep). The cache split is the one-line caller change
+ * that consumes the two halves separately.
  */
 function buildSpecialistVoiceForAgent(
   agent: AgentTemplate,
   contextSections: ContextSection[] | undefined,
-): string | null {
+): { staticRules: string; communicationStyleLine: string | null } | null {
   if (agent.isTeamLead) return null;
   const archetype = agent.archetype;
   if (!archetype || !PROSE_VOICE_ARCHETYPES.has(archetype)) return null;
-  const { staticRules, communicationStyleLine } = buildSpecialistVoiceBlock(contextSections);
-  return communicationStyleLine
-    ? `${staticRules}\n\n${communicationStyleLine}`
-    : staticRules;
+  return buildSpecialistVoiceBlock(contextSections);
 }
 
 /**
@@ -195,11 +214,16 @@ function stripLowConfidenceMemorySection(memoryBlock: string): string {
 }
 
 /**
- * Soft 4500-token guard for the composed specialist system prompt. When the
- * combined prompt exceeds the budget AND a low-confidence memory subsection
- * is present, swap the trimmed memory block back into the prompt and log a
- * `prompt-assembler.budget-trim` warn. When over budget with nothing to trim,
- * log a `prompt-assembler.budget-overflow` warn and return as-is.
+ * Soft 4500-token guard for the composed specialist system prompt. Measures
+ * the COMBINED `staticPrefix + variableSuffix` (Sonnet's effective context
+ * window doesn't care about caching — the budget is about total context).
+ *
+ * When over budget AND a low-confidence memory subsection is present, strips
+ * it from the variable suffix only (memory always lives in the suffix
+ * post-Chunk-0.5; the static prefix is bounded by archetype protocol +
+ * platform + verification + voice-static + guardrail). Logs a
+ * `prompt-assembler.budget-trim` breadcrumb. Over-budget with nothing to
+ * trim → `prompt-assembler.budget-overflow` breadcrumb, return as-is.
  *
  * Follows the silent-catch invariant — every observable surprise gets a
  * structured breadcrumb so we can tune the budget against real usage if it
@@ -211,18 +235,23 @@ function stripLowConfidenceMemorySection(memoryBlock: string): string {
  * the user if useful") content. Memory low-confidence is the lower-value lever.
  */
 function applyPromptBudgetGuard(
-  systemPrompt: string,
+  staticPrefix: string,
+  variableSuffix: string,
   memoryBlock: string | undefined,
   agent: AgentTemplate,
-): { systemPrompt: string; trimmed: boolean } {
-  const tokens = estimateTokens(systemPrompt);
+): { staticPrefix: string; variableSuffix: string; trimmed: boolean } {
+  const tokens = estimateTokens(staticPrefix + variableSuffix);
   if (tokens <= SPECIALIST_PROMPT_BUDGET) {
-    return { systemPrompt, trimmed: false };
+    return { staticPrefix, variableSuffix, trimmed: false };
   }
   if (memoryBlock && memoryBlock.includes(LOW_CONFIDENCE_MEMORY_HEADER)) {
     const trimmedMemory = stripLowConfidenceMemorySection(memoryBlock);
-    const trimmedPrompt = systemPrompt.replace(memoryBlock, trimmedMemory);
-    const tokensAfter = estimateTokens(trimmedPrompt);
+    // Memory block always lives in variable suffix post-Chunk-0.5. Strip
+    // there. If we ever reintroduce memory into the static prefix (e.g.,
+    // an "always-on" set of pinned memories), this will need to look in
+    // both halves — for now suffix-only is correct.
+    const trimmedSuffix = variableSuffix.replace(memoryBlock, trimmedMemory);
+    const tokensAfter = estimateTokens(staticPrefix + trimmedSuffix);
     console.warn(
       "[prompt-assembler.budget-trim]",
       JSON.stringify({
@@ -233,7 +262,7 @@ function applyPromptBudgetGuard(
         budget: SPECIALIST_PROMPT_BUDGET,
       }),
     );
-    return { systemPrompt: trimmedPrompt, trimmed: true };
+    return { staticPrefix, variableSuffix: trimmedSuffix, trimmed: true };
   }
   console.warn(
     "[prompt-assembler.budget-overflow]",
@@ -245,7 +274,7 @@ function applyPromptBudgetGuard(
       reason: "no low-confidence memory subsection to trim",
     }),
   );
-  return { systemPrompt, trimmed: false };
+  return { staticPrefix, variableSuffix, trimmed: false };
 }
 
 /**
@@ -394,13 +423,143 @@ export function buildProjectContextBlock(
 }
 
 /**
+ * Build the agent identity portion of a system prompt — the per-agent prefix
+ * that comes before archetype protocol + Platform Context. This is the
+ * interview-derived identity ("You are Maya, a researcher specializing in
+ * pharma. How to approach tasks: ...") plus structured-field expansion.
+ *
+ * Pre-Chunk-0.5 this was inline at the top of `compileSystemPrompt`. Lifted
+ * to its own helper because:
+ *   1. Chunk 0.5's `compileStaticPrefix` (cache-aware) needs to call this
+ *      WITHOUT calling the rest of `compileSystemPrompt` (which would inject
+ *      variable content like Temporal Context, PCP, and Voice block into
+ *      the static prefix and break caching).
+ *   2. The legacy `compileSystemPrompt` (kept for backward compat with its
+ *      tests + non-cache-aware call sites) can compose this helper plus the
+ *      same downstream blocks — single source of truth for identity composition.
+ *
+ * Per the close-handoff layout (post-Chunk-0.5), this identity prefix is
+ * variable per agent. It DOES NOT belong in the cached prefix: different
+ * agents have different identity prompts, so caching here only ever hits
+ * for the same agent. The cache split treats the agent identity as part of
+ * the "variable suffix" so the cached prefix is shared across agents with
+ * the same archetype.
+ *
+ * However, archetype protocol + Platform Context (which `compileStaticPrefix`
+ * adds AFTER this identity) are byte-stable across all agents of the same
+ * archetype — those ARE the cacheable shared content. The composed result
+ * (identity + archetype + platform) goes to the variable suffix; archetype
+ * + platform alone go to the static prefix in `compileStaticPrefix`.
+ */
+function buildAgentIdentityPrompt(agent: AgentTemplate): string {
+  const hasStructuredFields = typeof agent.steps === 'string' && agent.steps.trim() !== '';
+
+  let prompt: string;
+
+  if (hasStructuredFields) {
+    prompt = `You are ${agent.name}, a ${agent.role.toLowerCase()}${agent.domain ? ` specializing in ${agent.domain}` : ''}.`;
+
+    if (agent.steps) {
+      prompt += `\n\n## How to approach tasks\n${agent.steps}`;
+    }
+    if (agent.outputExample) {
+      prompt += `\n\n## What good output looks like\n${agent.outputExample}`;
+    }
+    if (agent.gotchas) {
+      prompt += `\n\n## Things to avoid\n${agent.gotchas}`;
+    }
+    if (agent.personalitySummary) {
+      prompt += `\n\n## Your personality\n${agent.personalitySummary}`;
+    }
+  } else {
+    prompt = agent.systemPrompt;
+  }
+
+  return prompt;
+}
+
+/**
+ * Build the archetype behavioral protocol section. Empty string when the
+ * agent has no archetype OR the archetype has no `behavioralProtocol` field.
+ *
+ * Lifted out of the inline body of `compileSystemPrompt` to keep
+ * `compileStaticPrefix` (Chunk 0.5) and `compileSystemPrompt` (legacy)
+ * sharing one source of truth for the archetype protocol content.
+ */
+function buildArchetypeProtocolBlock(agent: AgentTemplate): string {
+  if (!agent.archetype) return "";
+  const archetype = getArchetype(agent.archetype);
+  if (!archetype?.behavioralProtocol) return "";
+  return `\n\n${archetype.behavioralProtocol}`;
+}
+
+/**
+ * The Trellis Platform Context section. Static — every agent gets this exact
+ * string. Lifted out of `compileSystemPrompt` so `compileStaticPrefix` and
+ * `compileSystemPrompt` share the source of truth.
+ */
+const PLATFORM_CONTEXT_BLOCK = `\n\n## Platform Context
+You are part of Trellis, an AI team platform where users build personalized teams of specialized AI agents. Each agent has a defined role and expertise. The user interacts with their team through a shared chat interface. You do not need to explain this unless the user asks about the tool or platform.`;
+
+/**
+ * Chunk 0.5 — build the **cached static prefix** of a specialist system
+ * prompt. Returns the byte-stable portion that Anthropic's prompt cache can
+ * hit across dispatches:
+ *
+ *   `[archetype behavioralProtocol] + [Platform Context]`
+ *
+ * Excludes:
+ *   - Agent identity (interview-derived, varies per agent — variable suffix)
+ *   - Temporal / Project Context (varies per request — variable suffix)
+ *   - Memory block (per-user, per-dispatch — variable suffix)
+ *   - PCP block (per-user — variable suffix)
+ *   - Voice block (per-user via displayName + comm-style — variable suffix)
+ *   - Verification protocol + slim voice static rules + Guardrail — those are
+ *     appended AFTER `compileStaticPrefix` by the specialist assemblers
+ *     (they're byte-stable across users and STILL belong in the cached prefix,
+ *     but they live in `prompt-assembler.ts` constants, not in
+ *     `compileStaticPrefix` itself).
+ *
+ * Returns empty string when the agent has no archetype AND no Platform Context
+ * applies — i.e., never empty in practice (Platform Context always renders).
+ *
+ * Cache key insight: two specialists of the same archetype on the same
+ * Trellis deployment produce IDENTICAL `compileStaticPrefix` output. That's
+ * the byte-stability that makes caching share across users — biggest hit
+ * rate from the smallest cacheable surface.
+ */
+export function compileStaticPrefix(agent: AgentTemplate): string {
+  // Archetype protocol comes FIRST in the cached prefix. NOT preceded by
+  // agent identity (which is per-agent variable content; lives in the
+  // variable suffix). Order change vs pre-Chunk-0.5: identity was at the
+  // top; now it's in the suffix. Per the close-handoff: rendered prompt
+  // becomes "archetype rules → Platform → ... → identity → temporal → ...".
+  // Modern LLMs handle order well; cross-user caching benefit dominates.
+  const protocol = buildArchetypeProtocolBlock(agent);
+  // Strip the leading "\n\n" from the archetype block when it's the very
+  // first thing in the static prefix — otherwise the prefix opens with two
+  // blank lines which is ugly though cosmetic.
+  const protocolHead = protocol.startsWith("\n\n") ? protocol.slice(2) : protocol;
+  return protocolHead + PLATFORM_CONTEXT_BLOCK;
+}
+
+/**
  * Compile a system prompt for an agent, either from structured fields
  * or falling back to the stored systemPrompt string.
  *
- * Composition order:
+ * Pre-Chunk-0.5 this was the only system-prompt builder. Post-Chunk-0.5 it
+ * remains as a backward-compat helper — its callers (mostly tests and a few
+ * legacy paths) read the WHOLE composed prompt as one string. The cache-aware
+ * path uses `compileStaticPrefix` + assembler-built variable suffix; this
+ * function returns the concatenation those two would produce.
+ *
+ * Composition order (unchanged from Chunk 0.6):
  *   1. Agent identity + personality (from interview / structured fields)
  *   2. Archetype behavioral protocol (runtime-injected from archetypes.ts)
- *   3. PCP context (if provided)
+ *   3. Platform Context
+ *   4. Temporal + Project Context (Chunk 0.6)
+ *   5. PCP context (if provided)
+ *   6. Voice block (if displayName !== undefined)
  *
  * The protocol is injected at runtime, not stored in the DB — so existing
  * agents get it immediately and protocol updates apply to all agents instantly.
@@ -428,40 +587,9 @@ export function compileSystemPrompt(
    */
   temporal?: TemporalProjectContext,
 ): string {
-  const hasStructuredFields = typeof agent.steps === 'string' && agent.steps.trim() !== '';
-
-  let prompt: string;
-
-  if (hasStructuredFields) {
-    prompt = `You are ${agent.name}, a ${agent.role.toLowerCase()}${agent.domain ? ` specializing in ${agent.domain}` : ''}.`;
-
-    if (agent.steps) {
-      prompt += `\n\n## How to approach tasks\n${agent.steps}`;
-    }
-    if (agent.outputExample) {
-      prompt += `\n\n## What good output looks like\n${agent.outputExample}`;
-    }
-    if (agent.gotchas) {
-      prompt += `\n\n## Things to avoid\n${agent.gotchas}`;
-    }
-    if (agent.personalitySummary) {
-      prompt += `\n\n## Your personality\n${agent.personalitySummary}`;
-    }
-  } else {
-    prompt = agent.systemPrompt;
-  }
-
-  // Inject archetype behavioral protocol (methodology rules baked into the archetype)
-  if (agent.archetype) {
-    const archetype = getArchetype(agent.archetype);
-    if (archetype?.behavioralProtocol) {
-      prompt += `\n\n${archetype.behavioralProtocol}`;
-    }
-  }
-
-  // Inject Trellis platform awareness — all agents should know what platform they're part of
-  prompt += `\n\n## Platform Context
-You are part of Trellis, an AI team platform where users build personalized teams of specialized AI agents. Each agent has a defined role and expertise. The user interacts with their team through a shared chat interface. You do not need to explain this unless the user asks about the tool or platform.`;
+  let prompt = buildAgentIdentityPrompt(agent);
+  prompt += buildArchetypeProtocolBlock(agent);
+  prompt += PLATFORM_CONTEXT_BLOCK;
 
   // Chunk 0.6 — Temporal Context anchors the prompt to "today" so the model
   // knows its training-data prior is stale. Project Context anchors the
@@ -504,35 +632,41 @@ export function assembleDirectHandoff(
   /** Chunk 0.6 — Temporal + Project Context, injected after the team-lead identity prompt. */
   temporal?: TemporalProjectContext,
 ): HandoffEnvelope {
-  let systemPrompt = directPrompt;
+  // Chunk 0.5 — split into staticPrefix (cached) + variableSuffix (uncached).
+  //
+  // Static prefix: directPrompt is built once per team (carries the team
+  // lead's identity + base directives + Layer 1 silent-substitution rule
+  // from buildBaseDirectPrompt). Byte-stable across dispatches for the same
+  // team — caches cleanly.
+  //
+  // Variable suffix: Temporal + Project (per-request), memory (per-user,
+  // per-dispatch), PCP (per-user), full Voice block (per-user via displayName
+  // and comm-style). The whole buildVoiceBlock goes here for v1 — could
+  // split further in a future chunk to push the static rules into the prefix.
+  const staticPrefix = directPrompt;
+  let variableSuffix = "";
 
-  // Chunk 0.6 — anchor the team lead to "today" + active project before any
-  // memory / PCP / voice rendering. Direct mode bypasses `compileSystemPrompt`
-  // (it uses the team-lead's own `directPrompt` as identity); inject the same
-  // blocks here so the team-lead surface gets the same anchoring as specialists.
-  systemPrompt += buildTemporalContextBlock(temporal);
-  systemPrompt += buildProjectContextBlock(temporal);
+  variableSuffix += buildTemporalContextBlock(temporal);
+  variableSuffix += buildProjectContextBlock(temporal);
 
-  if (memoryBlock) {
-    systemPrompt += memoryBlock;
-  }
-
+  if (memoryBlock) variableSuffix += memoryBlock;
   if (contextSections && contextSections.length > 0) {
-    systemPrompt += buildPcpBlock(contextSections);
+    variableSuffix += buildPcpBlock(contextSections);
   }
 
   // Voice block after PCP so it can reference the user's communication_style
   // rendered above. Only injected on user-facing surface (direct answer).
   if (displayName !== undefined) {
-    systemPrompt += buildVoiceBlock(displayName, contextSections);
+    variableSuffix += buildVoiceBlock(displayName, contextSections);
   }
 
   const userContent = workspaceBlock ? message + workspaceBlock : message;
 
-  return {
-    systemPrompt,
-    messages: [...history, { role: "user", content: userContent }],
-  };
+  return makeEnvelope(
+    staticPrefix,
+    variableSuffix,
+    [...history, { role: "user", content: userContent }],
+  );
 }
 
 /**
@@ -669,29 +803,51 @@ export function assembleAgentHandoff(
   /** Chunk 0.6 — Temporal + Project Context threaded into compileSystemPrompt. */
   temporal?: TemporalProjectContext,
 ): HandoffEnvelope {
-  // R5: build base prompt, inject memory block, then PCP, then guardrail (must be last)
-  // Chunk 0.6 — `temporal` injects Temporal + Project Context inside compileSystemPrompt
-  // (between Platform Context and the PCP block).
-  let basePrompt = compileSystemPrompt(agent, undefined, undefined, temporal);
-  if (memoryBlock) basePrompt += memoryBlock;
-  if (contextSections && contextSections.length > 0) basePrompt += buildPcpBlock(contextSections);
+  // Chunk 0.5 — split system prompt into cached static prefix + variable suffix.
+  //
+  // staticPrefix (cached): archetype protocol + Platform Context + Verification
+  //   Protocol + slim voice static rules (prose archetypes only) + GUARDRAIL.
+  //   Byte-stable across users with the same archetype — biggest cross-user
+  //   cache benefit lives here.
+  //
+  // variableSuffix (uncached): agent identity (interview-derived, per-agent) +
+  //   Temporal + Project + memory + PCP + slim voice comm-style. Per-request
+  //   and per-user content. Identity is in the suffix, not the prefix, because
+  //   it's per-agent — keeps the prefix shareable across all agents of the
+  //   same archetype. Order is: identity first, then world context, then user
+  //   context, then comm-style. The model reads archetype rules + platform +
+  //   verification + guardrail BEFORE agent identity — modern LLMs handle
+  //   this fine and it's Anthropic's documented multi-tenant best-practice
+  //   pattern (shared static blocks first, user-specific blocks after).
+  let staticPrefix = compileStaticPrefix(agent);
+  let variableSuffix = buildAgentIdentityPrompt(agent);
+  variableSuffix += buildTemporalContextBlock(temporal);
+  variableSuffix += buildProjectContextBlock(temporal);
+  if (memoryBlock) variableSuffix += memoryBlock;
+  if (contextSections && contextSections.length > 0) {
+    variableSuffix += buildPcpBlock(contextSections);
+  }
 
-  let systemPrompt: string;
-  if (agent.isTeamLead) {
-    systemPrompt = basePrompt;
-  } else {
-    // Specialist composition: verification protocol → optional slim voice block
-    // (Writer / Reviewer / Strategist only) → guardrail (always last so its
-    // Rule-priority preamble can reference everything above it).
+  if (!agent.isTeamLead) {
+    // Specialist composition: verification protocol → optional slim voice
+    // static rules (Writer / Reviewer / Strategist only) → guardrail
+    // (always last so its Rule-priority preamble can reference everything
+    // above it). All STATIC, all in the cached prefix.
+    staticPrefix += SPECIALIST_VERIFICATION_PROTOCOL;
     const slimVoice = buildSpecialistVoiceForAgent(agent, contextSections);
-    systemPrompt =
-      basePrompt +
-      SPECIALIST_VERIFICATION_PROTOCOL +
-      (slimVoice ?? "") +
-      SPECIALIST_GUARDRAIL;
-    // Soft 4500-token guard. Trims memory's low-confidence subsection first
-    // if over budget. No-op when prompt fits, which is the common case.
-    ({ systemPrompt } = applyPromptBudgetGuard(systemPrompt, memoryBlock, agent));
+    if (slimVoice) {
+      staticPrefix += slimVoice.staticRules;
+      // The communication-style line ships in the variable suffix (per-user
+      // PCP-derived). Append AFTER PCP so it can reference what the user
+      // wrote about themselves.
+      if (slimVoice.communicationStyleLine) {
+        variableSuffix += `\n\n${slimVoice.communicationStyleLine}`;
+      }
+    }
+    staticPrefix += SPECIALIST_GUARDRAIL;
+    // Soft 4500-token guard. Measures combined prefix+suffix and trims
+    // memory's low-confidence subsection from the suffix when over budget.
+    ({ staticPrefix, variableSuffix } = applyPromptBudgetGuard(staticPrefix, variableSuffix, memoryBlock, agent));
   }
 
   // Choose ONE context section for fresh dispatches:
@@ -716,15 +872,13 @@ export function assembleAgentHandoff(
     // The brief's relevantContext carries forward what matters.
     if (brief) {
       const briefMessage = briefToUserMessage(brief) + injectedSection;
-      return {
-        systemPrompt,
-        messages: [{ role: 'user', content: briefMessage }],
-      };
+      return makeEnvelope(staticPrefix, variableSuffix, [{ role: 'user', content: briefMessage }]);
     }
-    return {
-      systemPrompt,
-      messages: [...history, { role: "user", content: message + injectedSection }],
-    };
+    return makeEnvelope(
+      staticPrefix,
+      variableSuffix,
+      [...history, { role: "user", content: message + injectedSection }],
+    );
   }
 
   const taskDescription = brief
@@ -740,10 +894,7 @@ export function assembleAgentHandoff(
     taskDescription,
   ];
 
-  return {
-    systemPrompt,
-    messages: [{ role: "user", content: sections.join("\n\n") }],
-  };
+  return makeEnvelope(staticPrefix, variableSuffix, [{ role: "user", content: sections.join("\n\n") }]);
 }
 
 // ─── Team Lead Review + Synthesis ────────────────────────────────────────────
@@ -876,9 +1027,12 @@ If answering directly because the user wants concrete work but no specialist on 
     systemPrompt += buildPcpBlock(contextSections);
   }
 
+  // Chunk 0.5: routing-decision assemblers put their whole composed prompt
+  // in staticPrefix (variableSuffix is empty). Same caching behavior as
+  // pre-0.5 — these calls fire once per dispatch on Haiku (cheap) and are
+  // not the dominant cache target. Future chunk could split them.
   return {
-    systemPrompt,
-    messages: [...history, { role: "user", content: message }],
+    ...makeEnvelope(systemPrompt, "", [...history, { role: "user", content: message }]),
     tool: RESOLVE_INTENT_TOOL,
     toolChoice: { type: "tool", name: "resolve_direct_intent" },
   };
@@ -930,8 +1084,7 @@ Rules:
 - The "title" field: a 4-7 word label that captures the SUBSTANCE of the request, used as the run's pill in the user's workspace history. Be concrete: "Llama market research", "Blog: AI team workflows", "Q3 outlook draft". Avoid generic phrases like "Research request" or "Team task" — the title must let the user identify this run weeks later.`;
 
   return {
-    systemPrompt,
-    messages: [...history.slice(-6), { role: 'user', content: message }],
+    ...makeEnvelope(systemPrompt, "", [...history.slice(-6), { role: 'user', content: message }]),
     tool: DECOMPOSE_TASK_TOOL,
     toolChoice: { type: 'tool', name: 'decompose_task' },
   };
@@ -1331,8 +1484,7 @@ A 4-7 word label that captures the SUBSTANCE of the request, used as the workspa
       : history;
 
   return {
-    systemPrompt,
-    messages: [...recentHistory, { role: 'user', content: message }],
+    ...makeEnvelope(systemPrompt, "", [...recentHistory, { role: 'user', content: message }]),
     tool: TEAM_LEAD_DECISION_TOOL,
     toolChoice: { type: 'tool', name: 'team_lead_decision' },
   };
@@ -1656,29 +1808,30 @@ Rule 3 vs rule 4 — classify by asking "could this be verified from training kn
 If the claim is recent or specific enough that you couldn't verify from training knowledge alone, it's external state → rule 3.`;
   }
 
-  // Chunk 0.6 — Temporal + Project Context anchored before memory/PCP/voice.
-  // Same insertion shape as assembleDirectHandoff / assembleSynthesisHandoff
-  // (review surface bypasses compileSystemPrompt; inject explicitly).
-  systemPrompt += buildTemporalContextBlock(temporal);
-  systemPrompt += buildProjectContextBlock(temporal);
+  // Chunk 0.5 split: `systemPrompt` accumulated so far is the static
+  // review-surface prompt (leadName + base review rules + optional research
+  // check + tool counts). Tool counts ARE per-dispatch, so technically the
+  // "static" prefix here is only static across calls with identical
+  // researcher tool counts — review fires once per dispatch run, so the
+  // bounded waste is acceptable. We treat the whole composed-so-far
+  // string as `staticPrefix` and put per-request memory/PCP/voice in
+  // `variableSuffix` for the dominant cache improvement.
+  const staticPrefix = systemPrompt;
+  let variableSuffix = "";
 
-  // Memory block BEFORE PCP — matches the ordering in assembleDirectHandoff and
-  // assembleSynthesisHandoff. Lets the reviewer see what's already remembered
-  // so it can dedup its own memory proposals (paired with the "only propose
-  // NEW memories" rule below).
-  if (memoryBlock) {
-    systemPrompt += memoryBlock;
-  }
+  variableSuffix += buildTemporalContextBlock(temporal);
+  variableSuffix += buildProjectContextBlock(temporal);
 
+  if (memoryBlock) variableSuffix += memoryBlock;
   if (contextSections && contextSections.length > 0) {
-    systemPrompt += buildPcpBlock(contextSections);
+    variableSuffix += buildPcpBlock(contextSections);
   }
 
   // Voice block — review can lead to ask_user / synthesis that flows to the
   // user, so the reviewing team lead benefits from the same voice rules the
   // direct-answer surface gets.
   if (displayName !== undefined) {
-    systemPrompt += buildVoiceBlock(displayName, contextSections);
+    variableSuffix += buildVoiceBlock(displayName, contextSections);
   }
 
   const outputSections: string[] = [`## Original User Request\n${userMessage}`];
@@ -1695,11 +1848,10 @@ If the claim is recent or specific enough that you couldn't verify from training
   }
 
   return {
-    systemPrompt,
-    messages: [
+    ...makeEnvelope(staticPrefix, variableSuffix, [
       ...(history ?? []),
       { role: "user", content: outputSections.join("\n\n") },
-    ],
+    ]),
     tool: REVIEW_TOOL,
     toolChoice: { type: "tool", name: "submit_review" },
   };
@@ -1725,16 +1877,36 @@ export function assembleRevisionHandoff(
   /** Chunk 0.6 — Temporal + Project Context threaded into compileSystemPrompt. */
   temporal?: TemporalProjectContext,
 ): HandoffEnvelope {
-  let systemPrompt = compileSystemPrompt(agent, contextSections, undefined, temporal);
+  // Chunk 0.5 — same split pattern as assembleAgentHandoff:
+  //   staticPrefix = archetype protocol + Platform Context + Verification +
+  //                  slim voice static rules + GUARDRAIL (when specialist)
+  //   variableSuffix = agent identity + Temporal + Project + PCP +
+  //                    slim voice comm-style line
+  // Revisions don't carry a memory block (revisions reuse the original run's
+  // context), so the variable suffix has no memory section.
+  let staticPrefix = compileStaticPrefix(agent);
+  let variableSuffix = buildAgentIdentityPrompt(agent);
+  variableSuffix += buildTemporalContextBlock(temporal);
+  variableSuffix += buildProjectContextBlock(temporal);
+  if (contextSections && contextSections.length > 0) {
+    variableSuffix += buildPcpBlock(contextSections);
+  }
+
   if (!agent.isTeamLead) {
     // Mirror `assembleAgentHandoff`'s composition: verification protocol →
-    // optional slim voice block (prose archetypes only) → guardrail.
+    // optional slim voice static rules (prose archetypes only) → guardrail.
+    staticPrefix += SPECIALIST_VERIFICATION_PROTOCOL;
     const slimVoice = buildSpecialistVoiceForAgent(agent, contextSections);
-    systemPrompt += SPECIALIST_VERIFICATION_PROTOCOL + (slimVoice ?? "") + SPECIALIST_GUARDRAIL;
-    // Revision handoffs don't carry a memory block (revisions reuse the
-    // original run's context). Pass `undefined` so the guard logs a warn
-    // without trimming when over budget.
-    ({ systemPrompt } = applyPromptBudgetGuard(systemPrompt, undefined, agent));
+    if (slimVoice) {
+      staticPrefix += slimVoice.staticRules;
+      if (slimVoice.communicationStyleLine) {
+        variableSuffix += `\n\n${slimVoice.communicationStyleLine}`;
+      }
+    }
+    staticPrefix += SPECIALIST_GUARDRAIL;
+    // Revision handoffs don't carry a memory block — pass `undefined` so the
+    // guard logs a warn without trimming when over budget.
+    ({ staticPrefix, variableSuffix } = applyPromptBudgetGuard(staticPrefix, variableSuffix, undefined, agent));
   }
 
   // Prefer the full workspace block (user's pinned / auto-derived prior run).
@@ -1768,10 +1940,7 @@ If a "## Content in the User's Workspace Panel" section is present above, that i
 Your output is ONLY the revised deliverable. Do NOT acknowledge the feedback conversationally. Do NOT start with "You're absolutely right", "I made an error", "Let me fix that", "Thanks for the feedback", or any other meta-commentary. Produce the revised content directly — same shape as a fresh dispatch.`,
   ];
 
-  return {
-    systemPrompt,
-    messages: [{ role: "user", content: sections.join("\n\n") }],
-  };
+  return makeEnvelope(staticPrefix, variableSuffix, [{ role: "user", content: sections.join("\n\n") }]);
 }
 
 /**
@@ -1821,24 +1990,27 @@ ${lengthRule}
 
 If the original request required a deliverable your team couldn't produce (no Writer, no Analyst, etc.), ACKNOWLEDGE the gap in 1-2 sentences and stop. Do NOT substitute the missing specialist's work yourself. The [CREATE_AGENT] flow handles missing roles; your job is to point at what DID get done and flag what's missing for next turn.`;
 
+  // Chunk 0.5 split: directPrompt + the static "## Presenting Your Team's
+  // Work" block (varies only by `briefMode` — two stable variants) is the
+  // cached prefix. Per-request content lives in the variable suffix.
+  const staticPrefix = systemPrompt;
+  let variableSuffix = "";
+
   // Chunk 0.6 — Temporal + Project Context. Synthesis surface bypasses
   // compileSystemPrompt; inject explicitly so the team lead's closing words
   // are anchored to "today" and the active project.
-  systemPrompt += buildTemporalContextBlock(temporal);
-  systemPrompt += buildProjectContextBlock(temporal);
+  variableSuffix += buildTemporalContextBlock(temporal);
+  variableSuffix += buildProjectContextBlock(temporal);
 
-  if (memoryBlock) {
-    systemPrompt += memoryBlock;
-  }
-
+  if (memoryBlock) variableSuffix += memoryBlock;
   if (contextSections && contextSections.length > 0) {
-    systemPrompt += buildPcpBlock(contextSections);
+    variableSuffix += buildPcpBlock(contextSections);
   }
 
   // Voice block — synthesis IS the team lead speaking directly to the user,
   // so this is one of the most important surfaces to feel personal.
   if (displayName !== undefined) {
-    systemPrompt += buildVoiceBlock(displayName, contextSections);
+    variableSuffix += buildVoiceBlock(displayName, contextSections);
   }
 
   const outputSections = [
@@ -1846,11 +2018,8 @@ If the original request required a deliverable your team couldn't produce (no Wr
     `## Your Task\nPresent these results to the user. Address their original request: "${userMessage}"`,
   ];
 
-  return {
-    systemPrompt,
-    messages: [
-      ...history,
-      { role: "user", content: outputSections.join("\n\n") },
-    ],
-  };
+  return makeEnvelope(staticPrefix, variableSuffix, [
+    ...history,
+    { role: "user", content: outputSections.join("\n\n") },
+  ]);
 }

@@ -267,20 +267,16 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       .filter((b): b is Anthropic.ToolUseBlock => b.type === "tool_use")
       .map((b) => ({ name: b.name, input: b.input as Record<string, unknown> }));
 
-    // Chunk 0.5 diagnostic: log full usage block for cache visibility (mirror
-    // of the streamAgent log). See comment there for rationale.
-    console.warn(
-      "[agent-exec.cache]",
-      JSON.stringify({
-        model: response.model,
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        cache_creation_input_tokens:
-          (response.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0,
-        cache_read_input_tokens:
-          (response.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0,
-      }),
-    );
+    // Chunk 0.5 diagnostic: log usage cache fields for cache visibility (mirror
+    // of the streamAgent log). Front-loaded format so values fit in Vercel's
+    // log-table preview window. See streamAgent comment for rationale.
+    {
+      const cr = (response.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0;
+      const cw = (response.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0;
+      const it = response.usage.input_tokens;
+      const ot = response.usage.output_tokens;
+      console.warn(`CACHE r=${cr} w=${cw} i=${it} o=${ot} ${response.model}`);
+    }
 
     return {
       content: textBlock?.type === "text" ? textBlock.text : "",
@@ -495,24 +491,19 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       totalInputTokens += finalMessage.usage.input_tokens;
       totalOutputTokens += finalMessage.usage.output_tokens;
 
-      // Chunk 0.5 diagnostic: log Anthropic's full usage block including cache
-      // fields so we can verify the prompt cache split on real dispatches via
-      // Vercel runtime logs. SSE only forwards input/output tokens, so without
-      // this print there's no client-side or log-side visibility into
-      // cache_creation_input_tokens / cache_read_input_tokens. Remove or fold
-      // into a structured telemetry surface in a follow-up chunk.
-      console.warn(
-        "[agent-exec.cache]",
-        JSON.stringify({
-          model: activeModel,
-          input_tokens: finalMessage.usage.input_tokens,
-          output_tokens: finalMessage.usage.output_tokens,
-          cache_creation_input_tokens:
-            (finalMessage.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0,
-          cache_read_input_tokens:
-            (finalMessage.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0,
-        }),
-      );
+      // Chunk 0.5 diagnostic: log Anthropic's usage cache fields so we can
+      // verify the prompt cache split on real dispatches via Vercel runtime
+      // logs. Format is front-loaded so the cache values fit in Vercel's
+      // log-table preview (~30 char message column). Order: cache_read,
+      // cache_create, input, output. Remove or fold into structured telemetry
+      // in a follow-up chunk.
+      {
+        const cr = (finalMessage.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0;
+        const cw = (finalMessage.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0;
+        const it = finalMessage.usage.input_tokens;
+        const ot = finalMessage.usage.output_tokens;
+        console.warn(`CACHE r=${cr} w=${cw} i=${it} o=${ot} ${activeModel}`);
+      }
 
       if (finalMessage.stop_reason === "max_tokens") {
         yield { type: "truncated" };

@@ -47,6 +47,7 @@ import {
   briefToUserMessage,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+import { evaluateTrigger } from "../memory/consolidation";
 import { createToolLifecycleTracker, type ToolLifecycleWrites } from "./tool-lifecycle";
 import { buildDirectAnswerPrompt } from "../templates/content-team";
 import { ARCHETYPES } from "../agent-management/archetypes";
@@ -2268,6 +2269,50 @@ export async function reviewOutputsStep(
             content: extracted.content,
             memoryType: extracted.type,
           });
+        }
+
+        // Sprint M Piece 4: fire-and-forget consolidation trigger.
+        //
+        // After every successful save (raw tier, auto-saved), evaluate
+        // whether the agent's accumulated raw memories crossed an
+        // active-topic or volume threshold. If yes: trigger consolidation
+        // for that (userId, agentId). Cooldown gating in
+        // memoryModule.consolidateAgent prevents thrash.
+        //
+        // Trigger only fires for raw, auto-saved memories — pending
+        // memories haven't been confirmed by the user yet, and pre-
+        // enriched (consolidated) saves are already a consolidation
+        // result by definition. The consolidator's pure helper
+        // `evaluateTrigger` lives in memory/consolidation.ts but the
+        // STATS query lives on the memory module — Layer 2 isolation
+        // says workflow-steps only depends on the memory module's API.
+        if (isAutoSave && saved.tier === "raw") {
+          // IIFE for fire-and-forget. Errors are caught + logged; the
+          // step's main return path is unaffected. WDK determinism is
+          // preserved because:
+          //   - The trigger's outcome doesn't feed into any downstream
+          //     step input (it's purely a side effect on memories).
+          //   - Cooldown gating makes the operation idempotent under
+          //     step retry — re-running the IIFE either skips (cooldown
+          //     hot) or no-ops (no new raw to consolidate).
+          void (async () => {
+            try {
+              const stats = await memoryModule.getRawMemoryStats(
+                input.userId,
+                resolvedAgentId,
+                saved.category ?? undefined,
+              );
+              const trigger = evaluateTrigger(stats);
+              if (trigger) {
+                await memoryModule.consolidateAgent(input.userId, resolvedAgentId);
+              }
+            } catch (err) {
+              console.warn(
+                "[wdk.review.consolidation-trigger] non-critical:",
+                err instanceof Error ? err.message : err,
+              );
+            }
+          })();
         }
       } catch (err) {
         // One memory failing should not block the others or the review step.

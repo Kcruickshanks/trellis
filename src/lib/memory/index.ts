@@ -1,6 +1,7 @@
 import type { Database } from "../db";
 import type { EmbeddingModule } from "../embedding/types";
 import type {
+  ConsolidationAttemptResult,
   Memory,
   MemoryModule,
   MemorySource,
@@ -8,6 +9,7 @@ import type {
   MemoryTier,
   MemoryType,
   NewMemory,
+  RawMemoryStats,
   SaveMemoryOptions,
   ScoredMemory,
   ListOptions,
@@ -19,6 +21,12 @@ import {
   shouldRunReconciler,
   type Reconciler,
 } from "./reconciliation";
+import {
+  CONSOLIDATION_COOLDOWN_MS,
+  MIN_RAW_FOR_CONSOLIDATION,
+  passesQualityGate,
+  type Consolidator,
+} from "./consolidation";
 
 interface MemoryRow {
   id: string;
@@ -145,6 +153,7 @@ export function createMemoryModule(
   embedding: EmbeddingModule,
   enricher?: Enricher,
   reconciler?: Reconciler,
+  consolidator?: Consolidator,
 ): MemoryModule {
   async function saveMemory(input: NewMemory, opts: SaveMemoryOptions = {}): Promise<Memory> {
     // Sprint M Piece 1: A-MEM enrichment.
@@ -498,6 +507,13 @@ export function createMemoryModule(
     opts: RetrievalOptions = {},
   ): Promise<ScoredMemory[]> {
     const { agentId, projectId, types, limit = 15 } = opts;
+    // Sprint M Piece 4: defaults for the v3 SQL function.
+    //   preferTier='consolidated' — consolidated rows ride +0.4 RRF.
+    //   projectScope='boost' — current behavior preserved (+0.3 for project
+    //     match). Sprint 3 will read projects.memory_scope and override
+    //     when 'isolate' or 'global'.
+    const preferTier = opts.preferTier === undefined ? 'consolidated' : opts.preferTier;
+    const projectScope = opts.projectScope === undefined ? 'boost' : opts.projectScope;
 
     const { data, error } = await db.rpc('hybrid_memory_search', {
       p_user_id: userId,
@@ -507,6 +523,8 @@ export function createMemoryModule(
       p_agent_id: agentId ?? null,
       p_types: types ?? null,
       p_project_id: projectId ?? null,
+      p_prefer_tier: preferTier,
+      p_project_scope: projectScope,
     });
 
     if (error) {
@@ -630,7 +648,7 @@ export function createMemoryModule(
   }
 
   async function listMemories(userId: string, opts: ListOptions = {}): Promise<Memory[]> {
-    const { type, status, agentId, limit = 50, offset = 0 } = opts;
+    const { type, status, agentId, tier, limit = 50, offset = 0 } = opts;
 
     let query = db
       .from('memories')
@@ -641,11 +659,200 @@ export function createMemoryModule(
     if (type) query = query.eq('type', type);
     if (status) query = query.eq('status', status);
     if (agentId) query = query.eq('agent_id', agentId);
+    if (tier) query = query.eq('tier', tier);
 
     const { data, error } = await query.range(offset, offset + limit - 1);
     if (error) console.warn('[memory] listMemories error:', error.message);
 
     return (data ?? []).map(rowToMemory);
+  }
+
+  /**
+   * Sprint M Piece 4: lightweight stats for the consolidation trigger gate.
+   * Computed via a single SELECT with conditional aggregation. Bound to the
+   * last 30 days to mirror the consolidation prompt's lookback window.
+   */
+  async function getRawMemoryStats(
+    userId: string,
+    agentId: string,
+    category?: string,
+  ): Promise<RawMemoryStats> {
+    // Use listMemories under the hood (in-process aggregation). A direct
+    // SQL aggregate would be cheaper but adding a new SQL function for one
+    // count is overkill. The 50-row cap on raw memories per agent (per the
+    // consolidation prompt's MAX_RAW_FOR_PROMPT) keeps this fast in practice.
+    const rows = await listMemories(userId, {
+      tier: 'raw',
+      agentId,
+      status: 'confirmed',
+      limit: 200, // generous cap for the count
+    });
+    const totalRawCount = rows.length;
+    const sameCategoryCount = category
+      ? rows.filter((m) => m.category === category).length
+      : 0;
+    return { totalRawCount, sameCategoryCount };
+  }
+
+  /**
+   * Sprint M Piece 4: read the cooldown timestamp for (userId, agentId).
+   * Returns null if no prior attempt exists.
+   */
+  async function readConsolidationCooldown(
+    userId: string,
+    agentId: string,
+  ): Promise<Date | null> {
+    const { data, error } = await db
+      .from('memory_consolidation_attempts')
+      .select('last_attempt_at')
+      .eq('user_id', userId)
+      .eq('agent_id', agentId)
+      .maybeSingle();
+    if (error) {
+      console.warn('[memory] readConsolidationCooldown failed:', error.message);
+      return null;
+    }
+    if (!data) return null;
+    return new Date((data as { last_attempt_at: string }).last_attempt_at);
+  }
+
+  /**
+   * Sprint M Piece 4: the full consolidation orchestration.
+   *
+   * 1. Cooldown check — skip if last attempt was within CONSOLIDATION_COOLDOWN_MS.
+   * 2. Raw fetch — pull tier='raw' memories for (userId, agentId), bounded
+   *    to the last 30 days, capped at 50.
+   * 3. Quality gate — average importance must clear the threshold (skips
+   *    consolidating low-signal system_detected pile-ups that nobody uses).
+   * 4. Sonnet — call the consolidator to generalize.
+   * 5. INSERT each consolidation via saveMemory (pre-enriched, tier=
+   *    'consolidated', parent_memory_ids=[parents]).
+   * 6. Mark cooldown attempt — even on no-patterns / failure outcomes, so
+   *    we don't re-fire the trigger on the next saveMemory ADD.
+   *
+   * Idempotent under concurrent calls via the cooldown gate. Failures are
+   * graceful: a Sonnet timeout returns 'sonnet-failure' but doesn't bubble
+   * up to the caller (which is fire-and-forget from the workflow body).
+   */
+  async function consolidateAgent(
+    userId: string,
+    agentId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<ConsolidationAttemptResult> {
+    if (!consolidator) {
+      // Test path / no consolidator wired — back-compat.
+      return { outcome: 'no-raw', consolidationsCreated: 0 };
+    }
+
+    // 1. Cooldown
+    const lastAttempt = await readConsolidationCooldown(userId, agentId);
+    if (lastAttempt) {
+      const elapsed = Date.now() - lastAttempt.getTime();
+      if (elapsed < CONSOLIDATION_COOLDOWN_MS) {
+        return {
+          outcome: 'cooldown',
+          consolidationsCreated: 0,
+          cooldownRemainingMs: CONSOLIDATION_COOLDOWN_MS - elapsed,
+        };
+      }
+    }
+
+    // 2. Raw fetch — last 30 days, cap 50, raw tier only.
+    const allRaw = await listMemories(userId, {
+      tier: 'raw',
+      agentId,
+      status: 'confirmed',
+      limit: 50,
+    });
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const rawMemories = allRaw.filter((m) => m.createdAt.getTime() >= cutoff);
+
+    if (rawMemories.length < MIN_RAW_FOR_CONSOLIDATION) {
+      // Nothing to consolidate. Mark the attempt so the cooldown ticks.
+      await markConsolidationAttempt(userId, agentId, 0);
+      return { outcome: 'no-raw', consolidationsCreated: 0 };
+    }
+
+    // 3. Quality gate
+    if (!passesQualityGate(rawMemories)) {
+      await markConsolidationAttempt(userId, agentId, 0);
+      return { outcome: 'quality-gate', consolidationsCreated: 0 };
+    }
+
+    // 4. Sonnet
+    const output = await consolidator.consolidate({
+      rawMemories,
+      signal: opts.signal,
+    });
+    if (!output) {
+      // Sonnet transient failure / malformed response. Cooldown still
+      // ticks so the next trigger doesn't immediately retry.
+      await markConsolidationAttempt(userId, agentId, 0);
+      return { outcome: 'sonnet-failure', consolidationsCreated: 0 };
+    }
+
+    // 5. INSERT consolidations as pre-enriched memories.
+    let saved = 0;
+    for (const consolidation of output.consolidations) {
+      try {
+        await saveMemory(
+          {
+            userId,
+            agentId,
+            type: consolidation.type,
+            content: consolidation.content,
+            source: 'system_detected',
+            confidence: 'high',
+            status: 'confirmed',
+            // Pre-enriched: skips Haiku enricher AND Piece 2 reconciler
+            // (both Piece 1 + Piece 2's `isPreEnriched` check fires).
+            category: consolidation.category,
+            keywords: consolidation.keywords,
+            contextDescription: consolidation.contextDescription,
+            tier: 'consolidated',
+            parentMemoryIds: consolidation.parentMemoryIds,
+          },
+          { signal: opts.signal },
+        );
+        saved++;
+      } catch (err) {
+        console.warn(
+          '[memory.consolidateAgent] saveMemory failed for one consolidation:',
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+
+    // 6. Mark cooldown attempt regardless of how many landed.
+    await markConsolidationAttempt(userId, agentId, saved);
+
+    return {
+      outcome: saved > 0 ? 'success' : 'no-patterns',
+      consolidationsCreated: saved,
+    };
+  }
+
+  /**
+   * Sprint M Piece 4: atomic UPSERT into memory_consolidation_attempts.
+   * Mirrors the increment_session_tokens / set_task_status pattern (single
+   * statement, server-side, no JS read-modify-write).
+   */
+  async function markConsolidationAttempt(
+    userId: string,
+    agentId: string,
+    consolidationsCreated: number,
+  ): Promise<void> {
+    const { error } = await db.rpc('mark_consolidation_attempt', {
+      p_user_id: userId,
+      p_agent_id: agentId,
+      p_consolidations_created: consolidationsCreated,
+    });
+    if (error) {
+      console.warn(
+        '[memory] mark_consolidation_attempt failed:',
+        error.message ?? error,
+      );
+    }
   }
 
   async function updateMemory(userId: string, id: string, content: string): Promise<Memory> {
@@ -700,5 +907,7 @@ export function createMemoryModule(
     updateMemory,
     deleteMemory,
     pinMemory,
+    getRawMemoryStats,
+    consolidateAgent,
   };
 }

@@ -7,6 +7,7 @@ import {
   createMockReconciler,
   makeMemoryRow,
 } from "./helpers";
+import type { Consolidator, ConsolidationOutput } from "../consolidation";
 
 describe("createMemoryModule", () => {
   describe("saveMemory", () => {
@@ -814,6 +815,237 @@ describe("createMemoryModule", () => {
       expect(saved.content).toBe("casual tone");
       // No audit row when reconciler decided null.
       expect(reconciler.auditCalls.length).toBe(0);
+    });
+  });
+
+  // ─── Sprint M Piece 4: consolidation integration ──────────────────────
+
+  describe("Piece 4: consolidateAgent", () => {
+    function makeMockConsolidator(
+      output: ConsolidationOutput | null,
+    ): Consolidator & { calls: number } {
+      let calls = 0;
+      return {
+        get calls() { return calls; },
+        model: "claude-sonnet-4-mock",
+        consolidate: async () => {
+          calls++;
+          return output;
+        },
+      };
+    }
+
+    it("returns 'cooldown' when last attempt is within 30 min", async () => {
+      const { db, setCooldown } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw" }),
+      ]);
+      // Set cooldown 5 minutes ago (within 30 min window)
+      setCooldown("user-1", "agent-1", new Date(Date.now() - 5 * 60 * 1000));
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("cooldown");
+      expect(result.consolidationsCreated).toBe(0);
+      expect(result.cooldownRemainingMs).toBeGreaterThan(0);
+      // Sonnet was NOT called.
+      expect(consolidator.calls).toBe(0);
+    });
+
+    it("returns 'no-raw' when fewer than 3 raw memories exist", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw" }),
+      ]);
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("no-raw");
+      expect(consolidator.calls).toBe(0);
+    });
+
+    it("returns 'quality-gate' when avg importance below threshold", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "system_detected" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "system_detected" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "system_detected" }),
+      ]);
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("quality-gate");
+      expect(consolidator.calls).toBe(0);
+    });
+
+    it("returns 'sonnet-failure' when consolidator returns null", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("sonnet-failure");
+      expect(consolidator.calls).toBe(1);
+    });
+
+    it("returns 'no-patterns' when consolidator returns empty consolidations array", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator({
+        consolidations: [],
+        inputTokens: 100,
+        outputTokens: 20,
+      });
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("no-patterns");
+      expect(result.consolidationsCreated).toBe(0);
+    });
+
+    it("returns 'success' + INSERTs consolidated memories (pre-enriched, tier=consolidated)", async () => {
+      const { db, memories } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator({
+        consolidations: [
+          {
+            content: "Casey writes casual",
+            type: "lesson",
+            parentMemoryIds: ["r1", "r2", "r3"],
+            keywords: ["tone", "casual", "voice"],
+            category: "voice_and_style",
+            contextDescription: "Three corrections cluster on casual tone.",
+            reasoning: "All three target the same theme.",
+          },
+        ],
+        inputTokens: 800,
+        outputTokens: 200,
+      });
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("success");
+      expect(result.consolidationsCreated).toBe(1);
+      // The new consolidated memory exists with tier='consolidated' + parents.
+      const consolidated = memories.find((m) => m.tier === "consolidated");
+      expect(consolidated).toBeDefined();
+      expect(consolidated?.parent_memory_ids).toEqual(["r1", "r2", "r3"]);
+      expect(consolidated?.category).toBe("voice_and_style");
+      expect(consolidated?.content).toBe("Casey writes casual");
+    });
+
+    it("marks cooldown attempt after Sonnet runs (regardless of outcome)", async () => {
+      const { db, consolidationCooldowns } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator({
+        consolidations: [],
+        inputTokens: 100,
+        outputTokens: 20,
+      });
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      await mod.consolidateAgent("user-1", "agent-1");
+      // Cooldown timestamp set even though no patterns emerged.
+      expect(consolidationCooldowns.has("user-1::agent-1")).toBe(true);
+    });
+
+    it("returns no-raw when no consolidator wired (back-compat)", async () => {
+      const { db } = createMockMemoryDb();
+      // No consolidator passed.
+      const mod = createMemoryModule(db, createMockEmbedding());
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("no-raw");
+    });
+  });
+
+  describe("Piece 4: getRawMemoryStats", () => {
+    it("counts raw memories for (userId, agentId)", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", user_id: "user-1", agent_id: "agent-1", tier: "raw" }),
+        makeMemoryRow({ id: "r2", user_id: "user-1", agent_id: "agent-1", tier: "raw" }),
+        // Different agent
+        makeMemoryRow({ id: "r3", user_id: "user-1", agent_id: "agent-2", tier: "raw" }),
+        // Consolidated tier — not counted
+        makeMemoryRow({ id: "c1", user_id: "user-1", agent_id: "agent-1", tier: "consolidated" }),
+      ]);
+      const mod = createMemoryModule(db, createMockEmbedding());
+      const stats = await mod.getRawMemoryStats("user-1", "agent-1");
+      expect(stats.totalRawCount).toBe(2);
+      expect(stats.sameCategoryCount).toBe(0); // No category passed
+    });
+
+    it("counts same-category subset when category passed", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({
+          id: "r1",
+          user_id: "user-1",
+          agent_id: "agent-1",
+          tier: "raw",
+          category: "voice_and_style",
+        }),
+        makeMemoryRow({
+          id: "r2",
+          user_id: "user-1",
+          agent_id: "agent-1",
+          tier: "raw",
+          category: "voice_and_style",
+        }),
+        makeMemoryRow({
+          id: "r3",
+          user_id: "user-1",
+          agent_id: "agent-1",
+          tier: "raw",
+          category: "domain_context",
+        }),
+      ]);
+      const mod = createMemoryModule(db, createMockEmbedding());
+      const stats = await mod.getRawMemoryStats(
+        "user-1",
+        "agent-1",
+        "voice_and_style",
+      );
+      expect(stats.totalRawCount).toBe(3);
+      expect(stats.sameCategoryCount).toBe(2);
+    });
+  });
+
+  describe("Piece 4: searchWithVector v3 SQL params", () => {
+    it("passes p_prefer_tier='consolidated' by default", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.searchWithVector("user-1", new Array(1024).fill(0.1), "query");
+      const search = rpcCalls.find((c) => c.fn === "hybrid_memory_search");
+      expect(search?.args.p_prefer_tier).toBe("consolidated");
+    });
+
+    it("passes p_project_scope='boost' by default", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.searchWithVector("user-1", new Array(1024).fill(0.1), "query");
+      const search = rpcCalls.find((c) => c.fn === "hybrid_memory_search");
+      expect(search?.args.p_project_scope).toBe("boost");
+    });
+
+    it("forwards explicit overrides", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.searchWithVector(
+        "user-1",
+        new Array(1024).fill(0.1),
+        "query",
+        { preferTier: null, projectScope: "isolate" },
+      );
+      const search = rpcCalls.find((c) => c.fn === "hybrid_memory_search");
+      expect(search?.args.p_prefer_tier).toBeNull();
+      expect(search?.args.p_project_scope).toBe("isolate");
     });
   });
 

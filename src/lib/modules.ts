@@ -10,6 +10,7 @@ import { createSessionModule } from "./session";
 import { createMemoryModule } from "./memory";
 import { createEnricher } from "./memory/enrichment";
 import { createReconciler } from "./memory/reconciliation";
+import { createConsolidator } from "./memory/consolidation";
 import { createToolsModule } from "./tools";
 import { createProjectModule } from "./project";
 import { createWorkflowModule } from "./workflow";
@@ -36,11 +37,17 @@ const memoryEnricher = createEnricher({ agentExecution });
 // as the enricher — memory/reconciliation.ts owns the Sonnet decision +
 // audit logic; modules.ts hands it agentExecution + db.
 const memoryReconciler = createReconciler({ agentExecution, db });
+// Sprint M Piece 4: reflection / consolidation. Generalizes accumulated
+// raw memories into higher-tier consolidated rules. Triggers fire from
+// reviewOutputsStep (active-topic + volume) AND the cron route
+// (24h backstop).
+const memoryConsolidator = createConsolidator({ agentExecution });
 const memoryModule = createMemoryModule(
   db,
   embeddingModule,
   memoryEnricher,
   memoryReconciler,
+  memoryConsolidator,
 );
 const toolsModule = createToolsModule();
 const projectModule = createProjectModule(db);

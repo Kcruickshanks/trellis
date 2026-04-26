@@ -37,6 +37,7 @@ import {
   type TeamLeadDecisionResult,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+import { evaluateTrigger as evaluateConsolidationTrigger } from "../memory/consolidation";
 // archetypes.ts is pure data — same Layer 2 approved exception as
 // task-families.ts. Used to validate missingArchetype inputs before they
 // reach the DB or downstream archetype-keyed logic.
@@ -1068,6 +1069,31 @@ export function createOrchestrator({
               content: extracted.content,
               memoryType: extracted.type,
             };
+          }
+
+          // Sprint M Piece 4: fire-and-forget consolidation trigger.
+          // Mirrors the WDK path in workflow-steps.ts:reviewOutputsStep.
+          // Cooldown gating in memoryModule.consolidateAgent prevents
+          // thrash. The cron 24h backstop catches anything missed.
+          if (isAutoSave && saved.tier === "raw" && resolvedAgentId) {
+            void (async () => {
+              try {
+                const stats = await memory.getRawMemoryStats(
+                  userId,
+                  resolvedAgentId,
+                  saved.category ?? undefined,
+                );
+                const trigger = evaluateConsolidationTrigger(stats);
+                if (trigger) {
+                  await memory.consolidateAgent(userId, resolvedAgentId);
+                }
+              } catch (err) {
+                console.warn(
+                  "[orchestrator] consolidation-trigger non-critical:",
+                  err instanceof Error ? err.message : err,
+                );
+              }
+            })();
           }
         } catch (err) {
           console.warn('[orchestrator] memory save failed (non-critical):', err instanceof Error ? err.message : err);

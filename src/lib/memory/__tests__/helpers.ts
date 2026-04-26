@@ -159,10 +159,19 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
   memories: MemoryRow[];
   rpcCalls: Array<{ fn: string; args: Record<string, unknown> }>;
   reconciliationAudits: Array<Record<string, unknown>>;
+  consolidationCooldowns: Map<string, Date>;
+  cooldownReads: Array<{ userId: string; agentId: string }>;
+  setCooldown: (userId: string, agentId: string, ts: Date) => void;
 } {
   const memories = [...initialMemories];
   const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
   const reconciliationAudits: Array<Record<string, unknown>> = [];
+  // Sprint M Piece 4: per-(userId, agentId) cooldown timestamps mock store.
+  const consolidationCooldowns = new Map<string, Date>();
+  const cooldownReads: Array<{ userId: string; agentId: string }> = [];
+  const setCooldown = (userId: string, agentId: string, ts: Date): void => {
+    consolidationCooldowns.set(`${userId}::${agentId}`, ts);
+  };
 
   const db = {
     from: (table: string) => {
@@ -177,27 +186,123 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
           },
         };
       }
+      // Sprint M Piece 4: cooldown reads for the consolidation flow. The
+      // helper exposes `setCooldown(userId, agentId, ts)` and tests read
+      // `cooldownReads` to verify queries fired.
+      if (table === "memory_consolidation_attempts") {
+        return {
+          select: () => ({
+            eq: (_col1: string, val1: string) => ({
+              eq: (_col2: string, val2: string) => ({
+                maybeSingle: async () => {
+                  cooldownReads.push({ userId: val1, agentId: val2 });
+                  const key = `${val1}::${val2}`;
+                  const ts = consolidationCooldowns.get(key);
+                  return {
+                    data: ts ? { last_attempt_at: ts.toISOString() } : null,
+                    error: null,
+                  };
+                },
+              }),
+            }),
+          }),
+        };
+      }
       if (table !== "memories") throw new Error(`Unexpected table: ${table}`);
 
       return {
-        select: (_cols?: string) => ({
-          eq: (_col: string, val: string) => ({
-            maybeSingle: async () => {
-              const found = memories.find((m) => m.id === val);
-              return { data: found ?? null, error: null };
-            },
-            order: (_col2: string, _opts?: unknown) => ({
-              range: async (from: number, to: number) => {
-                const filtered = memories.filter((m) => m.user_id === val);
-                return { data: filtered.slice(from, to + 1), error: null };
+        select: (_cols?: string) => {
+          // Sprint M Piece 4: support chained `.eq()` calls AFTER `.order()`
+          // for the listMemories shape (used by getRawMemoryStats +
+          // consolidateAgent's raw-memory fetch).
+          //
+          // Chain: select().eq(user_id).order(...).eq(tier?).eq(agent_id?).
+          //   eq(status?).range(from, to)
+          //
+          // Apply filters in order; final `.range()` slices the result.
+          const buildFilteredChain = (filters: Array<[string, unknown]>) => {
+            const applyFilters = () =>
+              memories.filter((m) =>
+                filters.every(
+                  ([col, val]) =>
+                    (m as unknown as Record<string, unknown>)[col] === val,
+                ),
+              );
+            return {
+              eq: (col: string, val: unknown) =>
+                buildFilteredChain([...filters, [col, val]]),
+              range: async (from: number, to: number) => ({
+                data: applyFilters().slice(from, to + 1),
+                error: null,
+              }),
+              then: (cb: (r: { data: MemoryRow[]; error: null }) => void) =>
+                Promise.resolve({ data: applyFilters(), error: null }).then(cb),
+            };
+          };
+          return {
+            eq: (col: string, val: string) => ({
+              maybeSingle: async () => {
+                const found = memories.find(
+                  (m) => (m as unknown as Record<string, unknown>)[col] === val,
+                );
+                return { data: found ?? null, error: null };
               },
-              // Also support direct then for non-range queries
-              then: (cb: (r: { data: MemoryRow[]; error: null }) => void) => {
-                return Promise.resolve({ data: memories.filter((m) => m.user_id === val), error: null }).then(cb);
+              // Chain extension for compound filters (e.g.,
+              // .select.eq(user_id).eq(type).eq(content).filter(conv).limit(1)
+              // — used by saveMemory's dedup-collision lookup).
+              eq: (col2: string, val2: string) => {
+                const filters: Array<[string, unknown]> = [
+                  [col, val],
+                  [col2, val2],
+                ];
+                const apply = () =>
+                  memories.filter((m) =>
+                    filters.every(
+                      ([c, v]) =>
+                        (m as unknown as Record<string, unknown>)[c] === v,
+                    ),
+                  );
+                return {
+                  eq: (col3: string, val3: string) => {
+                    filters.push([col3, val3]);
+                    return {
+                      filter: (
+                        col4: string,
+                        op: string,
+                        val4: string | null,
+                      ) => {
+                        // Used by saveMemory dedup-collision lookup for
+                        // conversation_id (which can be null).
+                        const filterPred = (m: MemoryRow) => {
+                          const v = (m as unknown as Record<string, unknown>)[col4];
+                          if (op === "is") return v === null;
+                          return v === val4;
+                        };
+                        return {
+                          limit: () => ({
+                            maybeSingle: async () => {
+                              const candidates = apply().filter(filterPred);
+                              return {
+                                data: candidates[0] ?? null,
+                                error: null,
+                              };
+                            },
+                          }),
+                        };
+                      },
+                      maybeSingle: async () => ({
+                        data: apply()[0] ?? null,
+                        error: null,
+                      }),
+                    };
+                  },
+                };
               },
+              order: (_col2: string, _opts?: unknown) =>
+                buildFilteredChain([[col, val]]),
             }),
-          }),
-        }),
+          };
+        },
         insert: (data: Partial<MemoryRow>) => ({
           select: (_cols?: string) => ({
             single: async () => {
@@ -293,6 +398,14 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
         // tests. The mock returns a normal `{data, error}` shape so the
         // .then(onFulfilled, onRejected) breadcrumb path stays exercised.
       }
+      if (fn === "mark_consolidation_attempt") {
+        // Sprint M Piece 4: cooldown UPSERT mock. Mirror the SQL function:
+        // INSERT/UPDATE last_attempt_at = NOW().
+        const userId = args.p_user_id as string;
+        const agentId = args.p_agent_id as string;
+        consolidationCooldowns.set(`${userId}::${agentId}`, new Date());
+        return { data: null, error: null };
+      }
       if (fn === "supersede_memory") {
         // MEM-F2: mirror the migration 202604230000001 Postgres function
         // semantics. INSERT a new row with metadata copied from old, then
@@ -355,7 +468,15 @@ export function createMockMemoryDb(initialMemories: MemoryRow[] = []): {
     },
   } as unknown as Database;
 
-  return { db, memories, rpcCalls, reconciliationAudits };
+  return {
+    db,
+    memories,
+    rpcCalls,
+    reconciliationAudits,
+    consolidationCooldowns,
+    cooldownReads,
+    setCooldown,
+  };
 }
 
 /** A minimal mock MemoryModule for use in orchestrator tests */
@@ -459,5 +580,7 @@ export function createMockMemoryModule(): MemoryModule {
     }),
     deleteMemory: async (_userId: string) => {},
     pinMemory: async (_userId: string) => {},
+    getRawMemoryStats: async () => ({ totalRawCount: 0, sameCategoryCount: 0 }),
+    consolidateAgent: async () => ({ outcome: 'no-raw' as const, consolidationsCreated: 0 }),
   };
 }

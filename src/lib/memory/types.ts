@@ -87,6 +87,22 @@ export interface RetrievalOptions {
   types?: MemoryType[];
   limit?: number;
   /**
+   * Sprint M Piece 4: tier preference. 'consolidated' (default) applies a
+   * +0.4 RRF boost to consolidated rows so they outrank same-recency
+   * raw memories during retrieval. Pass null to disable the boost (rare
+   * — only useful for tooling that wants to inspect raw memories
+   * specifically).
+   */
+  preferTier?: 'consolidated' | null;
+  /**
+   * Sprint M Piece 4: project memory scoping. 'boost' (default) applies
+   * +0.3 RRF for project-match. 'isolate' applies a HARD filter (only
+   * project-tagged memories return). 'global' drops the boost entirely.
+   * Caller usually leaves this null and the memory module defers to the
+   * project's own `memory_scope` setting.
+   */
+  projectScope?: 'boost' | 'isolate' | 'global' | null;
+  /**
    * Forwarded to the embedding module's fetch call so a deliberate cancel
    * (user closes tab, WDK step abandons) aborts the Voyage request instead
    * of riding the 15s timeout backstop. See MEM-F1 in modular-audit-findings.md.
@@ -98,8 +114,35 @@ export interface ListOptions {
   type?: MemoryType;
   status?: MemoryStatus;
   agentId?: string;
+  /** Sprint M Piece 4: filter by tier (raw / consolidated). */
+  tier?: MemoryTier;
   limit?: number;
   offset?: number;
+}
+
+/**
+ * Sprint M Piece 4: result of a consolidation attempt. Returned by
+ * `consolidateAgent` so the caller (cron route, fire-and-forget trigger)
+ * can surface telemetry / log outcomes.
+ */
+export interface ConsolidationAttemptResult {
+  /** How the attempt resolved. */
+  outcome: 'cooldown' | 'no-raw' | 'quality-gate' | 'sonnet-failure' | 'success' | 'no-patterns';
+  /** Number of consolidations actually saved (0 for any non-success outcome). */
+  consolidationsCreated: number;
+  /** Optional cooldown remaining ms (when outcome === 'cooldown'). */
+  cooldownRemainingMs?: number;
+}
+
+/**
+ * Sprint M Piece 4: lightweight raw-memory stats for the trigger gate
+ * upstream of consolidation. Computed from a single SQL pass via the
+ * memory module so callers don't have to do their own aggregation.
+ */
+export interface RawMemoryStats {
+  totalRawCount: number;
+  /** Count of raw memories matching `category` (when caller provides one). */
+  sameCategoryCount: number;
 }
 
 /** Options for mutation calls that do their own embedding pass. */
@@ -135,4 +178,26 @@ export interface MemoryModule {
   updateMemory(userId: string, id: string, content: string): Promise<Memory>;
   deleteMemory(userId: string, id: string): Promise<void>;
   pinMemory(userId: string, id: string, pinned: boolean): Promise<void>;
+  /**
+   * Sprint M Piece 4: lightweight stats for the consolidation trigger gate.
+   * `category` is optional — when supplied, returns the count of raw
+   * memories matching that category alongside the total count.
+   */
+  getRawMemoryStats(
+    userId: string,
+    agentId: string,
+    category?: string,
+  ): Promise<RawMemoryStats>;
+  /**
+   * Sprint M Piece 4: consolidation orchestration. Runs the full flow
+   * (cooldown check → raw-fetch → quality gate → Sonnet → INSERT loop →
+   * cooldown mark) for a (userId, agentId) pair. Idempotent under
+   * concurrent calls via the cooldown gate. Returns a structured outcome
+   * for the caller to surface in telemetry / SSE.
+   */
+  consolidateAgent(
+    userId: string,
+    agentId: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ConsolidationAttemptResult>;
 }

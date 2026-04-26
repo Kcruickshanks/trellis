@@ -32,6 +32,9 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Sprint 2 — Interview Revamp + PCP Enrichment + Bug 7 Auto-Resume](#sprint-2--interview-revamp--pcp-enrichment--bug-7-auto-resume)
 - [WDK Stage 1 / 2 / 3 / 3.5a + Workflow audit](#wdk-orchestrator-migration-stage-1--brief-mirror-framing--2026-04-19)
 - [Fix-sprint Chunks 01-06 — Modular audit follow-up — 2026-04-22 to 2026-04-24](#fix-sprint-chunk-01--p1-beta-blockers-ae-f1--mem-f1--fai-f1--wri-f1--rev-f1---41--2026-04-22)
+- [Shared Verification Protocol refactor (VPR) + gap-card replay-idempotence fix — 2026-04-24](#shared-verification-protocol-refactor-vpr--gap-card-replay-idempotence-fix--2026-04-24)
+- [Option C Chunk 0 — Voice-block-for-specialists tactical patch — 2026-04-25](#option-c-chunk-0--voice-block-for-specialists-tactical-patch--2026-04-25)
+- [Option C Chunk 0.6 — Team-lead silent-substitution rule + global Temporal/Project Context — 2026-04-25](#option-c-chunk-06--team-lead-silent-substitution-rule--global-temporalproject-context--2026-04-25)
 
 ---
 
@@ -538,4 +541,22 @@ Pre-fix: `buildVoiceBlock` was injected only at conversational team-lead surface
 2. **Memory captures the corrections but never consolidates.** Supabase MCP query confirmed Kyle's user has 158 confirmed memories, 100% unattributed (`agent_id = null`), of which ~30 are explicitly about avoiding AI-ish writing patterns. None consolidated. Memory selector's 800-token budget admits ~5-8 per dispatch via hybrid retrieval; even those land as 5-8 separate ~50-100-token rules competing for Sonnet's attention, not one durable signal. Validates Sprint M scope (Pieces 3 + 4: per-agent attribution + consolidation).
 
 Tests: 585 → **619 + 21 skipped** (+34 across `voice-block.test.ts` + `prompt-assembler.test.ts`). Typecheck clean.
+
+## Option C Chunk 0.6 — Team-lead silent-substitution rule + global Temporal/Project Context — 2026-04-25
+
+Closes the team-lead silent-substitution failure mode Kyle surfaced in Chunk 0's preview test: Riker confidently asserted *"GPT-4o is OpenAI's latest major release"* on 2026-04-25 — silently stale by ~15 months past Sonnet 4's reliable knowledge cutoff (January 2025). Master plan §4.6 + §6.11 documented three structural gaps; this chunk closes Gaps 1 + 2. Gap 3 (architectural team-lead pre-response verification capability) is Sprint V's expanded scope (master plan §14.1).
+
+**Three-layer fix (commit `2abcc75`, +952 / −12 across 15 files):**
+
+- **Layer 1 — silent-substitution rule for team-lead direct mode.** New "## When you can't verify a user-named specific" section in `buildBaseDirectPrompt` (`content-team.ts`). Mirrors `SPECIALIST_GUARDRAIL` bullet 1 for the conversational surface — same RULE, different voice. Names the verification offer ("could you share a link, or want me to have a Researcher look into it?"), the routing-decision affordance (Researcher dispatch with verify-X brief, or `missingRole="researcher"` gap), and explicitly references the symmetric specialist rule for cross-surface contract visibility. Single-source-of-truth via structural inheritance, NOT copy-paste of identical wording.
+
+- **Layer 2 — global Temporal Context primitive.** New `buildTemporalContextBlock(ctx)` helper. `compileSystemPrompt` gains 4th optional param `temporal?: TemporalProjectContext`. Block injects AFTER Platform Context, BEFORE PCP. Same block also injects in the four assemblers that bypass `compileSystemPrompt` (`assembleDirectHandoff`, `assembleSynthesisHandoff`, `assembleReviewHandoff`, threading on `assembleAgentHandoff` / `assembleRevisionHandoff`). Block prose: *"Today is [Day, Month DD, YYYY]. Your training data has a cutoff of [Month YYYY] — that's [N] months before today. When the user names a subject that changes frequently (products, prices, versions, policy, news, sports rosters, public figures' roles, current events), assume your knowledge may be stale and verify before asserting."*
+
+- **Layer 3 — active project name (when in scope).** New `buildProjectContextBlock(ctx)` helper renders `## Project Context\nYou're working in the user's "[Name]" project. [optional brief.]` after Temporal Context.
+
+- **Plumbing — `MODEL_TRAINING_CUTOFFS` + adapter threading.** New file `src/lib/agent-execution/model-cutoffs.ts` exporting `MODEL_TRAINING_CUTOFFS` (Sonnet 4 = "January 2025", Haiku 4.5 = "February 2025" — Anthropic's published *reliable knowledge* cutoffs, the values Anthropic itself uses in Claude's own injected system prompt) + `formatCurrentDate` + `monthsSinceCutoff` + `getTrainingCutoff` helpers. API adapters (`chat/route.ts` + `chat/retry/route.ts`) compute the four temporal fields ONCE per request via the helpers + `projectModule.getProject(projectId)?.name` for project name. Threading: `HandleMessageOptions` (legacy) / `WdkStartParams → OrchestratorWorkflowInput` (WDK) → `RoutingContext` / step input → `temporalFromCtx(ctx)` / `temporalFromInput(input)` → assemblers. **Layer 2 isolation preserved**: orchestrator never calls `new Date()` itself, never imports `model-cutoffs.ts`, never calls `projectModule`. Mirrors `displayName`'s threading pattern exactly.
+
+**CLAUDE.md invariants added:** 3 new ⭐ Prompts (silent-substitution applies to all user-facing surfaces; Temporal Context contract; reliable-knowledge-cutoff values, not raw training-data). Plus 1 ⭐ entry in `docs/design-decisions.md` `[prompts]`.
+
+Tests: 619 → **665 + 21 skipped** (+46 across `model-cutoffs.test.ts` (12), `prompt-assembler.test.ts` (25+ for Temporal/Project blocks + threading regressions), `content-team.test.ts` (9 for Layer 1 silent-substitution), `wdk-runner.test.ts` (fixture extension)). Typecheck clean.
 

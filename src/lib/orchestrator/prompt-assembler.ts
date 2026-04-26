@@ -1264,6 +1264,12 @@ const TEAM_LEAD_DECISION_TOOL: Tool = {
               description:
                 "For sequential pipelines: what the next specialist will use this output for. ≤80 words.",
             },
+            dependsOn: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "agentIds from THIS dispatch's briefs[] that produce input this specialist needs. Omit or [] for independent specialists (parallel-by-default). Don't reference agents not in this dispatch. Don't create circular dependencies.",
+            },
           },
           required: ["agentId", "agentName", "task", "focus", "avoidance"],
         },
@@ -1404,6 +1410,17 @@ One brief per specialist who should run. Each brief MUST use the EXACT agentId f
 - avoidance: what NOT to do — prevents role bleed (researchers don't write content, writers don't re-research) AND enforces user constraints (e.g. "do not exceed 25 lines")
 - relevantContext: include ONLY the 1-2 most relevant prior exchanges if the user is following up on earlier work. OMIT if the message is self-contained.
 - downstreamNote: for sequential pipelines (Researcher → Writer), what the next specialist will use this output for
+- dependsOn: agentIds (from THIS dispatch's briefs[]) whose output this specialist needs as input. Omit (or use []) when the specialist's work is independent.
+
+### DEPENDENCIES (briefs[i].dependsOn)
+
+When a specialist's task requires another specialist's output as input — e.g., the writer drafts an article based on the researcher's findings — set \`dependsOn: ["<upstream agentId>"]\` on the downstream specialist's brief. The system runs upstream specialists first, then dispatches downstream specialists with upstream outputs as context.
+
+When specialists work on independent topics that don't share data — e.g., Maya researches alpacas, Alex writes about a different topic, Jordan analyzes unrelated numbers — DO NOT set dependsOn. They will run in parallel and the user gets results faster.
+
+Default: omit dependsOn unless there's a real data dependency. Most multi-agent dispatches are independent.
+
+dependsOn values must be agentIds from THIS dispatch's briefs[]. Don't reference the team lead or specialists not in this run. Don't create circular dependencies (A depends on B and B depends on A) — the system will fall back to running each specialist sequentially with a warning.
 
 ### CRITICAL — mirror the user's framing verbatim; do not invent specifics they didn't state
 
@@ -1568,21 +1585,41 @@ export function parseTeamLeadDecision(
         typeof b.avoidance === 'string' &&
         (b.avoidance as string).trim() !== '',
     )
-    .map((b) => ({
-      agentId: b.agentId as string,
-      agentName: b.agentName as string,
-      task: (b.task as string).trim(),
-      focus: (b.focus as string).trim(),
-      avoidance: (b.avoidance as string).trim(),
-      relevantContext:
-        typeof b.relevantContext === 'string' && (b.relevantContext as string).trim() !== ''
-          ? (b.relevantContext as string).trim()
-          : undefined,
-      downstreamNote:
-        typeof b.downstreamNote === 'string' && (b.downstreamNote as string).trim() !== ''
-          ? (b.downstreamNote as string).trim()
-          : undefined,
-    }));
+    .map((b) => {
+      // Chunk 1.5 — dependsOn validation. Parse-side filter strips:
+      //   - non-string entries (Haiku may emit objects/numbers under bad
+      //     decode pressure)
+      //   - self-references (a brief depending on itself — the planner has a
+      //     defensive backstop, but stripping at parse keeps the warn-log
+      //     clean)
+      // Cross-brief validation (referencing agentIds NOT in briefs[]) happens
+      // at planning time in `planDispatchWaves`. Empty array after filtering
+      // → undefined (so the type stays `string[] | undefined`, never `[]`).
+      const briefAgentId = b.agentId as string;
+      let dependsOn: string[] | undefined;
+      if (Array.isArray(b.dependsOn)) {
+        const filtered = (b.dependsOn as unknown[]).filter(
+          (id): id is string => typeof id === 'string' && id !== briefAgentId,
+        );
+        dependsOn = filtered.length > 0 ? filtered : undefined;
+      }
+      return {
+        agentId: briefAgentId,
+        agentName: b.agentName as string,
+        task: (b.task as string).trim(),
+        focus: (b.focus as string).trim(),
+        avoidance: (b.avoidance as string).trim(),
+        relevantContext:
+          typeof b.relevantContext === 'string' && (b.relevantContext as string).trim() !== ''
+            ? (b.relevantContext as string).trim()
+            : undefined,
+        downstreamNote:
+          typeof b.downstreamNote === 'string' && (b.downstreamNote as string).trim() !== ''
+            ? (b.downstreamNote as string).trim()
+            : undefined,
+        ...(dependsOn !== undefined ? { dependsOn } : {}),
+      };
+    });
 
   // Dispatch with no valid briefs → null (caller falls back to direct)
   if (route === 'dispatch' && briefs.length === 0) {

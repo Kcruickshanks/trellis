@@ -20,21 +20,22 @@
  *   - Loops + branches are driven by step return values (deterministic on
  *     replay because they're memoized).
  *
- * Parallel dispatch: Stage 3.5-parallel (Option C Chunk 1) ships parallel
- * auto-mode dispatch via `dispatchSpecialistTeamStep`. The team-step is a
- * single replayable unit that owns one writer for all per-specialist events
- * — eliminating the writer-contention class that would arise from N
- * concurrent `dispatchSpecialistStep` calls. Routing rule: parallel for
- * `executionMode === "auto"` AND multi-agent team AND no Researcher → Writer
- * pipeline (gated by `shouldUseParallelDispatch`). Single-agent dispatches,
- * interactive-mode (checkpoints serialize), and Researcher → Writer pipelines
- * (writer needs researcher's output) keep the sequential for-loop over
- * `dispatchSpecialistStep`.
+ * Parallel dispatch: Chunk 1.5 (DAG dispatch) replaces Chunk 1's
+ * team-archetype heuristic with team-lead-declared per-brief `dependsOn[]`.
+ * `planDispatchWaves(briefs)` computes ordered waves — specialists with no
+ * unresolved deps run together; downstream waves run after upstream waves
+ * with their outputs as `priorOutputs` context. Within each wave: auto mode
+ * dispatches multi-brief waves through `dispatchSpecialistTeamStep` (single
+ * replayable unit owning one writer for all per-specialist events — closes
+ * the writer-contention class structurally) and single-brief waves through
+ * `dispatchSpecialistStep`. Interactive mode dispatches every brief in
+ * topological order with checkpoints between (per-brief, not per-wave).
  */
 
 import { createHook } from "workflow";
 import type { CheckpointAction } from "../workflow/types";
 import type { TaskBrief } from "./types";
+import { planDispatchWaves } from "./dispatch-planner";
 import {
   loadRunContext,
   decideRoute,
@@ -42,7 +43,6 @@ import {
   streamDirectAnswerStep,
   dispatchSpecialistStep,
   dispatchSpecialistTeamStep,
-  shouldUseParallelDispatch,
   rerunSpecialistStep,
   reviewOutputsStep,
   synthesizeStep,
@@ -215,48 +215,78 @@ export async function orchestratorWorkflow(input: OrchestratorWorkflowInput): Pr
       dispatchIndices.push(i);
     }
 
-    // Parallel team-step path: auto mode + 2+ briefs to dispatch + non-pipeline
-    // composition (no Researcher → Writer dependency). Single replayable unit
-    // owns one writer for all per-specialist events.
-    const useParallel = shouldUseParallelDispatch({
-      executionMode: input.executionMode,
-      briefs: briefsToDispatch,
-      team: input.team,
-    });
+    // Chunk 1.5 — DAG dispatch. The team lead declared per-brief `dependsOn[]`;
+    // `planDispatchWaves` computes ordered waves where each wave's briefs have
+    // their dependencies satisfied by prior waves' outputs. Within each wave,
+    // auto-mode multi-brief waves go through the team-step (single writer +
+    // localEmit buffering) and single-brief waves go through
+    // `dispatchSpecialistStep`. Interactive-mode dispatches always go through
+    // `dispatchSpecialistStep` with a checkpoint between briefs in topological
+    // order — checkpoints inherently serialize.
+    const dispatchPlan = planDispatchWaves(briefsToDispatch);
+    if (dispatchPlan.cycle) {
+      console.warn(
+        "[wdk.orchestratorWorkflow] dependency cycle detected; falling back to per-brief sequential",
+      );
+    }
+    for (const dropped of dispatchPlan.droppedDependencies) {
+      console.warn(
+        `[wdk.orchestratorWorkflow] brief ${dropped.briefAgentId} dependsOn unknown agent ${dropped.missingDep} — dropped`,
+      );
+    }
 
-    if (useParallel) {
-      currentPhase = "dispatchSpecialistTeam";
-      const teamOutputs = await dispatchSpecialistTeamStep(input, briefsToDispatch, context);
-      for (const output of teamOutputs) {
-        completedOutputs.push(output);
-        completedAgentIds.push(output.agentId);
-      }
-    } else {
-      // Sequential for-loop: single-agent + interactive mode + Researcher →
-      // Writer pipelines. Each specialist runs through `dispatchSpecialistStep`,
-      // and interactive-mode dispatches suspend on a checkpoint hook between
-      // specialists.
-      for (let k = 0; k < briefsToDispatch.length; k++) {
-        const brief = briefsToDispatch[k];
-        const i = dispatchIndices[k];
+    for (let waveIdx = 0; waveIdx < dispatchPlan.waves.length; waveIdx++) {
+      const wave = dispatchPlan.waves[waveIdx];
+      const isLastWave = waveIdx === dispatchPlan.waves.length - 1;
+      const useTeamStep = input.executionMode === "auto" && wave.length > 1;
 
-        currentPhase = `dispatchSpecialist[${i}]`;
-        let output = await dispatchSpecialistStep(input, brief, completedOutputs, context);
-
-        // Interactive-mode checkpoint: suspend the workflow on a hook. The
-        // checkpoint phase reflects the full briefs[] list so the UI can show
-        // the right "step X / Y" counter even when prior briefs were skipped
-        // via retry-from-step.
-        if (input.executionMode === "interactive") {
-          const isLast = i === briefs.length - 1;
-          const phase = isLast ? "pre_review" : "post_specialist";
-
-          currentPhase = `awaitCheckpoint[${i}]`;
-          output = await runCheckpointLoop(input, brief, output, phase, i + 1, briefs.length, context);
+      if (useTeamStep) {
+        currentPhase = `dispatchSpecialistTeam[wave${waveIdx}]`;
+        const teamOutputs = await dispatchSpecialistTeamStep(
+          input,
+          wave,
+          completedOutputs,
+          context,
+        );
+        for (const output of teamOutputs) {
+          completedOutputs.push(output);
+          completedAgentIds.push(output.agentId);
         }
+      } else {
+        // Single-brief wave OR interactive mode: serialize through
+        // `dispatchSpecialistStep`. Interactive-mode checkpoints suspend
+        // BETWEEN briefs (not between waves) so the UX is unchanged from
+        // pre-Chunk-1.5 — every brief gets its own approve/skip/refine moment.
+        for (let k = 0; k < wave.length; k++) {
+          const brief = wave[k];
+          // Map to original `briefs` index for "step X / Y" UI semantics.
+          const i = briefs.findIndex((b) => b.agentId === brief.agentId);
+          const isLastInWave = k === wave.length - 1;
 
-        completedOutputs.push(output);
-        completedAgentIds.push(output.agentId);
+          currentPhase = `dispatchSpecialist[${i}]`;
+          let output = await dispatchSpecialistStep(input, brief, completedOutputs, context);
+
+          if (input.executionMode === "interactive") {
+            // Last brief overall (last brief of the last wave) → pre_review
+            // checkpoint; everything else → post_specialist.
+            const isLastOverall = isLastWave && isLastInWave;
+            const phase = isLastOverall ? "pre_review" : "post_specialist";
+
+            currentPhase = `awaitCheckpoint[${i}]`;
+            output = await runCheckpointLoop(
+              input,
+              brief,
+              output,
+              phase,
+              i + 1,
+              briefs.length,
+              context,
+            );
+          }
+
+          completedOutputs.push(output);
+          completedAgentIds.push(output.agentId);
+        }
       }
     }
 

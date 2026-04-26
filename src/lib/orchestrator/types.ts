@@ -138,6 +138,14 @@ export interface TaskBrief {
   avoidance: string;
   relevantContext?: string;
   downstreamNote?: string;
+  /**
+   * Chunk 1.5 — agentIds (other briefs in the same dispatch) whose output this
+   * brief needs as input. Empty/omitted = no dependencies = runs in parallel
+   * wave 0. Validated by `parseTeamLeadDecision` (self-refs dropped) and
+   * planned by `planDispatchWaves` (stale refs dropped, cycles fall back to
+   * per-brief sequential).
+   */
+  dependsOn?: string[];
 }
 
 /** Result of the decomposition step */

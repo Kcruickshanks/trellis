@@ -2397,6 +2397,33 @@ describe("assembleTeamLeadDecision", () => {
     expect(env.toolChoice).toEqual({ type: "tool", name: "team_lead_decision" });
   });
 
+  // Chunk 1.5 — DEPENDENCIES guidance + tool-schema dependsOn field. These
+  // pins make sure the routing prompt teaches Haiku how to declare per-brief
+  // dependencies, and that the JSON schema actually accepts the field.
+  it("includes the DEPENDENCIES guidance section so Haiku knows when to set dependsOn (Chunk 1.5)", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("DEPENDENCIES (briefs[i].dependsOn)");
+    // Naming the contrast (independent → omit; data-flow → set) is the
+    // load-bearing teaching moment — drop either side and Haiku over- or
+    // under-fires the field.
+    expect(env.systemPrompt).toContain("independent topics");
+    expect(env.systemPrompt).toContain("dependsOn");
+  });
+
+  it("the team_lead_decision tool schema accepts a dependsOn field on each brief (Chunk 1.5)", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    // The tool schema is a JSON-Schema object — the SDK type is a union so
+    // we narrow via `unknown` rather than type-asserting on the union member.
+    const tool = env.tool as unknown as {
+      input_schema: {
+        properties: { briefs: { items: { properties: Record<string, { type: string }> } } };
+      };
+    };
+    const briefSchema = tool.input_schema.properties.briefs.items.properties;
+    expect(briefSchema.dependsOn).toBeDefined();
+    expect(briefSchema.dependsOn.type).toBe("array");
+  });
+
   it("limits message history to first-2 + last-8 (TLD-F3) when > 10 turns", () => {
     const longHistory: ChatMessage[] = Array.from({ length: 15 }, (_, i) => ({
       role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
@@ -2641,6 +2668,154 @@ describe("parseTeamLeadDecision", () => {
     );
     expect(result!.briefs[0].relevantContext).toBe("User mentioned X earlier");
     expect(result!.briefs[0].downstreamNote).toBe("Morgan will use this for the blog");
+  });
+
+  // Chunk 1.5 — dependsOn parsing pins. The wave-based dispatcher
+  // (`planDispatchWaves`) reads `dependsOn` from briefs at workflow time;
+  // these pins lock down the parser-side behavior so a regression doesn't
+  // silently strip valid deps or pass through bad shapes.
+  describe("dependsOn (Chunk 1.5)", () => {
+    it("preserves dependsOn when set to a valid array of strings", () => {
+      const result = parseTeamLeadDecision(
+        makeToolCall({
+          route: "dispatch",
+          reasoning: "Pipeline",
+          title: "Test",
+          kickoffMessage: "Running.",
+          missingRole: "none",
+          briefs: [
+            { agentId: "researcher", agentName: "Riley", task: "R", focus: "f", avoidance: "a" },
+            {
+              agentId: "writer",
+              agentName: "Morgan",
+              task: "W",
+              focus: "f",
+              avoidance: "a",
+              dependsOn: ["researcher"],
+            },
+          ],
+        }),
+        validIds,
+      );
+      expect(result!.briefs[1].dependsOn).toEqual(["researcher"]);
+    });
+
+    it("filters non-string entries from dependsOn", () => {
+      const result = parseTeamLeadDecision(
+        makeToolCall({
+          route: "dispatch",
+          reasoning: "Mixed types",
+          title: "Test",
+          kickoffMessage: "Running.",
+          missingRole: "none",
+          briefs: [
+            { agentId: "researcher", agentName: "Riley", task: "R", focus: "f", avoidance: "a" },
+            {
+              agentId: "writer",
+              agentName: "Morgan",
+              task: "W",
+              focus: "f",
+              avoidance: "a",
+              dependsOn: ["researcher", 42, null, { id: "x" }],
+            },
+          ],
+        }),
+        validIds,
+      );
+      expect(result!.briefs[1].dependsOn).toEqual(["researcher"]);
+    });
+
+    it("drops a self-reference (brief depending on its own agentId)", () => {
+      const result = parseTeamLeadDecision(
+        makeToolCall({
+          route: "dispatch",
+          reasoning: "Self-ref bug",
+          title: "Test",
+          kickoffMessage: "Running.",
+          missingRole: "none",
+          briefs: [
+            {
+              agentId: "writer",
+              agentName: "Morgan",
+              task: "W",
+              focus: "f",
+              avoidance: "a",
+              dependsOn: ["writer"],
+            },
+          ],
+        }),
+        validIds,
+      );
+      // Self-ref dropped → array becomes empty → field becomes undefined so
+      // the planner doesn't see a misleading empty-array case.
+      expect(result!.briefs[0].dependsOn).toBeUndefined();
+    });
+
+    it("returns dependsOn=undefined when the field is absent", () => {
+      const result = parseTeamLeadDecision(
+        makeToolCall({
+          route: "dispatch",
+          reasoning: "No deps",
+          title: "Test",
+          kickoffMessage: "Running.",
+          missingRole: "none",
+          briefs: [
+            { agentId: "researcher", agentName: "Riley", task: "R", focus: "f", avoidance: "a" },
+          ],
+        }),
+        validIds,
+      );
+      expect(result!.briefs[0].dependsOn).toBeUndefined();
+    });
+
+    it("returns dependsOn=undefined when the field is a non-array (e.g. string)", () => {
+      const result = parseTeamLeadDecision(
+        makeToolCall({
+          route: "dispatch",
+          reasoning: "Wrong shape",
+          title: "Test",
+          kickoffMessage: "Running.",
+          missingRole: "none",
+          briefs: [
+            {
+              agentId: "researcher",
+              agentName: "Riley",
+              task: "R",
+              focus: "f",
+              avoidance: "a",
+              dependsOn: "writer", // accidentally a string
+            },
+          ],
+        }),
+        validIds,
+      );
+      expect(result!.briefs[0].dependsOn).toBeUndefined();
+    });
+
+    it("returns dependsOn=undefined when the array filters down to empty", () => {
+      // dependsOn=[42] → all non-strings → filtered to [] → undefined.
+      const result = parseTeamLeadDecision(
+        makeToolCall({
+          route: "dispatch",
+          reasoning: "All bad entries",
+          title: "Test",
+          kickoffMessage: "Running.",
+          missingRole: "none",
+          briefs: [
+            {
+              agentId: "researcher",
+              agentName: "Riley",
+              task: "R",
+              focus: "f",
+              avoidance: "a",
+              dependsOn: [42, null],
+            },
+          ],
+        }),
+        validIds,
+      );
+      expect(result!.briefs[0].dependsOn).toBeUndefined();
+    });
   });
 });
 

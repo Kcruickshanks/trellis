@@ -2410,6 +2410,37 @@ describe("assembleTeamLeadDecision", () => {
     expect(env.systemPrompt).toContain("dependsOn");
   });
 
+  it("teaches Haiku to match user-named specialists by archetype, not by name (Chunk 1.5 follow-up)", () => {
+    // The team-lead routing prompt must distinguish "user named an agent that
+    // doesn't exist" from "team is missing this archetype". Pre-fix Haiku
+    // would silently set missingRole=researcher when the user named "Riley"
+    // (not on team) for research, even when Maya the Researcher was on the
+    // team. The fix is structural: tell Haiku to match by archetype.
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("When the user names a specialist by name");
+    expect(env.systemPrompt).toContain("Match by ARCHETYPE, not by user-spoken name");
+    expect(env.systemPrompt).toContain("NEVER set missingRole just because the user named an agent that doesn't exist");
+  });
+
+  it("teaches Haiku that each agentId appears at most once in briefs[] (Chunk 1.5 follow-up)", () => {
+    // The "one brief per agentId" contract must be visible in the prompt.
+    // Workflow tables, workspace UI, and team-step drain all rely on it; if
+    // Haiku ships duplicates, the parser dedupes as a safety net but the
+    // primary mitigation is the prompt rule.
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("One brief per agentId");
+    expect(env.systemPrompt).toContain("Each agentId appears AT MOST ONCE in briefs[]");
+    expect(env.systemPrompt).toContain("combine into ONE brief");
+  });
+
+  it("missingRole section explicitly rules out name-mismatch and headcount-shortfall false positives (Chunk 1.5 follow-up)", () => {
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    // The two false positives the prompt must explicitly prevent.
+    expect(env.systemPrompt).toContain("Name mismatch");
+    expect(env.systemPrompt).toContain("Headcount shortfall");
+    expect(env.systemPrompt).toContain("ONLY when the team has ZERO specialists of that archetype");
+  });
+
   it("the team_lead_decision tool schema accepts a dependsOn field on each brief (Chunk 1.5)", () => {
     const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
     // The tool schema is a JSON-Schema object — the SDK type is a union so
@@ -2790,6 +2821,42 @@ describe("parseTeamLeadDecision", () => {
         validIds,
       );
       expect(result!.briefs[0].dependsOn).toBeUndefined();
+    });
+
+    it("dedupes briefs with duplicate agentIds (drop subsequent + warn)", () => {
+      // The exact failure mode Kyle hit on 2026-04-26 with "Maya research
+      // alpacas and Maya research llamas". Workflow tables UNIQUE on
+      // (run, agent, revision); workspace UI keys tabs on agentId; team-step
+      // Phase 3 drains via results.find(r => r.agent.id === ...). Duplicate
+      // agentIds break all three. Drop subsequent + warn so Haiku-side
+      // misbehavior is visible in logs without breaking downstream.
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const result = parseTeamLeadDecision(
+        makeToolCall({
+          route: "dispatch",
+          reasoning: "Two Maya briefs",
+          title: "Test",
+          kickoffMessage: "Running.",
+          missingRole: "none",
+          briefs: [
+            { agentId: "researcher", agentName: "Maya", task: "Research alpacas", focus: "f", avoidance: "a" },
+            { agentId: "researcher", agentName: "Maya", task: "Research llamas", focus: "f", avoidance: "a" },
+            { agentId: "writer", agentName: "Alex", task: "Compare", focus: "f", avoidance: "a", dependsOn: ["researcher"] },
+          ],
+        }),
+        validIds,
+      );
+      expect(result!.briefs).toHaveLength(2);
+      expect(result!.briefs[0].agentId).toBe("researcher");
+      expect(result!.briefs[0].task).toBe("Research alpacas"); // first wins
+      expect(result!.briefs[1].agentId).toBe("writer");
+      // Warn-log fires so the slip is visible in operator output.
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Dropping duplicate-agentId brief"),
+        "researcher",
+        expect.stringContaining("one brief per agentId"),
+      );
+      warnSpy.mockRestore();
     });
 
     it("returns dependsOn=undefined when the array filters down to empty", () => {

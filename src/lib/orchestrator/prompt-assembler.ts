@@ -1245,11 +1245,11 @@ const TEAM_LEAD_DECISION_TOOL: Tool = {
       briefs: {
         type: "array",
         description:
-          "Empty on direct. On dispatch: one brief per specialist who should run. Each brief must use a real agentId from the team roster.",
+          "Empty on direct. On dispatch: one brief per specialist who should run. Each brief must use a real agentId from the team roster. Each agentId appears AT MOST ONCE in this array — if the user wants the same specialist to do multiple things, combine into one brief.",
         items: {
           type: "object",
           properties: {
-            agentId: { type: "string", description: "Exact agentId from the team roster — not the agent's name." },
+            agentId: { type: "string", description: "Exact agentId from the team roster — not the agent's name. Must appear at most once across briefs[]." },
             agentName: { type: "string" },
             task: { type: "string", description: "Specific actionable instruction. Start with a verb." },
             focus: { type: "string", description: "What to prioritize or emphasize. MUST include user format/length/style constraints." },
@@ -1384,6 +1384,26 @@ Match on TASK TYPE using the archetype reference, not topic.
 
 Trigger phrases are HINTS about what a specialist has DONE before, not a FILTER on what they CAN do. A Researcher can research ANY topic, a Writer can write about ANY topic. NEVER reject a specialist because their trigger phrases are in a different domain than the user's question. Triggers are supplementary signal — if the role matches the task type, route to that specialist regardless of whether the triggers cover the specific topic.
 
+### When the user names a specialist by name
+
+Users sometimes name a specialist who isn't on the team — confusion with names from prior conversations, examples from documentation, or just naming a specialist they wished existed. **Match by ARCHETYPE, not by user-spoken name.** The roster above is the source of truth; user-spoken names are colloquial signals about the task type.
+
+1. **Named specialist IS on the team** → use them directly.
+2. **Named specialist is NOT on the team** → infer the archetype from what the user wants them to do, then route to the team's specialist of that archetype.
+   - "Have Riley research X" (Riley not on team; team has Maya the Researcher) → dispatch Maya.
+   - "Have Casey write Y" (Casey not on team; team has Alex the Writer) → dispatch Alex.
+3. **NEVER set missingRole just because the user named an agent that doesn't exist.** missingRole is about ARCHETYPE absence (the team has zero specialists of the required role), not name mismatch.
+
+### One brief per agentId (uniqueness)
+
+Each agentId appears AT MOST ONCE in briefs[]. If the user wants the same specialist to do multiple things — whether they named the same agent twice, named two imaginary agents of the same archetype, or asked for "two parallel" runs of the same archetype — **combine into ONE brief** whose task field covers all aspects.
+
+- "Have Maya research alpacas and Maya research llamas in parallel" → ONE brief for Maya: task="Research both alpacas and llamas, presenting findings on each separately." NOT two briefs with agentId=maya.
+- "Have Riley and Casey both research X" (team has only Maya as Researcher) → ONE brief for Maya covering both research aspects. kickoffMessage: "I only have Maya as a Researcher — she'll cover both."
+- "Have Maya analyze A then have Maya analyze B" → ONE brief for Maya covering both A and B sequentially in her output.
+
+When the user explicitly wants parallel streams of the same archetype but the team has only one specialist of that archetype, the kickoffMessage should briefly note "I only have one [Researcher/Writer/etc.] — they'll cover both topics in one go" so the user can choose to add another specialist if they want true parallelism.
+
 ### Partial gap detection (applies to EVERY archetype)
 
 When the user's request spans multiple archetypes and your team has only a SUBSET of them, you MUST:
@@ -1462,7 +1482,15 @@ If the \`## Workspace Context (User Is Viewing This Run)\` section is populated,
 
 ### missingRole
 
-Set to the archetype that WOULD handle this task if no specialist on the team matches. Use "none" when the message is pure conversation OR when all needed roles exist on the team. ALWAYS provide a value — this field is required.
+Set to the archetype that WOULD handle this task if NO specialist on the team has that role. Use "none" when:
+- The message is pure conversation, OR
+- The team has at least one specialist of every needed archetype (regardless of how many the user wanted, regardless of whether the user used the right NAMES for the specialists)
+
+**CRITICAL — missingRole is about archetype PRESENCE, not name match and not headcount.** The two false positives to NEVER trigger missingRole on:
+- **Name mismatch**: User named "Riley" (not on team) for research; team has Maya (Researcher). missingRole="none". Use Maya.
+- **Headcount shortfall**: User wanted two parallel researchers; team has one. missingRole="none". Combine the two research tasks into one brief for the available Researcher.
+
+Set missingRole=<archetype> ONLY when the team has ZERO specialists of that archetype. ALWAYS provide a value — this field is required.
 
 ### title
 
@@ -1486,6 +1514,8 @@ A 4-7 word label that captures the SUBSTANCE of the request, used as the workspa
 - "research lemurs and write a blog about them" (team has Researcher, no Writer) → route="dispatch", briefs=[Researcher only], missingRole="writer". DO NOT silently dispatch only Researcher and let synthesis cover the blog — the user asked for both; flag the gap.
 - "analyze my Q3 numbers and draft a board memo" (team has Analyst, no Writer) → route="dispatch", briefs=[Analyst only], missingRole="writer". Same partial-gap pattern — dispatch what you have, flag what's missing.
 - "help me plan my launch" (no workspace context, open-ended) → route="direct", briefs=[], missingRole="none", title="Launch plan discussion". Open-ended requests get ONE clarifying question in direct mode before dispatching.
+- "have Maya research alpacas and Maya research llamas in parallel, then Alex compare" (team has Maya + Alex) → ONE Maya brief covering both topics + ONE Alex brief with dependsOn=[maya]. NOT two Maya briefs. kickoffMessage: "Maya will cover both alpacas and llamas, then Alex writes the comparison."
+- "have Riley research X" (team has Maya the Researcher; no agent named Riley) → ONE brief for Maya, missingRole="none". DO NOT set missingRole=researcher just because Riley isn't on the team — Maya IS the Researcher.
 `;
 
   // TLD-F3: for long conversations, keep the first 2 messages (typically
@@ -1621,8 +1651,31 @@ export function parseTeamLeadDecision(
       };
     });
 
+  // Chunk 1.5 — enforce one-brief-per-agentId per dispatch. Haiku is told to
+  // combine multi-task asks for the same specialist into one brief (see the
+  // routing prompt's "One brief per agentId" section), but if it slips, dedupe
+  // here as a safety net so downstream code can rely on the contract.
+  // Workflow tables UNIQUE on (run, agent, revision); workspace UI keys tabs
+  // on agentId; team-step Phase 3 drains via results.find(r => r.agent.id ===
+  // agent.id) — duplicate agentIds break all three. Drop subsequent + warn so
+  // the slip is visible in logs (signal to tighten the prompt if it recurs).
+  const seenAgentIds = new Set<string>();
+  const dedupedBriefs: TaskBrief[] = [];
+  for (const brief of briefs) {
+    if (seenAgentIds.has(brief.agentId)) {
+      console.warn(
+        '[team_lead_decision] Dropping duplicate-agentId brief:',
+        brief.agentId,
+        '— briefs[] requires one brief per agentId. Haiku should combine multi-task asks for the same specialist into one brief.',
+      );
+      continue;
+    }
+    seenAgentIds.add(brief.agentId);
+    dedupedBriefs.push(brief);
+  }
+
   // Dispatch with no valid briefs → null (caller falls back to direct)
-  if (route === 'dispatch' && briefs.length === 0) {
+  if (route === 'dispatch' && dedupedBriefs.length === 0) {
     console.warn('[team_lead_decision] route=dispatch but no valid briefs');
     return null;
   }
@@ -1630,12 +1683,12 @@ export function parseTeamLeadDecision(
   console.log(
     '[team_lead_decision] Success:',
     `route=${route}`,
-    `briefs=${briefs.length}`,
+    `briefs=${dedupedBriefs.length}`,
     `missingRole=${missingRole ?? 'none'}`,
     title ? `title="${title}"` : 'no title',
   );
 
-  return { route, reasoning, briefs, kickoffMessage, title, missingRole };
+  return { route, reasoning, briefs: dedupedBriefs, kickoffMessage, title, missingRole };
 }
 
 /**

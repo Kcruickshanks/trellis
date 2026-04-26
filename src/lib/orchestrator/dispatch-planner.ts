@@ -87,19 +87,30 @@ export function planDispatchWaves(
   }
 
   // Kahn's algorithm: pop all zero-in-degree nodes per round = one wave.
+  // Track placement by brief INDEX, not agentId. The parser dedupes duplicate
+  // agentIds upstream, but the planner stays robust to that contract slipping
+  // — `placed` keyed on agentId via Set would silently lose duplicates and
+  // break the termination invariant `placedCount < briefs.length`, falling to
+  // cycle fallback. Indexing per-brief keeps the algorithm correct even if
+  // duplicates somehow reach this layer (defense in depth).
   const waves: TaskBrief[][] = [];
-  const placed = new Set<string>();
+  const placed: boolean[] = briefs.map(() => false);
+  const placedAgents = new Set<string>();
 
-  while (placed.size < briefs.length) {
+  let placedCount = 0;
+  while (placedCount < briefs.length) {
     // Collect briefs whose deps are all already placed AND haven't been
     // placed yet themselves. Iterating `briefs` (not `remainingDeps`) keeps
     // input order within the wave stable across replays.
     const wave: TaskBrief[] = [];
-    for (const brief of briefs) {
-      if (placed.has(brief.agentId)) continue;
+    const waveIndices: number[] = [];
+    for (let i = 0; i < briefs.length; i++) {
+      if (placed[i]) continue;
+      const brief = briefs[i];
       const deps = remainingDeps.get(brief.agentId)!;
       if (deps.size === 0) {
         wave.push(brief);
+        waveIndices.push(i);
       }
     }
 
@@ -111,14 +122,18 @@ export function planDispatchWaves(
     }
 
     waves.push(wave);
-    for (const brief of wave) {
-      placed.add(brief.agentId);
+    for (const idx of waveIndices) {
+      placed[idx] = true;
+      placedCount++;
+      placedAgents.add(briefs[idx].agentId);
     }
 
-    // Remove just-placed briefs from every other brief's remaining-deps set.
+    // Remove just-placed AGENTS from every other brief's remaining-deps set.
+    // (Deps are agent-keyed; if any brief in the wave covers agent X, every
+    // downstream brief that depends on X has its dep satisfied.)
     for (const [, deps] of remainingDeps) {
-      for (const placedBrief of wave) {
-        deps.delete(placedBrief.agentId);
+      for (const placedAgentId of placedAgents) {
+        deps.delete(placedAgentId);
       }
     }
   }

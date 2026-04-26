@@ -220,6 +220,50 @@ describe("planDispatchWaves", () => {
     });
   });
 
+  describe("duplicate agentIds (defensive — parser dedupes upstream)", () => {
+    // The parser (`parseTeamLeadDecision`) dedupes duplicate agentIds before
+    // they reach the planner. These pins ensure the planner stays correct
+    // even if the parser-side contract is bypassed (e.g., test fixtures or a
+    // future programmatic API). Without index-based placement tracking, the
+    // termination invariant `placed.size < briefs.length` would break with
+    // duplicate agentIds and silently fall into the cycle fallback.
+
+    it("two same-agentId briefs with no deps stay in ONE wave (no cycle fallback)", () => {
+      // The exact regression Kyle hit on 2026-04-26 with
+      // "Maya alpacas / Maya llamas / Alex compare". Pre-fix, this triggered
+      // the cycle fallback because `placed` (agentId-keyed Set) capped at
+      // size=1 ("maya") even though 2 briefs had been placed → loop kept
+      // running with no resolvable nodes → cycle=true → per-brief sequential.
+      const briefs = [
+        makeBrief("maya"),
+        makeBrief("maya"),
+        makeBrief("alex", ["maya"]),
+      ];
+      const plan = planDispatchWaves(briefs);
+      expect(plan.cycle).toBe(false);
+      expect(plan.waves).toHaveLength(2);
+      expect(plan.waves[0]).toHaveLength(2);
+      expect(plan.waves[0].map((b) => b.agentId)).toEqual(["maya", "maya"]);
+      expect(plan.waves[1].map((b) => b.agentId)).toEqual(["alex"]);
+    });
+
+    it("downstream brief with deps on a duplicate-agentId still resolves correctly", () => {
+      // Alex depends on "maya" — the dep should be satisfied as soon as ANY
+      // brief with agentId=maya completes (which happens at end of wave 0).
+      const briefs = [
+        makeBrief("maya"),
+        makeBrief("maya"),
+        makeBrief("maya"),
+        makeBrief("alex", ["maya"]),
+      ];
+      const plan = planDispatchWaves(briefs);
+      expect(plan.cycle).toBe(false);
+      expect(plan.waves).toHaveLength(2);
+      expect(plan.waves[0]).toHaveLength(3); // all three Mayas
+      expect(plan.waves[1].map((b) => b.agentId)).toEqual(["alex"]);
+    });
+  });
+
   describe("defensive parser-shape filters", () => {
     // The parser (`parseTeamLeadDecision`) drops self-refs + non-strings
     // before the planner sees them. These pins guarantee the planner is

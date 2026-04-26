@@ -97,6 +97,37 @@ Brainstorm Mode's Live Task Web UI reworks the horizontal lineup into an interac
 
 **Node drawer uses content-type adapter pattern** (when greenlit). Mirrors Sprint 4 Tool Registry so the product has one interface pattern, not many. Adapters include: `markdown` (from BM-Core), `code` (from Sprint 5 runtime), `chart/artifact` (Sprint 5), `html` (Sprint 5), `drive_excerpt` (Sprint 6 if needed). Each adapter renders + edits its content type; the graph itself stays uniform across task types.
 
+### Sprint X — Brief-as-addressable-unit (Conditional)
+
+**Trigger**: real users report that combined-brief outputs ("Maya researches alpacas AND llamas in one brief") feel shallow vs. the same Maya doing two focused dispatches. Until that signal, ship the simpler "one brief per agentId" contract that Chunk 1.5's follow-up enforces.
+
+**What ships when greenlit.** Make `briefId` the addressable unit instead of `agentId`. Today everything keys on `agentId`: workspace tabs, `workflow_specialist_outputs (run, agent, revision)` UNIQUE, SSE event routing, the review tool's target field, team-step Phase 3 drain. Sprint X reshapes them so two parallel "Maya" briefs can run with their own tabs, their own DB rows, their own review targets — while still attributing memories to the shared `agentId` (Maya's persona is one entity, instance count varies per dispatch).
+
+**Files touched (estimate, ~2-3 days):**
+- DB migration: add `brief_id` column to `workflow_specialist_outputs`, change UNIQUE to `(run, brief_id)`. Backfill existing rows with synthetic `briefId = run + agent + revision`.
+- `src/lib/orchestrator/types.ts`: add `briefId` to `TaskBrief`, generated at parse time from `(runId, agentId, briefIndex)`.
+- `src/lib/orchestrator/workflow-steps.ts`: thread `briefId` through every per-brief write (`appendSpecialistOutput`, `updateSpecialistContent`, `addSourceUrl`, `addToolActivity`, `markSpecialistDone`, `setTaskStatus`) and every SSE event (`task_status`, `agent_start`, `agent_done`, `text`, `source_url`, `tool_activity`).
+- `src/lib/orchestrator/prompt-assembler.ts`: relax the parser's duplicate-agentId dedupe — now duplicates are legal as long as Haiku marks each with a distinct task. Augment with display-name composition (`"Maya · alpacas"` vs `"Maya · llamas"`).
+- `src/lib/workflow/normalized.ts`: read methods key on `briefId`; `getSpecialistOutputsForRun` returns one row per brief.
+- Frontend (`workspace-store.ts`, `panel-store.ts`, `TaskPanel.tsx`, `SpecialistTabContent.tsx`): tabs key on `briefId` not `agentId`; display names from brief's task field.
+- `team-lead` review tool (`assembleReviewHandoff`): `target` field is `briefId` instead of `agentId`.
+- Memory: still attributes to `agentId` (no change). Both Mayas feed Maya's memory bucket.
+
+**What this unlocks.**
+- True parallel-same-agent: when the user wants two parallel research streams from one Researcher, the team-lead can produce two briefs with the same `agentId` and the wave dispatcher runs them concurrently with separate workspace tabs.
+- Per-topic depth: each brief gets its own full token budget, focused attention, and source list.
+- Cleaner UI for multi-topic research: each topic gets its own labeled tab.
+
+**Trade-offs (why conditional, not committed).**
+- Combined-brief output may already be good enough at v1 — testing first prevents over-engineering.
+- Real cost: 2x system prompt + 2x PCP + 2x memory block per parallel-same-agent dispatch. Chunk 0.5's prompt cache absorbs the static prefix but the variable suffix still re-injects.
+- Memory attribution stays at `agentId` so Sprint M Piece 3's "did Maya consistently miss X" pattern detection still works — but signals get noisier (one Maya might miss something the other catches; consolidation logic needs to consider this).
+- Two Maya tabs can read as "duplicate work" rather than "focused parallel research" if the labeling isn't crisp. UX requires care.
+
+**Greenlight signal**: ≥3 distinct preview users explicitly request parallel-same-agent OR research-depth complaints exceed N% of multi-task dispatches in production telemetry. Chunk 1.5 follow-up's parser warn-log (`[team_lead_decision] Dropping duplicate-agentId brief`) is the leading indicator — when that fires more than rarely, it's evidence that Haiku is still being asked to produce parallel-same-agent dispatches and the combined-brief workaround is being hit often.
+
+**What stays in scope of the simpler v1 (Chunk 1.5 follow-up):** one brief per agentId; combined task field for multi-topic asks to the same specialist; kickoffMessage explains "I only have one Researcher, she'll cover both" so the user can choose to add another specialist. Architecturally honest: the answer to "I want true parallelism" is *"add another Researcher to your team."*
+
 ### React Flow deferral revisited (conditional)
 
 Original decision at `docs/design-decisions.md` under `[ui/workspace]`: *"No React Flow yet — Flexbox lineup sufficient until genuine graph editing is needed."*

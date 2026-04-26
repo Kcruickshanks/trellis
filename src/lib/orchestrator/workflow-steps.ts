@@ -39,6 +39,7 @@ import {
   assembleSynthesisHandoff,
   assembleTeamLeadDecision,
   parseReviewToolCall,
+  parsePcpProposalToolCall,
   parseTeamLeadDecision,
   buildMemoryBlock,
   buildWorkspaceContextBlock,
@@ -2190,7 +2191,11 @@ export async function reviewOutputsStep(
     {
       systemBlocks: handoff.systemBlocks,
       model: TEAM_LEAD_DECISION_MODEL,
-      tools: [handoff.tool],
+      // Sprint M Piece 5: dual-tool review surface. submit_review (forced
+      // pre-Piece-5) + propose_pcp_update (NEW, optional). toolChoice
+      // flips to 'auto' so Sonnet can fire one, both, or neither (rare
+      // fallback handled by parseReviewToolCall defaulting to approve).
+      tools: handoff.tools,
       toolChoice: handoff.toolChoice,
       signal,
     },
@@ -2201,13 +2206,21 @@ export async function reviewOutputsStep(
     .logTokens(input.sessionId, result.inputTokens, result.outputTokens)
     .catch((err) => console.warn("[wdk.review]", err instanceof Error ? err.message : err));
 
-  const toolCall: ToolCall | undefined = result.toolCalls?.find((t) => t.name === "submit_review");
+  const reviewToolCall: ToolCall | undefined = result.toolCalls?.find(
+    (t) => t.name === "submit_review",
+  );
+  const pcpProposalToolCall: ToolCall | undefined = result.toolCalls?.find(
+    (t) => t.name === "propose_pcp_update",
+  );
   // Sprint M Piece 3: validate agentId against the dispatch's specialist
   // set + the "team_lead" sentinel. Single source of truth on agentIds is
   // `outputs[].agentId` (= briefs[].agentId, validated at the routing layer
   // and during dispatch).
   const validAgentIds = new Set<string>([...outputs.map((o) => o.agentId), "team_lead"]);
-  const parsed = parseReviewToolCall(toolCall, validAgentIds);
+  const parsed = parseReviewToolCall(reviewToolCall, validAgentIds);
+  // Sprint M Piece 5: parse the optional PCP proposal companion tool. May
+  // return null if Sonnet didn't fire it (the common case).
+  const pcpProposal = parsePcpProposalToolCall(pcpProposalToolCall);
 
   await workflowModule
     .setReview({
@@ -2216,6 +2229,29 @@ export async function reviewOutputsStep(
       feedback: parsed.feedback,
     })
     .catch((err) => console.warn("[wdk.review] setReview:", err instanceof Error ? err.message : err));
+
+  // Sprint M Piece 5: persist the PCP proposal as pending_review on the
+  // matching context_sections row. Best-effort — a proposal failure
+  // shouldn't block the review's verdict from flowing back to the user.
+  // SSE emission is deferred to Piece 6 (it adds the pcp_proposal event
+  // type + Memory tab UI). For now the data is on the row; the GET
+  // /api/profile/proposals endpoint surfaces it on demand.
+  if (pcpProposal) {
+    try {
+      await contextProfileModule.proposeUpdateAsAgent(
+        input.userId,
+        pcpProposal.section,
+        pcpProposal.proposedContent,
+        pcpProposal.reasoning,
+        teamLead.id,
+      );
+    } catch (err) {
+      console.warn(
+        "[wdk.review.proposePcpUpdate] non-critical:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
 
   // Persist extracted memories + emit SSE events. Mirrors the legacy
   // orchestrator/index.ts:964-999 pattern. Without this, the WDK path silently

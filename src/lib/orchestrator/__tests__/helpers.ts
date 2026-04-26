@@ -451,6 +451,13 @@ export function createMockContextProfile(): ContextProfileModule {
     lastSource: 'system' as UpdateSource,
     createdAt: new Date(),
     updatedAt: new Date(),
+    // Sprint M Piece 5 — proposal columns default to inactive.
+    status: 'active' as const,
+    proposedContent: null,
+    proposedByAgentId: null,
+    proposedReasoning: null,
+    proposedAt: null,
+    proposedSourceMemoryId: null,
   });
 
   return {
@@ -462,6 +469,10 @@ export function createMockContextProfile(): ContextProfileModule {
     ),
     updateSection: async (userId, key) => makeSection(userId, key),
     proposeUpdate: async (userId, key) => ({ accepted: false, section: makeSection(userId, key) }),
+    proposeUpdateAsAgent: async (userId, key) => makeSection(userId, key),
+    listPendingProposals: async () => [],
+    acceptProposal: async (userId, key) => makeSection(userId, key),
+    rejectProposal: async (userId, key) => makeSection(userId, key),
     initializeSections: async () => {},
   };
 }

@@ -1913,6 +1913,117 @@ export function parseReviewToolCall(
   };
 }
 
+// ─── Sprint M Piece 5: PCP Self-Evolution ────────────────────────────────────
+
+/**
+ * Sprint M Piece 5: section keys the team lead may propose updates for.
+ * Mirrors the active section list in `context-profile/sections.ts`. The
+ * enum is hardcoded (not dynamic) — section structure is stable across
+ * dispatches; the dynamic-enum pattern is reserved for per-dispatch
+ * volatile values like agentIds.
+ */
+const PCP_PROPOSAL_SECTIONS = [
+  "identity",
+  "communication_style",
+  "goals_and_priorities",
+  "preferences_and_constraints",
+  "current_projects",
+  "domain_knowledge",
+  "decision_log",
+  "operating_rhythms",
+  "dependencies",
+  "friction_points",
+  "quality_standards",
+  "delegation_boundaries",
+  "mental_models",
+  "tools_and_systems",
+] as const;
+
+export type PcpProposalSection = (typeof PCP_PROPOSAL_SECTIONS)[number];
+
+export interface ParsedPcpProposal {
+  section: PcpProposalSection;
+  proposedContent: string;
+  reasoning: string;
+}
+
+/**
+ * The team lead's optional companion tool. Fired alongside `submit_review`
+ * when the team lead notices an identity-level shift in the user's
+ * preferences / context / working style during review. Proposals don't
+ * auto-apply — they land as `pending_review` for user accept/reject in
+ * the Memory tab (Piece 6).
+ *
+ * Schema:
+ *   - section: one of the PCP section keys (closed enum)
+ *   - proposed_content: the new content for that section
+ *   - reasoning: audit trail explaining why the proposal was raised
+ */
+export const PROPOSE_PCP_UPDATE_TOOL: Tool = {
+  name: "propose_pcp_update",
+  description:
+    "Propose an update to the user's Personal Context Profile (PCP). Fire this ONLY when you've noticed an identity-level shift across multiple recent interactions — not for one-off observations (those go in `submit_review.memories[]`). Examples of when to fire: communication style has shifted (formal → casual across 5+ corrections), industry context has refined (generic marketing → specifically B2B SaaS marketing), working-style preferences have evolved (review in batches → review continuously). Examples of when NOT to fire: a single correction to one specialist's tone (that's a memory, not a PCP shift); the user mentioned their company name once (that's domain_knowledge memory if relevant, not PCP). Most reviews skip this tool entirely. Only call it when the underlying pattern is durable and cross-cutting.",
+  input_schema: {
+    type: "object",
+    properties: {
+      section: {
+        type: "string",
+        enum: [...PCP_PROPOSAL_SECTIONS],
+        description:
+          "Which PCP section to update. Pick the section whose meaning the new content most closely matches.",
+      },
+      proposed_content: {
+        type: "string",
+        description:
+          "The new content for this section. Concise — most PCP sections are 1-3 sentences. Capture the user's voice + the new specifics.",
+      },
+      reasoning: {
+        type: "string",
+        description:
+          "One sentence explaining what cross-interaction pattern surfaced this proposal. Audited; surfaced to the user in the Memory tab so they can judge whether to accept.",
+      },
+    },
+    required: ["section", "proposed_content", "reasoning"],
+  },
+};
+
+/**
+ * Parse a propose_pcp_update tool call. Returns null when the toolCall
+ * is missing, malformed, or carries an unknown section. The caller treats
+ * null as "no proposal this turn" — same fallback discipline as
+ * parseReviewToolCall.
+ */
+export function parsePcpProposalToolCall(
+  toolCall: ToolCall | undefined,
+): ParsedPcpProposal | null {
+  if (!toolCall || toolCall.name !== "propose_pcp_update") return null;
+  const input = toolCall.input as Record<string, unknown>;
+
+  const section = input.section;
+  if (
+    typeof section !== "string" ||
+    !PCP_PROPOSAL_SECTIONS.includes(section as PcpProposalSection)
+  ) {
+    return null;
+  }
+
+  const proposedContent = input.proposed_content;
+  if (typeof proposedContent !== "string" || proposedContent.trim().length === 0) {
+    return null;
+  }
+
+  const reasoning = input.reasoning;
+  if (typeof reasoning !== "string" || reasoning.trim().length === 0) {
+    return null;
+  }
+
+  return {
+    section: section as PcpProposalSection,
+    proposedContent: proposedContent.trim(),
+    reasoning: reasoning.trim(),
+  };
+}
+
 
 
 /**
@@ -1941,7 +2052,7 @@ export function assembleReviewHandoff(
   memoryBlock?: string,
   /** Chunk 0.6 — Temporal + Project Context, anchors the review surface to "now". */
   temporal?: TemporalProjectContext,
-): HandoffEnvelope & { tool: Tool; toolChoice: { type: "tool"; name: string } } {
+): HandoffEnvelope & { tools: Tool[]; toolChoice: { type: "auto" } } {
   // Check if any specialist is a researcher — triggers research-specific review criteria
   const researcherOutputs = specialistOutputs.filter((o) => o.archetype === "researcher");
   const hasResearcher = researcherOutputs.length > 0;
@@ -1983,7 +2094,25 @@ Before adding any candidate to the \`memories\` array, run this self-check on it
 
 Each candidate must be tagged with the agent who learned it (agentId field). Pick the specialist whose interaction surfaced the insight, or "team_lead" for cross-cutting team-wide observations you noticed during review.
 
-Before adding to the \`memories\` array: only propose memories that are NEW. Scan the \`## About This User\` (PCP) and \`## What You Remember\` (memory) blocks above — if the fact already appears there in any form, SKIP. Only propose facts the user revealed in THIS interaction (just-stated, just-corrected, just-revealed). Most reviews produce 0 or 1 new memories; 3+ usually means you're re-cataloging known facts, which clutters memory and makes every conversation feel like a first meeting. When in doubt, skip — duplicate accumulation is what reconciliation handles automatically.`;
+Before adding to the \`memories\` array: only propose memories that are NEW. Scan the \`## About This User\` (PCP) and \`## What You Remember\` (memory) blocks above — if the fact already appears there in any form, SKIP. Only propose facts the user revealed in THIS interaction (just-stated, just-corrected, just-revealed). Most reviews produce 0 or 1 new memories; 3+ usually means you're re-cataloging known facts, which clutters memory and makes every conversation feel like a first meeting. When in doubt, skip — duplicate accumulation is what reconciliation handles automatically.
+
+# PCP self-evolution (optional companion tool)
+
+You have a SECOND tool available alongside submit_review: \`propose_pcp_update\`. Use it RARELY — only when you've noticed an identity-level shift in the user's preferences, context, or working style that's broader than a single memory.
+
+Examples of when to propose a PCP update:
+- The user's communication style has clearly shifted (multiple corrections over time pointing toward a new tone): propose updating \`communication_style\`.
+- The user's industry context has refined (started generic, now clearly B2B SaaS marketing or healthcare ops or whatever): propose updating \`identity\` or \`domain_knowledge\`.
+- The user's working-style preferences have evolved (started reviewing in batches, now reviewing continuously): propose updating \`operating_rhythms\`.
+
+Examples of when NOT to propose a PCP update:
+- A single correction to one specialist's tone (that's a memory, not a PCP shift).
+- A one-off mention of a tool or system (capture as memory, not PCP).
+- "User said hi" / small-talk content (don't propose anything).
+
+Most reviews don't fire propose_pcp_update at all. PCP changes reach EVERY agent dispatch immediately on accept, so a wrong proposal degrades every future interaction until the user notices. Be conservative — propose only when the cross-interaction pattern is durable and clearly identity-level.
+
+The proposal lands as \`pending_review\` on the user's PCP — they accept or reject in the Memory tab. Reasoning is shown to them, so write reasoning that makes the cross-interaction pattern visible (not just "I noticed X" — say "I noticed X across N corrections to Casey + the recent shift in how you reviewed the last 3 drafts").`;
 
   if (hasResearcher) {
     // Build a per-researcher tool activity summary so the LLM can judge evidence-based, not format-based.
@@ -2065,13 +2194,20 @@ If the claim is recent or specific enough that you couldn't verify from training
   // team_lead_decision tool produced.
   const reviewTool = buildReviewTool(specialistOutputs);
 
+  // Sprint M Piece 5: PCP self-evolution. The team lead may surface an
+  // identity-level shift (communication style refined, industry context
+  // narrowed, working style preferences evolved) by calling
+  // propose_pcp_update alongside submit_review. tool_choice flips from
+  // forced 'submit_review' to 'auto' so Sonnet can pick one or both.
+  // Fallback: if Sonnet skips submit_review entirely (rare with auto +
+  // a clear prompt), parseReviewToolCall defaults to verdict='approve'.
   return {
     ...makeEnvelope(staticPrefix, variableSuffix, [
       ...(history ?? []),
       { role: "user", content: outputSections.join("\n\n") },
     ]),
-    tool: reviewTool,
-    toolChoice: { type: "tool", name: "submit_review" },
+    tools: [reviewTool, PROPOSE_PCP_UPDATE_TOOL],
+    toolChoice: { type: "auto" } as const,
   };
 }
 

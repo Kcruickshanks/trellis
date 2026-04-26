@@ -27,12 +27,14 @@ import {
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
   parseReviewToolCall,
+  parsePcpProposalToolCall,
   buildMemoryBlock,
   buildWorkspaceContextBlock,
   buildWorkspaceContextSummary,
   assembleTeamLeadDecision,
   parseTeamLeadDecision,
   type ReviewResult,
+  type ParsedPcpProposal,
   type TemporalProjectContext,
   type TeamLeadDecisionResult,
 } from "./prompt-assembler";
@@ -990,12 +992,14 @@ export function createOrchestrator({
     }
 
     let reviewResult: ReviewResult = { verdict: "approve" };
+    let pcpProposal: ParsedPcpProposal | null = null;
     try {
       const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage, displayName, undefined, temporal);
       const reviewResponse = await agentExecution.executeAgent(
         {
           systemBlocks: reviewEnvelope.systemBlocks,
-          tools: [reviewEnvelope.tool],
+          // Sprint M Piece 5: dual-tool surface (submit_review + propose_pcp_update).
+          tools: reviewEnvelope.tools,
           toolChoice: reviewEnvelope.toolChoice,
         },
         reviewEnvelope.messages,
@@ -1009,9 +1013,41 @@ export function createOrchestrator({
         ...specialistOutputs.map((o) => o.agentId),
         "team_lead",
       ]);
-      reviewResult = parseReviewToolCall(reviewResponse.toolCalls?.[0], validAgentIds);
+      const reviewToolCall = reviewResponse.toolCalls?.find(
+        (t) => t.name === "submit_review",
+      );
+      const pcpToolCall = reviewResponse.toolCalls?.find(
+        (t) => t.name === "propose_pcp_update",
+      );
+      reviewResult = parseReviewToolCall(reviewToolCall, validAgentIds);
+      pcpProposal = parsePcpProposalToolCall(pcpToolCall);
     } catch (err) {
       console.warn('[orchestrator] review failed, defaulting to approve:', err instanceof Error ? err.message : err);
+    }
+
+    // Sprint M Piece 5: persist PCP proposal as pending_review on the
+    // matching context_sections row. Mirrors the WDK path in
+    // workflow-steps.ts:reviewOutputsStep. Best-effort — the legacy
+    // path is being retired in Chunk 3 (Stage 4); behavior parity
+    // during the transition window matters more than perfect telemetry.
+    if (pcpProposal) {
+      try {
+        const legacyTeamLeadAgent = team.agents.find((a) => a.isTeamLead);
+        if (legacyTeamLeadAgent) {
+          await contextProfile.proposeUpdateAsAgent(
+            userId,
+            pcpProposal.section,
+            pcpProposal.proposedContent,
+            pcpProposal.reasoning,
+            legacyTeamLeadAgent.id,
+          );
+        }
+      } catch (err) {
+        console.warn(
+          "[orchestrator] proposePcpUpdate non-critical:",
+          err instanceof Error ? err.message : err,
+        );
+      }
     }
 
     // Persist review verdict to workflow_runs — queued

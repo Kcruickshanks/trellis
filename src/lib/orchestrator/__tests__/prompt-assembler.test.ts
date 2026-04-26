@@ -7,6 +7,8 @@ import {
   briefToUserMessage,
   compileSystemPrompt,
   parseReviewToolCall,
+  parsePcpProposalToolCall,
+  PROPOSE_PCP_UPDATE_TOOL,
   buildReviewTool,
   assembleReviewHandoff,
   assembleRevisionHandoff,
@@ -42,6 +44,12 @@ function makeSection(sectionKey: ContextSection["sectionKey"], content: string):
     lastSource: "onboarding",
     createdAt: new Date(),
     updatedAt: new Date(),
+    status: "active" as const,
+    proposedContent: null,
+    proposedByAgentId: null,
+    proposedReasoning: null,
+    proposedAt: null,
+    proposedSourceMemoryId: null,
   };
 }
 
@@ -1558,10 +1566,12 @@ describe("assembleReviewHandoff", () => {
     expect(envelope.systemPrompt).toContain("Indy");
   });
 
-  it("includes submit_review tool definition", () => {
+  it("Sprint M Piece 5: returns dual-tool surface (submit_review + propose_pcp_update) with toolChoice='auto'", () => {
     const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
-    expect(envelope.tool.name).toBe("submit_review");
-    expect(envelope.toolChoice).toEqual({ type: "tool", name: "submit_review" });
+    expect(envelope.tools).toHaveLength(2);
+    expect(envelope.tools[0].name).toBe("submit_review");
+    expect(envelope.tools[1].name).toBe("propose_pcp_update");
+    expect(envelope.toolChoice).toEqual({ type: "auto" });
   });
 
   it("includes user request and specialist outputs in message", () => {
@@ -2104,6 +2114,163 @@ describe("buildReviewTool — dynamic agentId enum (Sprint M Piece 3)", () => {
   });
 });
 
+describe("PROPOSE_PCP_UPDATE_TOOL schema (Sprint M Piece 5)", () => {
+  it("is a custom tool named propose_pcp_update", () => {
+    expect(PROPOSE_PCP_UPDATE_TOOL.name).toBe("propose_pcp_update");
+    expect(
+      (PROPOSE_PCP_UPDATE_TOOL as CustomTool).input_schema,
+    ).toBeDefined();
+  });
+
+  it("requires section, proposed_content, reasoning", () => {
+    const schema = (PROPOSE_PCP_UPDATE_TOOL as CustomTool).input_schema as {
+      required: string[];
+    };
+    expect(schema.required).toEqual([
+      "section",
+      "proposed_content",
+      "reasoning",
+    ]);
+  });
+
+  it("constrains section to the closed PCP section enum (active sections only)", () => {
+    const schema = (PROPOSE_PCP_UPDATE_TOOL as CustomTool).input_schema as {
+      properties: { section: { enum: string[] } };
+    };
+    // Active section keys per context-profile/sections.ts. The 2 deferred
+    // V2 sections (role_and_responsibilities, team_and_relationships) are
+    // intentionally excluded — Sonnet shouldn't propose updates to
+    // sections that aren't active in the product yet.
+    const activeSections = [
+      "identity",
+      "communication_style",
+      "goals_and_priorities",
+      "preferences_and_constraints",
+      "current_projects",
+      "domain_knowledge",
+      "decision_log",
+      "operating_rhythms",
+      "dependencies",
+      "friction_points",
+      "quality_standards",
+      "delegation_boundaries",
+      "mental_models",
+      "tools_and_systems",
+    ];
+    expect(schema.properties.section.enum.sort()).toEqual(activeSections.sort());
+  });
+});
+
+describe("parsePcpProposalToolCall (Sprint M Piece 5)", () => {
+  it("returns null on undefined / wrong tool name", () => {
+    expect(parsePcpProposalToolCall(undefined)).toBeNull();
+    expect(
+      parsePcpProposalToolCall({ name: "submit_review", input: {} }),
+    ).toBeNull();
+  });
+
+  it("parses a well-formed proposal", () => {
+    const result = parsePcpProposalToolCall({
+      name: "propose_pcp_update",
+      input: {
+        section: "communication_style",
+        proposed_content: "casual, contraction-friendly",
+        reasoning: "shifted across 7 corrections",
+      },
+    });
+    expect(result).toEqual({
+      section: "communication_style",
+      proposedContent: "casual, contraction-friendly",
+      reasoning: "shifted across 7 corrections",
+    });
+  });
+
+  it("returns null when section is outside the closed enum", () => {
+    const result = parsePcpProposalToolCall({
+      name: "propose_pcp_update",
+      input: {
+        section: "drift_section",
+        proposed_content: "x",
+        reasoning: "y",
+      },
+    });
+    expect(result).toBeNull();
+  });
+
+  it("returns null when proposed_content is empty / whitespace", () => {
+    expect(
+      parsePcpProposalToolCall({
+        name: "propose_pcp_update",
+        input: { section: "identity", proposed_content: "", reasoning: "y" },
+      }),
+    ).toBeNull();
+    expect(
+      parsePcpProposalToolCall({
+        name: "propose_pcp_update",
+        input: { section: "identity", proposed_content: "   ", reasoning: "y" },
+      }),
+    ).toBeNull();
+  });
+
+  it("returns null when reasoning is empty (audit safety)", () => {
+    expect(
+      parsePcpProposalToolCall({
+        name: "propose_pcp_update",
+        input: {
+          section: "identity",
+          proposed_content: "ok",
+          reasoning: "",
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("trims whitespace from content + reasoning", () => {
+    const result = parsePcpProposalToolCall({
+      name: "propose_pcp_update",
+      input: {
+        section: "identity",
+        proposed_content: "  hello  ",
+        reasoning: "  why  ",
+      },
+    });
+    expect(result?.proposedContent).toBe("hello");
+    expect(result?.reasoning).toBe("why");
+  });
+});
+
+describe("assembleReviewHandoff — Sprint M Piece 5 dual-tool surface", () => {
+  it("system prompt includes the PCP self-evolution guidance section", () => {
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Help me with research",
+      sampleOutputs,
+    );
+    expect(envelope.systemPrompt).toContain("PCP self-evolution");
+    expect(envelope.systemPrompt).toContain("propose_pcp_update");
+  });
+
+  it("system prompt names the example PCP shifts (when to propose)", () => {
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Help me with research",
+      sampleOutputs,
+    );
+    expect(envelope.systemPrompt).toContain("communication style has clearly shifted");
+    expect(envelope.systemPrompt).toContain("identity-level shift");
+  });
+
+  it("system prompt includes the 'when NOT to propose' guardrail", () => {
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Help me with research",
+      sampleOutputs,
+    );
+    expect(envelope.systemPrompt).toContain("NOT to propose");
+    expect(envelope.systemPrompt).toContain("single correction");
+  });
+});
+
 describe("assembleReviewHandoff — Sprint M Piece 3 ABOUT_USER discipline", () => {
   it("system prompt includes the ABOUT_USER vs ABOUT_WORLD self-check phrasing", () => {
     const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
@@ -2129,7 +2296,9 @@ describe("assembleReviewHandoff — Sprint M Piece 3 ABOUT_USER discipline", () 
 
   it("review tool agentId enum includes the specialist UUIDs from sampleOutputs", () => {
     const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
-    const schema = (envelope.tool as CustomTool).input_schema as {
+    // Sprint M Piece 5: tools[0] is the dynamic submit_review tool.
+    const reviewTool = envelope.tools[0];
+    const schema = (reviewTool as CustomTool).input_schema as {
       properties: {
         memories: {
           items: { properties: { agentId: { enum: string[] } } };

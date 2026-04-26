@@ -16,6 +16,12 @@ function makeSection(
     lastSource: "onboarding",
     createdAt: new Date(),
     updatedAt: new Date(),
+    status: "active" as const,
+    proposedContent: null,
+    proposedByAgentId: null,
+    proposedReasoning: null,
+    proposedAt: null,
+    proposedSourceMemoryId: null,
   };
 }
 

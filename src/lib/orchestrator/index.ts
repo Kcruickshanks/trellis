@@ -1041,6 +1041,14 @@ export function createOrchestrator({
             pcpProposal.reasoning,
             legacyTeamLeadAgent.id,
           );
+          // Sprint M Piece 6: parity with WDK path — emit pcp_proposal event.
+          yield {
+            type: "pcp_proposal",
+            runId: runId ?? "",
+            section: pcpProposal.section,
+            proposedContent: pcpProposal.proposedContent,
+            reasoning: pcpProposal.reasoning,
+          };
         }
       } catch (err) {
         console.warn(
@@ -1095,6 +1103,16 @@ export function createOrchestrator({
             yield {
               type: "memory_saved",
               memoryId: saved.id,
+              content: extracted.content,
+              memoryType: extracted.type,
+            };
+            // Sprint M Piece 6: parity with WDK path — emit memory_learned
+            // for the Memory tab live feed.
+            yield {
+              type: "memory_learned",
+              runId: runId ?? undefined,
+              memoryId: saved.id,
+              agentId: saved.agentId,
               content: extracted.content,
               memoryType: extracted.type,
             };

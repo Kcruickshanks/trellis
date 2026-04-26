@@ -13,6 +13,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createSseProcessor, type SseProcessorDeps } from "../sse-processor";
+import { usePanelStore } from "@/stores/panel-store";
 
 function makeDeps(overrides: Partial<SseProcessorDeps> = {}): SseProcessorDeps {
   return {
@@ -1207,5 +1208,154 @@ describe("sse-processor — memory event replay idempotence", () => {
     expect(after2).toHaveLength(2);
     expect(after2[0].id).toBe("memory-saved:mem-A");
     expect(after2[1].id).toBe("memory-saved:mem-B");
+  });
+});
+
+// ─── Sprint M Piece 6: Memory tab SSE event handlers ──────────────────────
+
+describe("sse-processor — Sprint M Piece 6 memory event handlers", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // Reset the panel store between tests so memoryEvents from a prior test
+    // don't bleed in. The store is module-singleton so we mutate via setState.
+    
+    usePanelStore.setState({ memoryEvents: [], memoryTabUnreadCount: 0 });
+  });
+
+  it("memory_learned: idempotent under replay (same memoryId → single event)", () => {
+    const proc = createSseProcessor(makeDeps());
+    const event = {
+      type: "memory_learned",
+      runId: "run-test",
+      memoryId: "mem-1",
+      agentId: "agent-A",
+      content: "user prefers casual",
+      memoryType: "lesson",
+    };
+    proc.processEvent(event);
+    proc.processEvent(event); // replay
+    
+    const events = usePanelStore.getState().memoryEvents;
+    expect(events.filter((e: { kind: string }) => e.kind === "memory_learned")).toHaveLength(1);
+  });
+
+  it("memory_consolidated: idempotent under replay", () => {
+    const proc = createSseProcessor(makeDeps());
+    const event = {
+      type: "memory_consolidated",
+      runId: "run-test",
+      agentId: "agent-A",
+      consolidatedMemoryId: "consol-1",
+      parentMemoryIds: ["raw-1", "raw-2"],
+      reasoning: "across 5 corrections",
+    };
+    proc.processEvent(event);
+    proc.processEvent(event);
+    
+    const events = usePanelStore.getState().memoryEvents;
+    expect(events.filter((e: { kind: string }) => e.kind === "memory_consolidated")).toHaveLength(1);
+  });
+
+  it("memory_reconciled: idempotent under replay (keyed on resultingMemoryId)", () => {
+    const proc = createSseProcessor(makeDeps());
+    const event = {
+      type: "memory_reconciled",
+      runId: "run-test",
+      action: "UPDATE",
+      targetMemoryId: "mem-old",
+      resultingMemoryId: "mem-new",
+      reasoning: "merged",
+    };
+    proc.processEvent(event);
+    proc.processEvent(event);
+    
+    const events = usePanelStore.getState().memoryEvents;
+    expect(events.filter((e: { kind: string }) => e.kind === "memory_reconciled")).toHaveLength(1);
+  });
+
+  it("pcp_proposal: idempotent under replay (keyed on section — one pending per section)", () => {
+    const proc = createSseProcessor(makeDeps());
+    const event = {
+      type: "pcp_proposal",
+      runId: "run-test",
+      section: "communication_style",
+      proposedContent: "casual, contraction-friendly",
+      reasoning: "across 7 corrections",
+    };
+    proc.processEvent(event);
+    proc.processEvent(event);
+    
+    const events = usePanelStore.getState().memoryEvents;
+    expect(events.filter((e: { kind: string }) => e.kind === "pcp_proposal")).toHaveLength(1);
+  });
+
+  it("memory_learned: different memoryIds produce distinct events", () => {
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({
+      type: "memory_learned",
+      memoryId: "mem-A",
+      agentId: "agent-A",
+      content: "x",
+      memoryType: "lesson",
+    });
+    proc.processEvent({
+      type: "memory_learned",
+      memoryId: "mem-B",
+      agentId: "agent-B",
+      content: "y",
+      memoryType: "habit",
+    });
+    
+    const events = usePanelStore.getState().memoryEvents;
+    expect(events.filter((e: { kind: string }) => e.kind === "memory_learned")).toHaveLength(2);
+  });
+
+  it("memory_learned: drops malformed events (missing memoryId)", () => {
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({
+      type: "memory_learned",
+      // memoryId missing
+      agentId: "agent-A",
+      content: "x",
+      memoryType: "lesson",
+    });
+    
+    const events = usePanelStore.getState().memoryEvents;
+    expect(events).toHaveLength(0);
+  });
+
+  it("appendMemoryEvent increments memoryTabUnreadCount when not on memory tab", () => {
+    
+    usePanelStore.setState({ panelTab: "tasks" });
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({
+      type: "memory_learned",
+      memoryId: "mem-1",
+      agentId: "a",
+      content: "x",
+      memoryType: "lesson",
+    });
+    expect(usePanelStore.getState().memoryTabUnreadCount).toBe(1);
+  });
+
+  it("appendMemoryEvent does NOT increment unread when already on memory tab", () => {
+    
+    usePanelStore.setState({ panelTab: "memory", memoryTabUnreadCount: 0 });
+    const proc = createSseProcessor(makeDeps());
+    proc.processEvent({
+      type: "memory_learned",
+      memoryId: "mem-1",
+      agentId: "a",
+      content: "x",
+      memoryType: "lesson",
+    });
+    expect(usePanelStore.getState().memoryTabUnreadCount).toBe(0);
+  });
+
+  it("setPanelTab('memory') clears the unread count", () => {
+    
+    usePanelStore.setState({ memoryTabUnreadCount: 5, panelTab: "tasks" });
+    usePanelStore.getState().setPanelTab("memory");
+    expect(usePanelStore.getState().memoryTabUnreadCount).toBe(0);
   });
 });

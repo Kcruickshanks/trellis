@@ -124,12 +124,24 @@ export interface ListOptions {
  * Sprint M Piece 4: result of a consolidation attempt. Returned by
  * `consolidateAgent` so the caller (cron route, fire-and-forget trigger)
  * can surface telemetry / log outcomes.
+ *
+ * Piece 6: extended with `consolidationDetails` so the caller (workflow-
+ * steps' fire-and-forget IIFE) can emit a `memory_consolidated` SSE
+ * event per saved consolidation. Empty array unless outcome === 'success'.
  */
+export interface ConsolidationDetail {
+  consolidatedMemoryId: string;
+  parentMemoryIds: string[];
+  reasoning: string;
+}
+
 export interface ConsolidationAttemptResult {
   /** How the attempt resolved. */
   outcome: 'cooldown' | 'no-raw' | 'quality-gate' | 'sonnet-failure' | 'success' | 'no-patterns';
   /** Number of consolidations actually saved (0 for any non-success outcome). */
   consolidationsCreated: number;
+  /** Sprint M Piece 6: per-consolidation detail for SSE emission. */
+  consolidationDetails: ConsolidationDetail[];
   /** Optional cooldown remaining ms (when outcome === 'cooldown'). */
   cooldownRemainingMs?: number;
 }

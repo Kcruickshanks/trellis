@@ -581,6 +581,6 @@ export function createMockMemoryModule(): MemoryModule {
     deleteMemory: async (_userId: string) => {},
     pinMemory: async (_userId: string) => {},
     getRawMemoryStats: async () => ({ totalRawCount: 0, sameCategoryCount: 0 }),
-    consolidateAgent: async () => ({ outcome: 'no-raw' as const, consolidationsCreated: 0 }),
+    consolidateAgent: async () => ({ outcome: 'no-raw' as const, consolidationsCreated: 0, consolidationDetails: [] }),
   };
 }

@@ -2230,12 +2230,10 @@ export async function reviewOutputsStep(
     })
     .catch((err) => console.warn("[wdk.review] setReview:", err instanceof Error ? err.message : err));
 
-  // Sprint M Piece 5: persist the PCP proposal as pending_review on the
-  // matching context_sections row. Best-effort — a proposal failure
-  // shouldn't block the review's verdict from flowing back to the user.
-  // SSE emission is deferred to Piece 6 (it adds the pcp_proposal event
-  // type + Memory tab UI). For now the data is on the row; the GET
-  // /api/profile/proposals endpoint surfaces it on demand.
+  // Sprint M Piece 5 + 6: persist the PCP proposal as pending_review +
+  // emit the pcp_proposal SSE event for the Memory tab live feed.
+  // Best-effort — a proposal failure shouldn't block the review's verdict
+  // from flowing back to the user.
   if (pcpProposal) {
     try {
       await contextProfileModule.proposeUpdateAsAgent(
@@ -2245,6 +2243,13 @@ export async function reviewOutputsStep(
         pcpProposal.reasoning,
         teamLead.id,
       );
+      await emitToStream({
+        type: "pcp_proposal",
+        runId: input.trellisRunId,
+        section: pcpProposal.section,
+        proposedContent: pcpProposal.proposedContent,
+        reasoning: pcpProposal.reasoning,
+      });
     } catch (err) {
       console.warn(
         "[wdk.review.proposePcpUpdate] non-critical:",
@@ -2298,6 +2303,19 @@ export async function reviewOutputsStep(
             content: extracted.content,
             memoryType: extracted.type,
           });
+          // Sprint M Piece 6: Memory tab live events feed. memory_learned
+          // is emitted ALONGSIDE memory_saved (the latter feeds the chat-
+          // panel inline "I remembered" surface; memory_learned feeds the
+          // workspace panel Memory tab). Both fire for the same
+          // underlying save so the two surfaces stay in sync.
+          await emitToStream({
+            type: "memory_learned",
+            runId: input.trellisRunId,
+            memoryId: saved.id,
+            agentId: saved.agentId,
+            content: extracted.content,
+            memoryType: extracted.type,
+          });
         } else {
           await emitToStream({
             type: "memory_suggestion",
@@ -2340,7 +2358,34 @@ export async function reviewOutputsStep(
               );
               const trigger = evaluateTrigger(stats);
               if (trigger) {
-                await memoryModule.consolidateAgent(input.userId, resolvedAgentId);
+                const result = await memoryModule.consolidateAgent(
+                  input.userId,
+                  resolvedAgentId,
+                );
+                // Sprint M Piece 6: emit memory_consolidated for each
+                // consolidation that landed. The IIFE runs after the
+                // step's main return path; emitToStream calls into the
+                // same writer the step opened (via withStepWriter), so
+                // events reach the SSE stream as long as the connection
+                // is still open. If the user disconnected mid-flight,
+                // emitToStream silently drops — acceptable.
+                for (const detail of result.consolidationDetails) {
+                  try {
+                    await emitToStream({
+                      type: "memory_consolidated",
+                      runId: input.trellisRunId,
+                      agentId: resolvedAgentId,
+                      consolidatedMemoryId: detail.consolidatedMemoryId,
+                      parentMemoryIds: detail.parentMemoryIds,
+                      reasoning: detail.reasoning,
+                    });
+                  } catch (emitErr) {
+                    console.warn(
+                      "[wdk.review.memory_consolidated emit]",
+                      emitErr instanceof Error ? emitErr.message : emitErr,
+                    );
+                  }
+                }
               }
             } catch (err) {
               console.warn(

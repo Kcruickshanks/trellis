@@ -741,7 +741,7 @@ export function createMemoryModule(
   ): Promise<ConsolidationAttemptResult> {
     if (!consolidator) {
       // Test path / no consolidator wired — back-compat.
-      return { outcome: 'no-raw', consolidationsCreated: 0 };
+      return { outcome: 'no-raw', consolidationsCreated: 0, consolidationDetails: [] };
     }
 
     // 1. Cooldown
@@ -752,6 +752,7 @@ export function createMemoryModule(
         return {
           outcome: 'cooldown',
           consolidationsCreated: 0,
+          consolidationDetails: [],
           cooldownRemainingMs: CONSOLIDATION_COOLDOWN_MS - elapsed,
         };
       }
@@ -770,13 +771,13 @@ export function createMemoryModule(
     if (rawMemories.length < MIN_RAW_FOR_CONSOLIDATION) {
       // Nothing to consolidate. Mark the attempt so the cooldown ticks.
       await markConsolidationAttempt(userId, agentId, 0);
-      return { outcome: 'no-raw', consolidationsCreated: 0 };
+      return { outcome: 'no-raw', consolidationsCreated: 0, consolidationDetails: [] };
     }
 
     // 3. Quality gate
     if (!passesQualityGate(rawMemories)) {
       await markConsolidationAttempt(userId, agentId, 0);
-      return { outcome: 'quality-gate', consolidationsCreated: 0 };
+      return { outcome: 'quality-gate', consolidationsCreated: 0, consolidationDetails: [] };
     }
 
     // 4. Sonnet
@@ -788,14 +789,15 @@ export function createMemoryModule(
       // Sonnet transient failure / malformed response. Cooldown still
       // ticks so the next trigger doesn't immediately retry.
       await markConsolidationAttempt(userId, agentId, 0);
-      return { outcome: 'sonnet-failure', consolidationsCreated: 0 };
+      return { outcome: 'sonnet-failure', consolidationsCreated: 0, consolidationDetails: [] };
     }
 
     // 5. INSERT consolidations as pre-enriched memories.
     let saved = 0;
+    const consolidationDetails: ConsolidationAttemptResult["consolidationDetails"] = [];
     for (const consolidation of output.consolidations) {
       try {
-        await saveMemory(
+        const insertedMemory = await saveMemory(
           {
             userId,
             agentId,
@@ -815,6 +817,15 @@ export function createMemoryModule(
           { signal: opts.signal },
         );
         saved++;
+        // Piece 6: capture detail so the caller can fire memory_consolidated
+        // SSE events. The id is the just-INSERTed row's; parents come from
+        // the Sonnet-supplied list (same set the row's parent_memory_ids
+        // column carries, since saveMemory passes it through).
+        consolidationDetails.push({
+          consolidatedMemoryId: insertedMemory.id,
+          parentMemoryIds: consolidation.parentMemoryIds,
+          reasoning: consolidation.reasoning,
+        });
       } catch (err) {
         console.warn(
           '[memory.consolidateAgent] saveMemory failed for one consolidation:',
@@ -829,6 +840,7 @@ export function createMemoryModule(
     return {
       outcome: saved > 0 ? 'success' : 'no-patterns',
       consolidationsCreated: saved,
+      consolidationDetails,
     };
   }
 

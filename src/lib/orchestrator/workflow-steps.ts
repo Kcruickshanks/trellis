@@ -390,41 +390,16 @@ export function buildToolUsageSummary(outputs: SpecialistDispatchResult[]): stri
   return parts.join(" | ");
 }
 
-/**
- * Decide whether to dispatch a multi-agent team in parallel (`dispatchSpecialistTeamStep`)
- * vs. sequentially (the for-loop over `dispatchSpecialistStep`).
- *
- * Parallel dispatch is enabled iff:
- *   1. `executionMode === "auto"` — interactive checkpoints inherently serialize
- *      (only one specialist suspends at a time), so they must run sequentially.
- *   2. More than one brief — single-agent dispatches stay on `dispatchSpecialistStep`.
- *   3. Team isn't a Researcher → Writer pipeline — when both archetypes are
- *      present, the writer needs the researcher's output as input, so they MUST
- *      run sequentially. Mirrors the legacy parallel/sequential gating at
- *      `index.ts:1659-1661`.
- *
- * Pure function — no I/O, no module access. Safe to test in isolation and to
- * call from the workflow body.
- */
-export function shouldUseParallelDispatch(args: {
-  executionMode: "auto" | "interactive";
-  briefs: ReadonlyArray<TaskBrief>;
-  team: TeamTemplate;
-}): boolean {
-  if (args.executionMode !== "auto") return false;
-  if (args.briefs.length <= 1) return false;
-
-  const archetypes = new Set<string>();
-  for (const brief of args.briefs) {
-    const agent = args.team.agents.find((a) => a.id === brief.agentId);
-    if (agent?.archetype) archetypes.add(agent.archetype);
-  }
-  const hasResearcher = archetypes.has("researcher");
-  const hasWriter = archetypes.has("writer") || archetypes.has("communicator");
-  if (hasResearcher && hasWriter) return false;
-
-  return true;
-}
+// Chunk 1.5 — `shouldUseParallelDispatch` retired. The team-archetype heuristic
+// (force-sequential when team has both Researcher and Writer) was too coarse:
+// Kyle's preview of PR #20 surfaced the case where 3 INDEPENDENT topics
+// dispatched to Researcher + Writer + Analyst were forced sequential because
+// the team COMPOSITION matched the gate, even though no brief had a real data
+// dependency on another. The wave planner (`planDispatchWaves`) replaces this
+// with team-lead-declared per-brief `dependsOn[]`, which is per-dispatch
+// instead of per-team — sequential when there's a real dependency, parallel
+// otherwise. The workflow body branches on `executionMode === "auto" &&
+// wave.length > 1` to decide team-step vs. for-loop within each wave.
 
 /**
  * Bind the workflow module's `addToolActivity` / `markToolActivityDone`
@@ -1396,18 +1371,37 @@ export async function dispatchSpecialistStep(
  *
  * Gating
  * ------
- * Routed by `shouldUseParallelDispatch` from the workflow body. Sequential
- * pipelines (Researcher → Writer / Communicator), single-agent dispatches,
- * and interactive mode all stay on `dispatchSpecialistStep`'s for-loop.
+ * Routed by `planDispatchWaves` from the workflow body. Each multi-brief wave
+ * in auto mode runs through the team-step; single-brief waves and interactive
+ * mode run through `dispatchSpecialistStep`'s for-loop. (Chunk 1.5 — replaces
+ * the prior `shouldUseParallelDispatch` team-archetype heuristic.)
+ *
+ * `priorOutputs` carries completed-wave outputs into downstream-wave specialists'
+ * handoffs (Chunk 1.5). For single-wave (no upstream dependencies) dispatches,
+ * pass `[]` — the same shape Chunk 1 had implicitly.
  */
 export async function dispatchSpecialistTeamStep(
   input: OrchestratorWorkflowInput,
   briefs: TaskBrief[],
+  priorOutputs: SpecialistDispatchResult[],
   context: RunContext,
 ): Promise<SpecialistDispatchResult[]> {
   "use step";
 
   if (briefs.length === 0) return [];
+
+  // Chunk 1.5 — translate completed-wave SpecialistDispatchResult[] into the
+  // AgentOutput[] shape `assembleAgentHandoff` accepts. Threaded into every
+  // specialist's handoff so downstream-wave specialists see upstream-wave
+  // outputs as `## Prior Agent Outputs` context. For wave-0 dispatches this
+  // is empty (no upstream).
+  const priorAgentOutputs: AgentOutput[] = priorOutputs.map((o) => ({
+    agentId: o.agentId,
+    agentName: o.agentName,
+    role: o.role,
+    content: o.fullContent,
+    archetype: o.archetype ?? undefined,
+  }));
 
   // Resolve agents upfront — fail fast on any missing agent before kicking
   // off DB writes / Anthropic streams.
@@ -1525,9 +1519,10 @@ export async function dispatchSpecialistTeamStep(
           });
 
           try {
-            // Each specialist works independently — no inter-agent context
-            // (priorAgentOutputs: []). The workflow.ts gating guarantees the
-            // team is non-sequential (no Researcher → Writer dependency).
+            // Chunk 1.5 — within a wave, briefs run independently of each
+            // other. Across waves, completed-wave outputs ride in via
+            // `priorAgentOutputs` (built once at the top of the team-step
+            // from the workflow body's accumulated `completedOutputs`).
             const memoryBlock = await buildAgentMemoryBlock(
               input.userId,
               input.projectId,
@@ -1542,7 +1537,7 @@ export async function dispatchSpecialistTeamStep(
               agent,
               briefToUserMessage(brief),
               context.history,
-              [],
+              priorAgentOutputs,
               context.baseSections,
               memoryBlock,
               brief,

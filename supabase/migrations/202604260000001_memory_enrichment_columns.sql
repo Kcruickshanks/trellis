@@ -12,6 +12,14 @@
 -- Migration is idempotent (CREATE OR REPLACE / IF [NOT] EXISTS / DROP +
 -- ADD CONSTRAINT pattern) so re-runs in staging don't hard-fail.
 
+-- Bump maintenance_work_mem for this migration's transaction. The
+-- search_text GENERATED column DROP + re-ADD below rewrites every memory
+-- row, and the per-row tsvector backfill needs more than Supabase's
+-- 32 MB default (CI run 25007390251 reported "memory required is 41 MB,
+-- maintenance_work_mem is 32 MB"). SET LOCAL only applies within the
+-- current transaction, so other sessions are unaffected.
+SET LOCAL maintenance_work_mem = '128MB';
+
 -- ─── memories: enrichment + tier columns ────────────────────────────────────
 
 ALTER TABLE memories

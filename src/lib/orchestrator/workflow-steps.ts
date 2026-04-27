@@ -39,6 +39,7 @@ import {
   assembleSynthesisHandoff,
   assembleTeamLeadDecision,
   parseReviewToolCall,
+  parsePcpProposalToolCall,
   parseTeamLeadDecision,
   buildMemoryBlock,
   buildWorkspaceContextBlock,
@@ -47,6 +48,7 @@ import {
   briefToUserMessage,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+import { evaluateTrigger } from "../memory/consolidation";
 import { createToolLifecycleTracker, type ToolLifecycleWrites } from "./tool-lifecycle";
 import { buildDirectAnswerPrompt } from "../templates/content-team";
 import { ARCHETYPES } from "../agent-management/archetypes";
@@ -2189,7 +2191,11 @@ export async function reviewOutputsStep(
     {
       systemBlocks: handoff.systemBlocks,
       model: TEAM_LEAD_DECISION_MODEL,
-      tools: [handoff.tool],
+      // Sprint M Piece 5: dual-tool review surface. submit_review (forced
+      // pre-Piece-5) + propose_pcp_update (NEW, optional). toolChoice
+      // flips to 'auto' so Sonnet can fire one, both, or neither (rare
+      // fallback handled by parseReviewToolCall defaulting to approve).
+      tools: handoff.tools,
       toolChoice: handoff.toolChoice,
       signal,
     },
@@ -2200,8 +2206,21 @@ export async function reviewOutputsStep(
     .logTokens(input.sessionId, result.inputTokens, result.outputTokens)
     .catch((err) => console.warn("[wdk.review]", err instanceof Error ? err.message : err));
 
-  const toolCall: ToolCall | undefined = result.toolCalls?.find((t) => t.name === "submit_review");
-  const parsed = parseReviewToolCall(toolCall);
+  const reviewToolCall: ToolCall | undefined = result.toolCalls?.find(
+    (t) => t.name === "submit_review",
+  );
+  const pcpProposalToolCall: ToolCall | undefined = result.toolCalls?.find(
+    (t) => t.name === "propose_pcp_update",
+  );
+  // Sprint M Piece 3: validate agentId against the dispatch's specialist
+  // set + the "team_lead" sentinel. Single source of truth on agentIds is
+  // `outputs[].agentId` (= briefs[].agentId, validated at the routing layer
+  // and during dispatch).
+  const validAgentIds = new Set<string>([...outputs.map((o) => o.agentId), "team_lead"]);
+  const parsed = parseReviewToolCall(reviewToolCall, validAgentIds);
+  // Sprint M Piece 5: parse the optional PCP proposal companion tool. May
+  // return null if Sonnet didn't fire it (the common case).
+  const pcpProposal = parsePcpProposalToolCall(pcpProposalToolCall);
 
   await workflowModule
     .setReview({
@@ -2210,6 +2229,34 @@ export async function reviewOutputsStep(
       feedback: parsed.feedback,
     })
     .catch((err) => console.warn("[wdk.review] setReview:", err instanceof Error ? err.message : err));
+
+  // Sprint M Piece 5 + 6: persist the PCP proposal as pending_review +
+  // emit the pcp_proposal SSE event for the Memory tab live feed.
+  // Best-effort — a proposal failure shouldn't block the review's verdict
+  // from flowing back to the user.
+  if (pcpProposal) {
+    try {
+      await contextProfileModule.proposeUpdateAsAgent(
+        input.userId,
+        pcpProposal.section,
+        pcpProposal.proposedContent,
+        pcpProposal.reasoning,
+        teamLead.id,
+      );
+      await emitToStream({
+        type: "pcp_proposal",
+        runId: input.trellisRunId,
+        section: pcpProposal.section,
+        proposedContent: pcpProposal.proposedContent,
+        reasoning: pcpProposal.reasoning,
+      });
+    } catch (err) {
+      console.warn(
+        "[wdk.review.proposePcpUpdate] non-critical:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
 
   // Persist extracted memories + emit SSE events. Mirrors the legacy
   // orchestrator/index.ts:964-999 pattern. Without this, the WDK path silently
@@ -2224,9 +2271,18 @@ export async function reviewOutputsStep(
           extracted.confidence === "high" &&
           (extracted.source === "user_explicit" || extracted.source === "user_approved");
 
+        // Sprint M Piece 3: per-agent attribution. Sonnet picks an agentId
+        // from the dynamic enum (specialist UUIDs + "team_lead" sentinel).
+        // Translate the sentinel to the team lead's actual UUID so the FK
+        // to agents.id is satisfied. The team lead is guaranteed present
+        // by the FatalError guard at the top of reviewOutputsStep.
+        const resolvedAgentId =
+          extracted.agentId === "team_lead" ? teamLead.id : extracted.agentId;
+
         const saved = await memoryModule.saveMemory(
           {
             userId: input.userId,
+            agentId: resolvedAgentId,
             sessionId: input.sessionId,
             conversationId: input.conversationId,
             projectId: input.projectId ?? undefined,
@@ -2247,6 +2303,19 @@ export async function reviewOutputsStep(
             content: extracted.content,
             memoryType: extracted.type,
           });
+          // Sprint M Piece 6: Memory tab live events feed. memory_learned
+          // is emitted ALONGSIDE memory_saved (the latter feeds the chat-
+          // panel inline "I remembered" surface; memory_learned feeds the
+          // workspace panel Memory tab). Both fire for the same
+          // underlying save so the two surfaces stay in sync.
+          await emitToStream({
+            type: "memory_learned",
+            runId: input.trellisRunId,
+            memoryId: saved.id,
+            agentId: saved.agentId,
+            content: extracted.content,
+            memoryType: extracted.type,
+          });
         } else {
           await emitToStream({
             type: "memory_suggestion",
@@ -2254,6 +2323,77 @@ export async function reviewOutputsStep(
             content: extracted.content,
             memoryType: extracted.type,
           });
+        }
+
+        // Sprint M Piece 4: fire-and-forget consolidation trigger.
+        //
+        // After every successful save (raw tier, auto-saved), evaluate
+        // whether the agent's accumulated raw memories crossed an
+        // active-topic or volume threshold. If yes: trigger consolidation
+        // for that (userId, agentId). Cooldown gating in
+        // memoryModule.consolidateAgent prevents thrash.
+        //
+        // Trigger only fires for raw, auto-saved memories — pending
+        // memories haven't been confirmed by the user yet, and pre-
+        // enriched (consolidated) saves are already a consolidation
+        // result by definition. The consolidator's pure helper
+        // `evaluateTrigger` lives in memory/consolidation.ts but the
+        // STATS query lives on the memory module — Layer 2 isolation
+        // says workflow-steps only depends on the memory module's API.
+        if (isAutoSave && saved.tier === "raw") {
+          // IIFE for fire-and-forget. Errors are caught + logged; the
+          // step's main return path is unaffected. WDK determinism is
+          // preserved because:
+          //   - The trigger's outcome doesn't feed into any downstream
+          //     step input (it's purely a side effect on memories).
+          //   - Cooldown gating makes the operation idempotent under
+          //     step retry — re-running the IIFE either skips (cooldown
+          //     hot) or no-ops (no new raw to consolidate).
+          void (async () => {
+            try {
+              const stats = await memoryModule.getRawMemoryStats(
+                input.userId,
+                resolvedAgentId,
+                saved.category ?? undefined,
+              );
+              const trigger = evaluateTrigger(stats);
+              if (trigger) {
+                const result = await memoryModule.consolidateAgent(
+                  input.userId,
+                  resolvedAgentId,
+                );
+                // Sprint M Piece 6: emit memory_consolidated for each
+                // consolidation that landed. The IIFE runs after the
+                // step's main return path; emitToStream calls into the
+                // same writer the step opened (via withStepWriter), so
+                // events reach the SSE stream as long as the connection
+                // is still open. If the user disconnected mid-flight,
+                // emitToStream silently drops — acceptable.
+                for (const detail of result.consolidationDetails) {
+                  try {
+                    await emitToStream({
+                      type: "memory_consolidated",
+                      runId: input.trellisRunId,
+                      agentId: resolvedAgentId,
+                      consolidatedMemoryId: detail.consolidatedMemoryId,
+                      parentMemoryIds: detail.parentMemoryIds,
+                      reasoning: detail.reasoning,
+                    });
+                  } catch (emitErr) {
+                    console.warn(
+                      "[wdk.review.memory_consolidated emit]",
+                      emitErr instanceof Error ? emitErr.message : emitErr,
+                    );
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn(
+                "[wdk.review.consolidation-trigger] non-critical:",
+                err instanceof Error ? err.message : err,
+              );
+            }
+          })();
         }
       } catch (err) {
         // One memory failing should not block the others or the review step.

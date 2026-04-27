@@ -7,6 +7,9 @@ import {
   briefToUserMessage,
   compileSystemPrompt,
   parseReviewToolCall,
+  parsePcpProposalToolCall,
+  PROPOSE_PCP_UPDATE_TOOL,
+  buildReviewTool,
   assembleReviewHandoff,
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
@@ -22,7 +25,7 @@ import type { AgentTemplate, AgentOutput, ChatMessage, TaskBrief, ToolCounts, Pr
 import { createToolCounts, recordToolUse } from "../types";
 import type { ContextSection } from "../../context-profile/types";
 import type { ScoredMemory } from "../../memory/types";
-import type { ToolCall } from "../../agent-execution/types";
+import type { CustomTool, ToolCall } from "../../agent-execution/types";
 
 const history: ChatMessage[] = [
   { role: "user", content: "Earlier question" },
@@ -41,6 +44,12 @@ function makeSection(sectionKey: ContextSection["sectionKey"], content: string):
     lastSource: "onboarding",
     createdAt: new Date(),
     updatedAt: new Date(),
+    status: "active" as const,
+    proposedContent: null,
+    proposedByAgentId: null,
+    proposedReasoning: null,
+    proposedAt: null,
+    proposedSourceMemoryId: null,
   };
 }
 
@@ -1557,10 +1566,12 @@ describe("assembleReviewHandoff", () => {
     expect(envelope.systemPrompt).toContain("Indy");
   });
 
-  it("includes submit_review tool definition", () => {
+  it("Sprint M Piece 5: returns dual-tool surface (submit_review + propose_pcp_update) with toolChoice='auto'", () => {
     const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
-    expect(envelope.tool.name).toBe("submit_review");
-    expect(envelope.toolChoice).toEqual({ type: "tool", name: "submit_review" });
+    expect(envelope.tools).toHaveLength(2);
+    expect(envelope.tools[0].name).toBe("submit_review");
+    expect(envelope.tools[1].name).toBe("propose_pcp_update");
+    expect(envelope.toolChoice).toEqual({ type: "auto" });
   });
 
   it("includes user request and specialist outputs in message", () => {
@@ -1807,6 +1818,11 @@ function makeScoredMemory(overrides: Partial<ScoredMemory> = {}): ScoredMemory {
     pinned: false,
     accessCount: 0,
     lastAccessedAt: null,
+    category: null,
+    keywords: null,
+    contextDescription: null,
+    tier: "raw",
+    parentMemoryIds: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     semanticRank: 1,
@@ -1947,6 +1963,354 @@ describe("parseReviewToolCall — memory extraction", () => {
     expect(result.verdict).toBe("revise");
     expect(result.feedback).toBe("needs more depth");
     expect(result.memories).toHaveLength(1);
+  });
+
+  // ─── Sprint M Piece 3: per-agent attribution ─────────────────────────
+
+  it("Piece 3: defaults agentId to 'team_lead' when no validAgentIds passed (back-compat)", () => {
+    const result = parseReviewToolCall(makeToolCall({
+      verdict: "approve",
+      memories: [{ type: "lesson", content: "x", confidence: "high", source: "user_explicit" }],
+    }));
+    expect(result.memories?.[0].agentId).toBe("team_lead");
+  });
+
+  it("Piece 3: passes through specialist agentId when in the validAgentIds set", () => {
+    const result = parseReviewToolCall(
+      makeToolCall({
+        verdict: "approve",
+        memories: [{ type: "lesson", content: "x", confidence: "high", source: "user_explicit", agentId: "casey-uuid" }],
+      }),
+      new Set<string>(["casey-uuid", "morgan-uuid", "team_lead"]),
+    );
+    expect(result.memories).toHaveLength(1);
+    expect(result.memories?.[0].agentId).toBe("casey-uuid");
+  });
+
+  it("Piece 3: passes through 'team_lead' sentinel when validAgentIds includes it", () => {
+    const result = parseReviewToolCall(
+      makeToolCall({
+        verdict: "approve",
+        memories: [{ type: "lesson", content: "x", confidence: "high", source: "user_explicit", agentId: "team_lead" }],
+      }),
+      new Set<string>(["casey-uuid", "team_lead"]),
+    );
+    expect(result.memories?.[0].agentId).toBe("team_lead");
+  });
+
+  it("Piece 3: drops memories with hallucinated agentId not in validAgentIds set", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = parseReviewToolCall(
+        makeToolCall({
+          verdict: "approve",
+          memories: [
+            { type: "lesson", content: "valid", confidence: "high", source: "user_explicit", agentId: "casey-uuid" },
+            { type: "lesson", content: "hallucinated", confidence: "high", source: "user_explicit", agentId: "ghost-uuid" },
+          ],
+        }),
+        new Set<string>(["casey-uuid", "team_lead"]),
+      );
+      expect(result.memories).toHaveLength(1);
+      expect(result.memories?.[0].content).toBe("valid");
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("Piece 3: drops memories missing agentId when validAgentIds is set (schema enforcement)", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = parseReviewToolCall(
+        makeToolCall({
+          verdict: "approve",
+          memories: [
+            // Missing agentId entirely — Anthropic schema layer should reject,
+            // but the parser is defensive.
+            { type: "lesson", content: "x", confidence: "high", source: "user_explicit" },
+          ],
+        }),
+        new Set<string>(["casey-uuid", "team_lead"]),
+      );
+      expect(result.memories).toBeUndefined();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});
+
+describe("buildReviewTool — dynamic agentId enum (Sprint M Piece 3)", () => {
+  it("builds the agentId enum from specialist UUIDs + 'team_lead' sentinel", () => {
+    const outputs = [
+      { agentId: "casey-uuid", agentName: "Casey", role: "Writer", content: "draft", archetype: "writer" as const },
+      { agentId: "morgan-uuid", agentName: "Morgan", role: "Researcher", content: "report", archetype: "researcher" as const },
+    ];
+    const tool = buildReviewTool(outputs) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { enum: string[] } } };
+        };
+      };
+    };
+    expect(schema.properties.memories.items.properties.agentId.enum).toEqual([
+      "casey-uuid",
+      "morgan-uuid",
+      "team_lead",
+    ]);
+  });
+
+  it("makes agentId required at the schema level (no nullable / undefined)", () => {
+    const outputs = [
+      { agentId: "casey-uuid", agentName: "Casey", role: "Writer", content: "draft", archetype: "writer" as const },
+    ];
+    const tool = buildReviewTool(outputs) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: { items: { required: string[] } };
+      };
+    };
+    expect(schema.properties.memories.items.required).toEqual([
+      "type",
+      "content",
+      "confidence",
+      "source",
+      "agentId",
+    ]);
+  });
+
+  it("handles empty specialist list (only 'team_lead' in enum — degenerate but valid)", () => {
+    const tool = buildReviewTool([]) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { enum: string[] } } };
+        };
+      };
+    };
+    expect(schema.properties.memories.items.properties.agentId.enum).toEqual([
+      "team_lead",
+    ]);
+  });
+
+  it("description includes the UUID → agentName + role mapping (Sonnet attribution helper)", () => {
+    const outputs = [
+      { agentId: "casey-uuid", agentName: "Casey", role: "Writer", content: "draft", archetype: "writer" as const },
+      { agentId: "morgan-uuid", agentName: "Morgan", role: "Researcher", content: "report", archetype: "researcher" as const },
+    ];
+    const tool = buildReviewTool(outputs) as CustomTool;
+    const schema = tool.input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { description: string } } };
+        };
+      };
+    };
+    const desc = schema.properties.memories.items.properties.agentId.description;
+    expect(desc).toContain("casey-uuid = Casey");
+    expect(desc).toContain("morgan-uuid = Morgan");
+    expect(desc).toContain("team_lead");
+  });
+});
+
+describe("PROPOSE_PCP_UPDATE_TOOL schema (Sprint M Piece 5)", () => {
+  it("is a custom tool named propose_pcp_update", () => {
+    expect(PROPOSE_PCP_UPDATE_TOOL.name).toBe("propose_pcp_update");
+    expect(
+      (PROPOSE_PCP_UPDATE_TOOL as CustomTool).input_schema,
+    ).toBeDefined();
+  });
+
+  it("requires section, proposed_content, reasoning", () => {
+    const schema = (PROPOSE_PCP_UPDATE_TOOL as CustomTool).input_schema as {
+      required: string[];
+    };
+    expect(schema.required).toEqual([
+      "section",
+      "proposed_content",
+      "reasoning",
+    ]);
+  });
+
+  it("constrains section to the closed PCP section enum (active sections only)", () => {
+    const schema = (PROPOSE_PCP_UPDATE_TOOL as CustomTool).input_schema as {
+      properties: { section: { enum: string[] } };
+    };
+    // Active section keys per context-profile/sections.ts. The 2 deferred
+    // V2 sections (role_and_responsibilities, team_and_relationships) are
+    // intentionally excluded — Sonnet shouldn't propose updates to
+    // sections that aren't active in the product yet.
+    const activeSections = [
+      "identity",
+      "communication_style",
+      "goals_and_priorities",
+      "preferences_and_constraints",
+      "current_projects",
+      "domain_knowledge",
+      "decision_log",
+      "operating_rhythms",
+      "dependencies",
+      "friction_points",
+      "quality_standards",
+      "delegation_boundaries",
+      "mental_models",
+      "tools_and_systems",
+    ];
+    expect(schema.properties.section.enum.sort()).toEqual(activeSections.sort());
+  });
+});
+
+describe("parsePcpProposalToolCall (Sprint M Piece 5)", () => {
+  it("returns null on undefined / wrong tool name", () => {
+    expect(parsePcpProposalToolCall(undefined)).toBeNull();
+    expect(
+      parsePcpProposalToolCall({ name: "submit_review", input: {} }),
+    ).toBeNull();
+  });
+
+  it("parses a well-formed proposal", () => {
+    const result = parsePcpProposalToolCall({
+      name: "propose_pcp_update",
+      input: {
+        section: "communication_style",
+        proposed_content: "casual, contraction-friendly",
+        reasoning: "shifted across 7 corrections",
+      },
+    });
+    expect(result).toEqual({
+      section: "communication_style",
+      proposedContent: "casual, contraction-friendly",
+      reasoning: "shifted across 7 corrections",
+    });
+  });
+
+  it("returns null when section is outside the closed enum", () => {
+    const result = parsePcpProposalToolCall({
+      name: "propose_pcp_update",
+      input: {
+        section: "drift_section",
+        proposed_content: "x",
+        reasoning: "y",
+      },
+    });
+    expect(result).toBeNull();
+  });
+
+  it("returns null when proposed_content is empty / whitespace", () => {
+    expect(
+      parsePcpProposalToolCall({
+        name: "propose_pcp_update",
+        input: { section: "identity", proposed_content: "", reasoning: "y" },
+      }),
+    ).toBeNull();
+    expect(
+      parsePcpProposalToolCall({
+        name: "propose_pcp_update",
+        input: { section: "identity", proposed_content: "   ", reasoning: "y" },
+      }),
+    ).toBeNull();
+  });
+
+  it("returns null when reasoning is empty (audit safety)", () => {
+    expect(
+      parsePcpProposalToolCall({
+        name: "propose_pcp_update",
+        input: {
+          section: "identity",
+          proposed_content: "ok",
+          reasoning: "",
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("trims whitespace from content + reasoning", () => {
+    const result = parsePcpProposalToolCall({
+      name: "propose_pcp_update",
+      input: {
+        section: "identity",
+        proposed_content: "  hello  ",
+        reasoning: "  why  ",
+      },
+    });
+    expect(result?.proposedContent).toBe("hello");
+    expect(result?.reasoning).toBe("why");
+  });
+});
+
+describe("assembleReviewHandoff — Sprint M Piece 5 dual-tool surface", () => {
+  it("system prompt includes the PCP self-evolution guidance section", () => {
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Help me with research",
+      sampleOutputs,
+    );
+    expect(envelope.systemPrompt).toContain("PCP self-evolution");
+    expect(envelope.systemPrompt).toContain("propose_pcp_update");
+  });
+
+  it("system prompt names the example PCP shifts (when to propose)", () => {
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Help me with research",
+      sampleOutputs,
+    );
+    expect(envelope.systemPrompt).toContain("communication style has clearly shifted");
+    expect(envelope.systemPrompt).toContain("identity-level shift");
+  });
+
+  it("system prompt includes the 'when NOT to propose' guardrail", () => {
+    const envelope = assembleReviewHandoff(
+      "Indy",
+      "Help me with research",
+      sampleOutputs,
+    );
+    expect(envelope.systemPrompt).toContain("NOT to propose");
+    expect(envelope.systemPrompt).toContain("single correction");
+  });
+});
+
+describe("assembleReviewHandoff — Sprint M Piece 3 ABOUT_USER discipline", () => {
+  it("system prompt includes the ABOUT_USER vs ABOUT_WORLD self-check phrasing", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    expect(envelope.systemPrompt).toContain("ABOUT THE USER");
+    expect(envelope.systemPrompt).toContain("ABOUT THE WORLD");
+  });
+
+  it("system prompt includes the DO / DO NOT extraction examples", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    // DO examples
+    expect(envelope.systemPrompt).toContain("User prefers casual");
+    expect(envelope.systemPrompt).toContain("User works in B2B SaaS");
+    // DO NOT examples (research findings, world knowledge)
+    expect(envelope.systemPrompt).toContain("research finding");
+    expect(envelope.systemPrompt).toContain("workspace");
+  });
+
+  it("system prompt instructs each candidate to be tagged with agentId", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    expect(envelope.systemPrompt).toContain("agentId");
+    expect(envelope.systemPrompt).toContain("team_lead");
+  });
+
+  it("review tool agentId enum includes the specialist UUIDs from sampleOutputs", () => {
+    const envelope = assembleReviewHandoff("Indy", "Help me with research", sampleOutputs);
+    // Sprint M Piece 5: tools[0] is the dynamic submit_review tool.
+    const reviewTool = envelope.tools[0];
+    const schema = (reviewTool as CustomTool).input_schema as {
+      properties: {
+        memories: {
+          items: { properties: { agentId: { enum: string[] } } };
+        };
+      };
+    };
+    // sampleOutputs is defined elsewhere in this file with at least one
+    // specialist; the enum MUST include those UUIDs + "team_lead".
+    expect(schema.properties.memories.items.properties.agentId.enum).toContain("team_lead");
+    for (const o of sampleOutputs) {
+      expect(schema.properties.memories.items.properties.agentId.enum).toContain(o.agentId);
+    }
   });
 });
 

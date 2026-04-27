@@ -1,6 +1,13 @@
 import { describe, it, expect, vi } from "vitest";
 import { createMemoryModule } from "../index";
-import { createMockEmbedding, createMockMemoryDb, makeMemoryRow } from "./helpers";
+import {
+  createMockEmbedding,
+  createMockEnricher,
+  createMockMemoryDb,
+  createMockReconciler,
+  makeMemoryRow,
+} from "./helpers";
+import type { Consolidator, ConsolidationOutput } from "../consolidation";
 
 describe("createMemoryModule", () => {
   describe("saveMemory", () => {
@@ -43,6 +50,1002 @@ describe("createMemoryModule", () => {
         status: "pending",
       });
       expect(memories[0].status).toBe("pending");
+    });
+
+    // Sprint M Piece 1: A-MEM enrichment integration. Pin the parallel-save
+    // shape, the persisted enrichment fields, the pre-enriched bypass path,
+    // graceful degrade on enricher failure, and cost-telemetry firing.
+
+    it("Piece 1: persists enrichment fields when enricher is wired and succeeds", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "less formal please, drop the jargon",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(enricher.callCount).toBe(1);
+      expect(memories[0].category).toBe("voice_and_style");
+      expect(memories[0].keywords).toEqual(["tone", "writing", "voice"]);
+      expect(memories[0].context_description).toBe("Test memory enrichment fixture.");
+    });
+
+    it("Piece 1: persists null enrichment fields when no enricher is wired (back-compat)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      // No enricher passed — back-compat with pre-Sprint-M callers (tests, etc).
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "test",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(memories[0].category).toBeNull();
+      expect(memories[0].keywords).toBeNull();
+      expect(memories[0].context_description).toBeNull();
+    });
+
+    it("Piece 1: defaults tier='raw' on every fresh save", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding(), createMockEnricher("success"));
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(memories[0].tier).toBe("raw");
+    });
+
+    it("Piece 1: skips enricher when caller pre-enriches (consolidation pre-fills these)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "consolidated content",
+        source: "system_detected",
+        confidence: "high",
+        category: "voice_and_style",
+        keywords: ["consolidated", "pre-enriched", "bypass"],
+        contextDescription: "Pre-enriched by Piece 4 consolidator.",
+        tier: "consolidated",
+        parentMemoryIds: ["raw-1", "raw-2"],
+      });
+      // Enricher MUST NOT be called when caller pre-enriches.
+      expect(enricher.callCount).toBe(0);
+      expect(memories[0].category).toBe("voice_and_style");
+      expect(memories[0].keywords).toEqual([
+        "consolidated",
+        "pre-enriched",
+        "bypass",
+      ]);
+      expect(memories[0].context_description).toBe(
+        "Pre-enriched by Piece 4 consolidator.",
+      );
+      expect(memories[0].tier).toBe("consolidated");
+      expect(memories[0].parent_memory_ids).toEqual(["raw-1", "raw-2"]);
+    });
+
+    it("Piece 1: degrades gracefully when enricher returns null (Haiku fail)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("returns-null");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "less formal please",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      // Memory saves with null enrichment fields — retrieval still works via
+      // embedding + raw-content keyword.
+      expect(enricher.callCount).toBe(1);
+      expect(memories[0].category).toBeNull();
+      expect(memories[0].keywords).toBeNull();
+      expect(memories[0].context_description).toBeNull();
+      // Memory itself persisted — graceful degrade, not a hard error.
+      expect(memories[0].content).toBe("less formal please");
+    });
+
+    it("Piece 1: degrades gracefully when enricher throws (defensive — should not happen)", async () => {
+      const { db, memories } = createMockMemoryDb();
+      const enricher = createMockEnricher("throws");
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+        await mod.saveMemory({
+          userId: "user-1",
+          type: "lesson",
+          content: "test",
+          source: "user_explicit",
+          confidence: "high",
+        });
+        // Memory still saves; warning logged.
+        expect(memories.length).toBe(1);
+        expect(memories[0].category).toBeNull();
+        const warned = warnSpy.mock.calls.some((args) =>
+          String(args[0]).includes("enrichment rejected"),
+        );
+        expect(warned).toBe(true);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("Piece 1: still fails when embedding rejects (existing contract preserved)", async () => {
+      const { db } = createMockMemoryDb();
+      const failingEmbedding = {
+        ...createMockEmbedding(),
+        embed: async () => {
+          throw new Error("voyage 503 transient");
+        },
+      };
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, failingEmbedding, enricher);
+      await expect(
+        mod.saveMemory({
+          userId: "user-1",
+          type: "lesson",
+          content: "x",
+          source: "user_explicit",
+          confidence: "high",
+        }),
+      ).rejects.toThrow(/Failed to embed memory: voyage 503 transient/);
+    });
+
+    it("Piece 1: fires increment_memory_cost RPC when sessionId + enrichment ran", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        sessionId: "session-7",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      // Fire-and-forget RPC: give the chain a microtask to resolve.
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(1);
+      expect(costCalls[0].args).toEqual({
+        p_session_id: "session-7",
+        p_operation: "enricher",
+        p_input_tokens: 100,
+        p_output_tokens: 30,
+      });
+    });
+
+    it("Piece 1: skips cost telemetry when enricher returned null (no Haiku tokens to log)", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("returns-null");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        sessionId: "session-7",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(0);
+    });
+
+    it("Piece 1: skips cost telemetry when no sessionId (cron consolidation path)", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        // no sessionId
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(0);
+    });
+
+    it("Piece 1: skips cost telemetry when caller pre-enriches (no Haiku ran)", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const enricher = createMockEnricher("success");
+      const mod = createMemoryModule(db, createMockEmbedding(), enricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        sessionId: "session-7",
+        type: "lesson",
+        content: "x",
+        source: "system_detected",
+        confidence: "high",
+        category: "voice_and_style",
+        keywords: ["a", "b", "c"],
+        contextDescription: "ok",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      const costCalls = rpcCalls.filter(
+        (c) => c.fn === "increment_memory_cost",
+      );
+      expect(costCalls.length).toBe(0);
+    });
+
+    it("Piece 1: parallel-save — embedding + enrichment overlap (Promise.allSettled concurrency pin)", async () => {
+      const { db } = createMockMemoryDb();
+      // Structural pin: a shared counter increments on entry and decrements
+      // on exit of each function. If saveMemory awaits embedding before
+      // enrichment (serial), `maxConcurrent` never exceeds 1. With
+      // Promise.allSettled (parallel), both increment before either
+      // decrements → maxConcurrent === 2. Robust against CI timing variance.
+      let concurrent = 0;
+      let maxConcurrent = 0;
+      const slowEmbedding = {
+        callCount: 0,
+        embed: async () => {
+          concurrent++;
+          maxConcurrent = Math.max(maxConcurrent, concurrent);
+          await new Promise((r) => setTimeout(r, 5));
+          concurrent--;
+          return [...new Array(1024).fill(0.1)];
+        },
+        embedBatch: async () => [],
+      };
+      const slowEnricher = {
+        get callCount() { return 1; },
+        enrich: async () => {
+          concurrent++;
+          maxConcurrent = Math.max(maxConcurrent, concurrent);
+          await new Promise((r) => setTimeout(r, 5));
+          concurrent--;
+          return {
+            result: {
+              category: "voice_and_style" as const,
+              keywords: ["a", "b", "c"],
+              contextDescription: "ok",
+            },
+            inputTokens: 1,
+            outputTokens: 1,
+          };
+        },
+      };
+      const mod = createMemoryModule(db, slowEmbedding, slowEnricher);
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(maxConcurrent).toBe(2);
+    });
+
+    // ─── Sprint M Piece 2: Mem0 reconciliation integration ────────────────
+
+    it("Piece 2: skips reconciler when source=system_detected (Gate 1)", async () => {
+      // Seed an existing memory similar enough that Gate 2 would pass.
+      const existing = makeMemoryRow({
+        id: "mem-existing",
+        user_id: "user-1",
+        content: "less formal preferred",
+      });
+      const { db } = createMockMemoryDb([existing]);
+      const reconciler = createMockReconciler({
+        action: "ADD",
+        targetMemoryId: null,
+        mergedContent: null,
+        reasoning: "should not fire",
+      });
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "casual tone",
+        source: "system_detected",
+        confidence: "medium",
+      });
+      expect(reconciler.decideCalls).toBe(0);
+    });
+
+    it("Piece 2: skips reconciler when no similar memories exist (Gate 2 — null topRrf)", async () => {
+      // Empty DB → no similar.
+      const { db } = createMockMemoryDb();
+      const reconciler = createMockReconciler({
+        action: "ADD",
+        targetMemoryId: null,
+        mergedContent: null,
+        reasoning: "should not fire",
+      });
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "casual tone",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(reconciler.decideCalls).toBe(0);
+    });
+
+    it("Piece 2: skips reconciler when caller pre-enriches (Piece 4 path)", async () => {
+      const { db } = createMockMemoryDb();
+      const reconciler = createMockReconciler({
+        action: "ADD",
+        targetMemoryId: null,
+        mergedContent: null,
+        reasoning: "should not fire",
+      });
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+        category: "voice_and_style",
+        keywords: ["pre", "enriched", "consolidation"],
+        contextDescription: "Pre-enriched.",
+        tier: "consolidated",
+      });
+      expect(reconciler.decideCalls).toBe(0);
+    });
+
+    it("Piece 2: ADD path — writes audit decision='ADD' with new memory id as resulting", async () => {
+      // Seed a memory similar enough to pass Gate 2 (mock returns rrf=1/61 ≈
+      // 0.016 by default — too low). Override the rpc to return higher rrf
+      // so the gate passes.
+      const existing = makeMemoryRow({
+        id: "mem-existing",
+        user_id: "user-1",
+        content: "old",
+      });
+      const { db, reconciliationAudits } = createMockMemoryDb([existing]);
+      // Patch hybrid_memory_search to return rrf >= 0.5 so Gate 2 passes.
+      const origRpc = (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc;
+      (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc = (
+        fn: string,
+        args: Record<string, unknown>,
+      ) => {
+        if (fn === "hybrid_memory_search") {
+          return Promise.resolve({
+            data: [{ ...existing, semantic_rank: 1, keyword_rank: 1, rrf_score: 0.7 }],
+            error: null,
+          });
+        }
+        return origRpc(fn, args);
+      };
+      const reconciler = createMockReconciler(
+        {
+          action: "ADD",
+          targetMemoryId: null,
+          mergedContent: null,
+          reasoning: "candidate is genuinely new",
+        },
+        { inputTokens: 220, outputTokens: 60 },
+      );
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      const saved = await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "casual tone",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(reconciler.decideCalls).toBe(1);
+      expect(reconciler.auditCalls.length).toBe(1);
+      expect(reconciler.auditCalls[0]).toMatchObject({
+        userId: "user-1",
+        decision: "ADD",
+        targetMemoryId: null,
+        resultingMemoryId: saved.id,
+        candidateContent: "casual tone",
+        inputTokens: 220,
+        outputTokens: 60,
+      });
+      // Memory was inserted (the ADD case fell through to INSERT).
+      expect(saved.content).toBe("casual tone");
+    });
+
+    it("Piece 2: NOOP path — returns target memory + writes audit, NO new INSERT", async () => {
+      const existing = makeMemoryRow({
+        id: "mem-existing",
+        user_id: "user-1",
+        content: "less formal preferred",
+      });
+      const { db, memories } = createMockMemoryDb([existing]);
+      const origRpc = (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc;
+      (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc = (
+        fn: string,
+        args: Record<string, unknown>,
+      ) => {
+        if (fn === "hybrid_memory_search") {
+          return Promise.resolve({
+            data: [{ ...existing, semantic_rank: 1, keyword_rank: 1, rrf_score: 0.8 }],
+            error: null,
+          });
+        }
+        return origRpc(fn, args);
+      };
+      const reconciler = createMockReconciler({
+        action: "NOOP",
+        targetMemoryId: "mem-existing",
+        mergedContent: null,
+        reasoning: "already covered",
+      });
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      const memoriesBefore = memories.length;
+      const saved = await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "casual tone",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(saved.id).toBe("mem-existing");
+      expect(memories.length).toBe(memoriesBefore); // No new memory inserted.
+      expect(reconciler.auditCalls.length).toBe(1);
+      expect(reconciler.auditCalls[0]).toMatchObject({
+        decision: "NOOP",
+        targetMemoryId: "mem-existing",
+        resultingMemoryId: "mem-existing",
+      });
+    });
+
+    it("Piece 2: UPDATE path — calls supersedeMemory + writes audit + returns merged memory", async () => {
+      const existing = makeMemoryRow({
+        id: "mem-existing",
+        user_id: "user-1",
+        content: "less formal preferred",
+      });
+      const { db, memories, rpcCalls } = createMockMemoryDb([existing]);
+      const origRpc = (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc;
+      (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc = (
+        fn: string,
+        args: Record<string, unknown>,
+      ) => {
+        if (fn === "hybrid_memory_search") {
+          return Promise.resolve({
+            data: [{ ...existing, semantic_rank: 1, keyword_rank: 1, rrf_score: 0.8 }],
+            error: null,
+          });
+        }
+        return origRpc(fn, args);
+      };
+      const reconciler = createMockReconciler({
+        action: "UPDATE",
+        targetMemoryId: "mem-existing",
+        mergedContent: "casual, jargon-free, more human",
+        reasoning: "same theme, new specifics",
+      });
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      const saved = await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "more human, less corporate",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      // supersede_memory RPC was called.
+      const supersedeCalls = rpcCalls.filter((c) => c.fn === "supersede_memory");
+      expect(supersedeCalls.length).toBe(1);
+      expect(supersedeCalls[0].args).toMatchObject({
+        p_old_id: "mem-existing",
+        p_new_content: "casual, jargon-free, more human",
+      });
+      // Old memory marked superseded.
+      expect(memories.find((m) => m.id === "mem-existing")?.status).toBe(
+        "superseded",
+      );
+      // Saved is the new merged row.
+      expect(saved.content).toBe("casual, jargon-free, more human");
+      // Audit row records UPDATE.
+      expect(reconciler.auditCalls[0]).toMatchObject({
+        decision: "UPDATE",
+        targetMemoryId: "mem-existing",
+        resultingMemoryId: saved.id,
+      });
+    });
+
+    it("Piece 2: DELETE_SUPPRESSED — env not set; treats as NOOP, audits with DELETE_SUPPRESSED prefix", async () => {
+      const prev = process.env.TRELLIS_MEMORY_ALLOW_DELETE;
+      delete process.env.TRELLIS_MEMORY_ALLOW_DELETE;
+      try {
+        const existing = makeMemoryRow({
+          id: "mem-existing",
+          user_id: "user-1",
+          content: "formal preferred for legal docs",
+        });
+        const { db, memories } = createMockMemoryDb([existing]);
+        const origRpc = (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc;
+        (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc = (
+          fn: string,
+          args: Record<string, unknown>,
+        ) => {
+          if (fn === "hybrid_memory_search") {
+            return Promise.resolve({
+              data: [{ ...existing, semantic_rank: 1, keyword_rank: 1, rrf_score: 0.8 }],
+              error: null,
+            });
+          }
+          return origRpc(fn, args);
+        };
+        const reconciler = createMockReconciler({
+          action: "DELETE",
+          targetMemoryId: "mem-existing",
+          mergedContent: null,
+          reasoning: "preference reversed",
+        });
+        const mod = createMemoryModule(
+          db,
+          createMockEmbedding(),
+          createMockEnricher("success"),
+          reconciler,
+        );
+        const memoriesBefore = memories.length;
+        const saved = await mod.saveMemory({
+          userId: "user-1",
+          type: "lesson",
+          content: "casual is what I want now",
+          source: "user_explicit",
+          confidence: "high",
+        });
+        // Existing memory was NOT touched.
+        expect(memories.find((m) => m.id === "mem-existing")?.status).toBe(
+          "confirmed",
+        );
+        // No new memory inserted (treated as NOOP).
+        expect(memories.length).toBe(memoriesBefore);
+        // Returned the existing memory.
+        expect(saved.id).toBe("mem-existing");
+        // Audit row records DELETE_SUPPRESSED + reasoning prefix.
+        expect(reconciler.auditCalls[0]).toMatchObject({
+          decision: "DELETE_SUPPRESSED",
+          targetMemoryId: "mem-existing",
+          resultingMemoryId: "mem-existing",
+        });
+        expect(reconciler.auditCalls[0].reasoning).toContain("[DELETE_SUPPRESSED]");
+      } finally {
+        if (prev !== undefined) process.env.TRELLIS_MEMORY_ALLOW_DELETE = prev;
+      }
+    });
+
+    it("Piece 2: DELETE-authorized — env=true; dismisses target + INSERTs candidate + audits DELETE", async () => {
+      const prev = process.env.TRELLIS_MEMORY_ALLOW_DELETE;
+      process.env.TRELLIS_MEMORY_ALLOW_DELETE = "true";
+      try {
+        const existing = makeMemoryRow({
+          id: "mem-existing",
+          user_id: "user-1",
+          content: "formal preferred",
+          status: "confirmed",
+        });
+        const { db, memories } = createMockMemoryDb([existing]);
+        const origRpc = (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc;
+        (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc = (
+          fn: string,
+          args: Record<string, unknown>,
+        ) => {
+          if (fn === "hybrid_memory_search") {
+            return Promise.resolve({
+              data: [{ ...existing, semantic_rank: 1, keyword_rank: 1, rrf_score: 0.8 }],
+              error: null,
+            });
+          }
+          return origRpc(fn, args);
+        };
+        const reconciler = createMockReconciler({
+          action: "DELETE",
+          targetMemoryId: "mem-existing",
+          mergedContent: null,
+          reasoning: "preference reversed",
+        });
+        const mod = createMemoryModule(
+          db,
+          createMockEmbedding(),
+          createMockEnricher("success"),
+          reconciler,
+        );
+        const saved = await mod.saveMemory({
+          userId: "user-1",
+          type: "lesson",
+          content: "casual is what I want now",
+          source: "user_explicit",
+          confidence: "high",
+        });
+        // Existing memory is dismissed (status='dismissed').
+        expect(memories.find((m) => m.id === "mem-existing")?.status).toBe(
+          "dismissed",
+        );
+        // New candidate WAS inserted.
+        expect(saved.content).toBe("casual is what I want now");
+        // Audit row records DELETE.
+        expect(reconciler.auditCalls[0]).toMatchObject({
+          decision: "DELETE",
+          targetMemoryId: "mem-existing",
+          resultingMemoryId: saved.id,
+        });
+      } finally {
+        if (prev === undefined) delete process.env.TRELLIS_MEMORY_ALLOW_DELETE;
+        else process.env.TRELLIS_MEMORY_ALLOW_DELETE = prev;
+      }
+    });
+
+    it("Piece 2: cost telemetry fires 'reconciler' op when reconciler ran (in addition to enricher)", async () => {
+      const existing = makeMemoryRow({
+        id: "mem-existing",
+        user_id: "user-1",
+        content: "old",
+      });
+      const { db, rpcCalls } = createMockMemoryDb([existing]);
+      const origRpc = (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc;
+      (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc = (
+        fn: string,
+        args: Record<string, unknown>,
+      ) => {
+        if (fn === "hybrid_memory_search") {
+          return Promise.resolve({
+            data: [{ ...existing, semantic_rank: 1, keyword_rank: 1, rrf_score: 0.8 }],
+            error: null,
+          });
+        }
+        return origRpc(fn, args);
+      };
+      const reconciler = createMockReconciler(
+        {
+          action: "ADD",
+          targetMemoryId: null,
+          mergedContent: null,
+          reasoning: "ok",
+        },
+        { inputTokens: 250, outputTokens: 80 },
+      );
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      await mod.saveMemory({
+        userId: "user-1",
+        sessionId: "session-7",
+        type: "lesson",
+        content: "x",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      const enricherCalls = rpcCalls.filter(
+        (c) =>
+          c.fn === "increment_memory_cost" && c.args.p_operation === "enricher",
+      );
+      const reconcilerCalls = rpcCalls.filter(
+        (c) =>
+          c.fn === "increment_memory_cost" &&
+          c.args.p_operation === "reconciler",
+      );
+      expect(enricherCalls.length).toBe(1);
+      expect(reconcilerCalls.length).toBe(1);
+      expect(reconcilerCalls[0].args).toEqual({
+        p_session_id: "session-7",
+        p_operation: "reconciler",
+        p_input_tokens: 250,
+        p_output_tokens: 80,
+      });
+    });
+
+    it("Piece 2: graceful degrade — reconciler returns null (gating skipped or Sonnet failed); falls through to ADD without audit", async () => {
+      const existing = makeMemoryRow({ id: "mem-existing", user_id: "user-1" });
+      const { db, memories } = createMockMemoryDb([existing]);
+      const origRpc = (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc;
+      (db as unknown as { rpc: (fn: string, args: Record<string, unknown>) => unknown }).rpc = (
+        fn: string,
+        args: Record<string, unknown>,
+      ) => {
+        if (fn === "hybrid_memory_search") {
+          return Promise.resolve({
+            data: [{ ...existing, semantic_rank: 1, keyword_rank: 1, rrf_score: 0.8 }],
+            error: null,
+          });
+        }
+        return origRpc(fn, args);
+      };
+      // Reconciler returns null (Sonnet error / malformed schema).
+      const reconciler = createMockReconciler(null);
+      const mod = createMemoryModule(
+        db,
+        createMockEmbedding(),
+        createMockEnricher("success"),
+        reconciler,
+      );
+      const saved = await mod.saveMemory({
+        userId: "user-1",
+        type: "lesson",
+        content: "casual tone",
+        source: "user_explicit",
+        confidence: "high",
+      });
+      expect(reconciler.decideCalls).toBe(1);
+      // Fell through to INSERT (the new memory was added).
+      expect(memories.length).toBe(2);
+      expect(saved.content).toBe("casual tone");
+      // No audit row when reconciler decided null.
+      expect(reconciler.auditCalls.length).toBe(0);
+    });
+  });
+
+  // ─── Sprint M Piece 4: consolidation integration ──────────────────────
+
+  describe("Piece 4: consolidateAgent", () => {
+    function makeMockConsolidator(
+      output: ConsolidationOutput | null,
+    ): Consolidator & { calls: number } {
+      let calls = 0;
+      return {
+        get calls() { return calls; },
+        model: "claude-sonnet-4-mock",
+        consolidate: async () => {
+          calls++;
+          return output;
+        },
+      };
+    }
+
+    it("returns 'cooldown' when last attempt is within 30 min", async () => {
+      const { db, setCooldown } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw" }),
+      ]);
+      // Set cooldown 5 minutes ago (within 30 min window)
+      setCooldown("user-1", "agent-1", new Date(Date.now() - 5 * 60 * 1000));
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("cooldown");
+      expect(result.consolidationsCreated).toBe(0);
+      expect(result.cooldownRemainingMs).toBeGreaterThan(0);
+      // Sonnet was NOT called.
+      expect(consolidator.calls).toBe(0);
+    });
+
+    it("returns 'no-raw' when fewer than 3 raw memories exist", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw" }),
+      ]);
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("no-raw");
+      expect(consolidator.calls).toBe(0);
+    });
+
+    it("returns 'quality-gate' when avg importance below threshold", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "system_detected" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "system_detected" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "system_detected" }),
+      ]);
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("quality-gate");
+      expect(consolidator.calls).toBe(0);
+    });
+
+    it("returns 'sonnet-failure' when consolidator returns null", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator(null);
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("sonnet-failure");
+      expect(consolidator.calls).toBe(1);
+    });
+
+    it("returns 'no-patterns' when consolidator returns empty consolidations array", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator({
+        consolidations: [],
+        inputTokens: 100,
+        outputTokens: 20,
+      });
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("no-patterns");
+      expect(result.consolidationsCreated).toBe(0);
+    });
+
+    it("returns 'success' + INSERTs consolidated memories (pre-enriched, tier=consolidated)", async () => {
+      const { db, memories } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator({
+        consolidations: [
+          {
+            content: "Casey writes casual",
+            type: "lesson",
+            parentMemoryIds: ["r1", "r2", "r3"],
+            keywords: ["tone", "casual", "voice"],
+            category: "voice_and_style",
+            contextDescription: "Three corrections cluster on casual tone.",
+            reasoning: "All three target the same theme.",
+          },
+        ],
+        inputTokens: 800,
+        outputTokens: 200,
+      });
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("success");
+      expect(result.consolidationsCreated).toBe(1);
+      // The new consolidated memory exists with tier='consolidated' + parents.
+      const consolidated = memories.find((m) => m.tier === "consolidated");
+      expect(consolidated).toBeDefined();
+      expect(consolidated?.parent_memory_ids).toEqual(["r1", "r2", "r3"]);
+      expect(consolidated?.category).toBe("voice_and_style");
+      expect(consolidated?.content).toBe("Casey writes casual");
+    });
+
+    it("marks cooldown attempt after Sonnet runs (regardless of outcome)", async () => {
+      const { db, consolidationCooldowns } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+      ]);
+      const consolidator = makeMockConsolidator({
+        consolidations: [],
+        inputTokens: 100,
+        outputTokens: 20,
+      });
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      await mod.consolidateAgent("user-1", "agent-1");
+      // Cooldown timestamp set even though no patterns emerged.
+      expect(consolidationCooldowns.has("user-1::agent-1")).toBe(true);
+    });
+
+    it("returns no-raw when no consolidator wired (back-compat)", async () => {
+      const { db } = createMockMemoryDb();
+      // No consolidator passed.
+      const mod = createMemoryModule(db, createMockEmbedding());
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("no-raw");
+    });
+  });
+
+  describe("Piece 4: getRawMemoryStats", () => {
+    it("counts raw memories for (userId, agentId)", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", user_id: "user-1", agent_id: "agent-1", tier: "raw" }),
+        makeMemoryRow({ id: "r2", user_id: "user-1", agent_id: "agent-1", tier: "raw" }),
+        // Different agent
+        makeMemoryRow({ id: "r3", user_id: "user-1", agent_id: "agent-2", tier: "raw" }),
+        // Consolidated tier — not counted
+        makeMemoryRow({ id: "c1", user_id: "user-1", agent_id: "agent-1", tier: "consolidated" }),
+      ]);
+      const mod = createMemoryModule(db, createMockEmbedding());
+      const stats = await mod.getRawMemoryStats("user-1", "agent-1");
+      expect(stats.totalRawCount).toBe(2);
+      expect(stats.sameCategoryCount).toBe(0); // No category passed
+    });
+
+    it("counts same-category subset when category passed", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({
+          id: "r1",
+          user_id: "user-1",
+          agent_id: "agent-1",
+          tier: "raw",
+          category: "voice_and_style",
+        }),
+        makeMemoryRow({
+          id: "r2",
+          user_id: "user-1",
+          agent_id: "agent-1",
+          tier: "raw",
+          category: "voice_and_style",
+        }),
+        makeMemoryRow({
+          id: "r3",
+          user_id: "user-1",
+          agent_id: "agent-1",
+          tier: "raw",
+          category: "domain_context",
+        }),
+      ]);
+      const mod = createMemoryModule(db, createMockEmbedding());
+      const stats = await mod.getRawMemoryStats(
+        "user-1",
+        "agent-1",
+        "voice_and_style",
+      );
+      expect(stats.totalRawCount).toBe(3);
+      expect(stats.sameCategoryCount).toBe(2);
+    });
+  });
+
+  describe("Piece 4: searchWithVector v3 SQL params", () => {
+    it("passes p_prefer_tier='consolidated' by default", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.searchWithVector("user-1", new Array(1024).fill(0.1), "query");
+      const search = rpcCalls.find((c) => c.fn === "hybrid_memory_search");
+      expect(search?.args.p_prefer_tier).toBe("consolidated");
+    });
+
+    it("passes p_project_scope='boost' by default", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.searchWithVector("user-1", new Array(1024).fill(0.1), "query");
+      const search = rpcCalls.find((c) => c.fn === "hybrid_memory_search");
+      expect(search?.args.p_project_scope).toBe("boost");
+    });
+
+    it("forwards explicit overrides", async () => {
+      const { db, rpcCalls } = createMockMemoryDb();
+      const mod = createMemoryModule(db, createMockEmbedding());
+      await mod.searchWithVector(
+        "user-1",
+        new Array(1024).fill(0.1),
+        "query",
+        { preferTier: null, projectScope: "isolate" },
+      );
+      const search = rpcCalls.find((c) => c.fn === "hybrid_memory_search");
+      expect(search?.args.p_prefer_tier).toBeNull();
+      expect(search?.args.p_project_scope).toBe("isolate");
     });
   });
 

@@ -209,6 +209,64 @@ export type OrchestratorEvent =
   | { type: "memory_saved"; memoryId: string; content: string; memoryType: string }
   | { type: "memory_suggestion"; memoryId: string; content: string; memoryType: string }
   /**
+   * Sprint M Piece 6: live memory event surface for the Memory tab.
+   *
+   * Five new event types feeding the workspace-panel Memory tab's live
+   * events feed (top third). Each one is emitted immediately when the
+   * underlying memory state-change happens — saveMemory ADD, reconciler
+   * UPDATE/NOOP/DELETE-suppressed, consolidator INSERT, propose_pcp_update.
+   *
+   * SSE handler idempotence-under-replay invariant (CLAUDE.md `Streaming
+   * & Reliability`): each event carries a server-stable id (memoryId,
+   * consolidatedMemoryId, etc.). The receiver upserts by that id so a
+   * reconnect-from-zero re-emit doesn't duplicate cards.
+   *
+   * The fifth (`memory_applied`) is wire-stable for a future sprint —
+   * it tracks which memories were used in a specialist's prompt. NOT
+   * emitted by Sprint M; the type ships now so future SSE handlers
+   * don't need to migrate the panel-store shape.
+   */
+  | {
+      type: "memory_learned";
+      runId?: string;
+      memoryId: string;
+      agentId: string | null;
+      content: string;
+      memoryType: string;
+      reasoning?: string;
+    }
+  | {
+      type: "memory_applied";
+      runId: string;
+      memoryId: string;
+      agentId: string;
+      appliedToAgentId: string;
+      content: string;
+    }
+  | {
+      type: "memory_reconciled";
+      runId?: string;
+      action: "ADD" | "UPDATE" | "NOOP" | "DELETE" | "DELETE_SUPPRESSED";
+      targetMemoryId: string | null;
+      resultingMemoryId: string;
+      reasoning: string;
+    }
+  | {
+      type: "memory_consolidated";
+      runId?: string;
+      agentId: string;
+      consolidatedMemoryId: string;
+      parentMemoryIds: string[];
+      reasoning: string;
+    }
+  | {
+      type: "pcp_proposal";
+      runId: string;
+      section: string;
+      proposedContent: string;
+      reasoning: string;
+    }
+  /**
    * Stage 3.5a per-tool-call lifecycle: the WDK orchestrator emits a
    * `tool_activity` event twice per tool call — once with status='running'
    * when the call starts, once with status='done' (or 'failed') + completedAt

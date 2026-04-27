@@ -19,6 +19,8 @@ function makeMockMemory(results: ScoredMemory[] = []): MemoryModule & {
     updateMemory: vi.fn(),
     deleteMemory: vi.fn(),
     pinMemory: vi.fn(),
+    getRawMemoryStats: vi.fn().mockResolvedValue({ totalRawCount: 0, sameCategoryCount: 0 }),
+    consolidateAgent: vi.fn().mockResolvedValue({ outcome: 'no-raw', consolidationsCreated: 0, consolidationDetails: [] }),
   };
 }
 

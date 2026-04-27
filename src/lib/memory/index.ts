@@ -1,17 +1,32 @@
 import type { Database } from "../db";
 import type { EmbeddingModule } from "../embedding/types";
 import type {
+  ConsolidationAttemptResult,
   Memory,
   MemoryModule,
   MemorySource,
   MemoryStatus,
+  MemoryTier,
   MemoryType,
   NewMemory,
+  RawMemoryStats,
   SaveMemoryOptions,
   ScoredMemory,
   ListOptions,
   RetrievalOptions,
 } from "./types";
+import type { Enricher, EnrichmentOutput, MemoryCategory } from "./enrichment";
+import {
+  isDeleteAuthorized,
+  shouldRunReconciler,
+  type Reconciler,
+} from "./reconciliation";
+import {
+  CONSOLIDATION_COOLDOWN_MS,
+  MIN_RAW_FOR_CONSOLIDATION,
+  passesQualityGate,
+  type Consolidator,
+} from "./consolidation";
 
 interface MemoryRow {
   id: string;
@@ -31,6 +46,12 @@ interface MemoryRow {
   pinned: boolean;
   access_count: number;
   last_accessed_at: string | null;
+  // Sprint M Piece 1
+  category: string | null;
+  keywords: string[] | null;
+  context_description: string | null;
+  tier: string;
+  parent_memory_ids: string[] | null;
   created_at: string;
   updated_at: string;
 }
@@ -60,6 +81,11 @@ function rowToMemory(row: MemoryRow): Memory {
     pinned: row.pinned,
     accessCount: row.access_count,
     lastAccessedAt: row.last_accessed_at ? new Date(row.last_accessed_at) : null,
+    category: (row.category as MemoryCategory | null) ?? null,
+    keywords: row.keywords ?? null,
+    contextDescription: row.context_description ?? null,
+    tier: ((row.tier as MemoryTier | undefined) ?? 'raw'),
+    parentMemoryIds: row.parent_memory_ids ?? null,
     createdAt: new Date(row.created_at),
     updatedAt: new Date(row.updated_at),
   };
@@ -84,9 +110,279 @@ function computeFinalScore(
   return rrfScore * 0.5 + recencyWeight * 0.25 + importanceWeight * 0.25;
 }
 
-export function createMemoryModule(db: Database, embedding: EmbeddingModule): MemoryModule {
+/**
+ * Fire-and-forget cost telemetry. Per CLAUDE.md `Database & Workflow`
+ * invariant on Supabase RPC error logging: use `.then(onFulfilled, onRejected)`,
+ * NOT `.catch()`. The RPC builder is not a Promise and surfaces errors via
+ * `result.error` on the fulfilled path; .catch() would silently miss the
+ * primary failure surface (signature mismatch, constraint violation, etc.).
+ */
+function fireMemoryCostTelemetry(
+  db: Database,
+  sessionId: string,
+  operation: string,
+  inputTokens: number,
+  outputTokens: number,
+): void {
+  db.rpc('increment_memory_cost', {
+    p_session_id: sessionId,
+    p_operation: operation,
+    p_input_tokens: inputTokens,
+    p_output_tokens: outputTokens,
+  })
+    .then(
+      (result) => {
+        const err = (result as { error?: { message?: string } } | null | undefined)?.error;
+        if (err) {
+          console.warn(
+            "[memory] increment_memory_cost failed:",
+            err.message ?? err,
+          );
+        }
+      },
+      (err: unknown) =>
+        console.warn(
+          "[memory] increment_memory_cost failed:",
+          err instanceof Error ? err.message : err,
+        ),
+    );
+}
+
+export function createMemoryModule(
+  db: Database,
+  embedding: EmbeddingModule,
+  enricher?: Enricher,
+  reconciler?: Reconciler,
+  consolidator?: Consolidator,
+): MemoryModule {
   async function saveMemory(input: NewMemory, opts: SaveMemoryOptions = {}): Promise<Memory> {
-    const vector = await embedding.embed(input.content, opts.signal);
+    // Sprint M Piece 1: A-MEM enrichment.
+    //
+    // Pre-enriched callers (Piece 4 consolidation pre-fills these because
+    // Sonnet already produced them as part of the consolidation tool call)
+    // bypass the Haiku enrichment call and use the caller-provided values
+    // directly. Detect pre-enrichment via ANY of the three fields being set;
+    // partial pre-enrichment is unusual but we honor whatever the caller
+    // supplied and skip the Haiku call.
+    const isPreEnriched =
+      input.category !== undefined ||
+      input.keywords !== undefined ||
+      input.contextDescription !== undefined;
+
+    let vector: number[];
+    let category: string | null = input.category ?? null;
+    let keywords: string[] | null = input.keywords ?? null;
+    let contextDescription: string | null = input.contextDescription ?? null;
+    let enrichmentOutput: EnrichmentOutput | null = null;
+
+    if (enricher && !isPreEnriched) {
+      // Parallel: embedding + enrichment via Promise.allSettled. Latency
+      // bounded by the slower of the two (~500ms Haiku, ~200ms Voyage).
+      // If embedding rejects, we fail loudly (existing contract). If
+      // enrichment rejects or returns null, we degrade gracefully — the
+      // memory still saves with empty enrichment fields and retrieval
+      // continues to work via embeddings + raw-content keyword.
+      const [embedSettled, enrichSettled] = await Promise.allSettled([
+        embedding.embed(input.content, opts.signal),
+        enricher.enrich(input.content, opts.signal),
+      ]);
+
+      if (embedSettled.status === 'rejected') {
+        const reason = embedSettled.reason;
+        throw new Error(
+          `Failed to embed memory: ${reason instanceof Error ? reason.message : String(reason)}`,
+        );
+      }
+      vector = embedSettled.value;
+
+      if (enrichSettled.status === 'fulfilled' && enrichSettled.value) {
+        enrichmentOutput = enrichSettled.value;
+        category = enrichmentOutput.result.category;
+        keywords = enrichmentOutput.result.keywords;
+        contextDescription = enrichmentOutput.result.contextDescription;
+      } else if (enrichSettled.status === 'rejected') {
+        // The enricher itself wraps in try/catch + returns null; this branch
+        // covers a rejection that escaped (e.g., a synchronous throw before
+        // the promise was constructed). Defensive — same graceful degrade.
+        console.warn(
+          "[memory.saveMemory] enrichment rejected:",
+          enrichSettled.reason instanceof Error
+            ? enrichSettled.reason.message
+            : enrichSettled.reason,
+        );
+      }
+    } else {
+      // Sequential: just embed. Either enricher is not wired (test path) or
+      // the caller pre-enriched (Piece 4 consolidation).
+      vector = await embedding.embed(input.content, opts.signal);
+    }
+
+    // Sprint M Piece 2: Mem0-style reconciliation on save.
+    //
+    // Before persisting, ask Sonnet whether this candidate is genuinely new
+    // (ADD), a refinement of an existing memory (UPDATE — supersede), already
+    // covered (NOOP), or contradicts existing memory (DELETE — v1 suppressed
+    // unless TRELLIS_MEMORY_ALLOW_DELETE=true). Two cheap heuristic gates
+    // shed ~70% of Sonnet calls (master plan §6.2):
+    //
+    //   Gate 1: skip system_detected memories (lower stakes; consolidation
+    //           catches duplicates later).
+    //   Gate 2: skip when the top hybrid_search RRF score is below
+    //           RECONCILER_RRF_GATE_THRESHOLD (candidate is genuinely new
+    //           — no semantic / keyword overlap to merge against).
+    //
+    // Skip reconciliation entirely when caller pre-enriches (Piece 4
+    // consolidator already decided what's a parent memory; reconciler
+    // doesn't add value over consolidator's judgment) or no reconciler is
+    // wired (back-compat with non-Sprint-M tests).
+    let reconcilerCallOutput: Awaited<ReturnType<Reconciler["decide"]>> | null = null;
+    let similar: ScoredMemory[] = [];
+    if (reconciler && !isPreEnriched) {
+      // Gate 1: source check. Done before the search to avoid the search
+      // round-trip when system_detected memories will be ADD'd unconditionally.
+      const passesGate1 = shouldRunReconciler({
+        source: input.source,
+        topRrfScore: 1.0, // sentinel — gate 1 ignores this
+      });
+      if (passesGate1) {
+        // Need the top-N similar to compute Gate 2 + (if it passes) feed
+        // Sonnet. The search uses the just-computed embedding so we don't
+        // re-embed.
+        similar = await searchWithVector(
+          input.userId,
+          vector,
+          input.content,
+          {
+            agentId: input.agentId,
+            projectId: input.projectId,
+            limit: 10,
+            signal: opts.signal,
+          },
+        );
+        const topRrf = similar[0]?.rrfScore ?? null;
+        const passesGate2 = shouldRunReconciler({
+          source: input.source,
+          topRrfScore: topRrf,
+        });
+        if (passesGate2) {
+          reconcilerCallOutput = await reconciler.decide({
+            candidateContent: input.content,
+            similar,
+            signal: opts.signal,
+          });
+        }
+      }
+    }
+
+    // Telemetry note: reconciler cost fires AFTER the resulting mutation,
+    // so a failed mutation doesn't leave a misleading cost row. See the
+    // `fireMemoryCostTelemetry` calls at each branch terminus below.
+
+    // Branch by reconciler decision.
+    if (reconcilerCallOutput) {
+      // reconciler is guaranteed non-undefined here — we only set
+      // reconcilerCallOutput inside the `if (reconciler && !isPreEnriched)`
+      // block above. Type narrowing across blocks doesn't carry, so alias
+      // explicitly.
+      const recon = reconciler!;
+      const { decision, inputTokens: rInput, outputTokens: rOutput } = reconcilerCallOutput;
+
+      // Reconciler validated targetMemoryId is in the similar set (see
+      // reconciliation.ts:decide), so this lookup never returns undefined
+      // when the action requires a target.
+      const target = decision.targetMemoryId
+        ? similar.find((m) => m.id === decision.targetMemoryId) ?? null
+        : null;
+
+      if (decision.action === "NOOP" && target) {
+        // Candidate dropped; existing memory stays as-is. Return the
+        // existing memory so the caller's downstream behavior (SSE event,
+        // logging) treats this as success — the user's preference IS
+        // captured, just under target's id.
+        await recon.writeAudit({
+          userId: input.userId,
+          sessionId: input.sessionId,
+          decision: "NOOP",
+          targetMemoryId: target.id,
+          resultingMemoryId: target.id,
+          candidateContent: input.content,
+          reasoning: decision.reasoning,
+          model: recon.model,
+          inputTokens: rInput,
+          outputTokens: rOutput,
+        });
+        if (enrichmentOutput && input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "enricher", enrichmentOutput.inputTokens, enrichmentOutput.outputTokens);
+        }
+        if (input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "reconciler", rInput, rOutput);
+        }
+        return target as Memory;
+      }
+
+      if (decision.action === "UPDATE" && target && decision.mergedContent) {
+        // Atomic INSERT-new + UPDATE-old via supersede_memory RPC.
+        // supersedeMemory re-embeds the merged content (different from the
+        // candidate's content) — the candidate's just-computed embedding is
+        // not reusable here. Acceptable cost: UPDATE is the rarest branch.
+        const newMem = await supersedeMemory(target.id, decision.mergedContent);
+        await recon.writeAudit({
+          userId: input.userId,
+          sessionId: input.sessionId,
+          decision: "UPDATE",
+          targetMemoryId: target.id,
+          resultingMemoryId: newMem.id,
+          candidateContent: input.content,
+          reasoning: decision.reasoning,
+          model: recon.model,
+          inputTokens: rInput,
+          outputTokens: rOutput,
+        });
+        if (enrichmentOutput && input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "enricher", enrichmentOutput.inputTokens, enrichmentOutput.outputTokens);
+        }
+        if (input.sessionId) {
+          fireMemoryCostTelemetry(db, input.sessionId, "reconciler", rInput, rOutput);
+        }
+        return newMem;
+      }
+
+      if (decision.action === "DELETE" && target) {
+        if (isDeleteAuthorized()) {
+          // Operator opt-in via TRELLIS_MEMORY_ALLOW_DELETE=true. Dismiss
+          // the contradicted memory (status='dismissed' — preserved in DB
+          // for history but excluded from retrieval) and let the candidate
+          // INSERT below as the new active memory. The audit fires AFTER
+          // both mutations succeed.
+          await dismissMemory(input.userId, target.id);
+          // Fall through to INSERT below; audit happens after.
+        } else {
+          // v1 default. Convert to NOOP — both candidate and target are
+          // left untouched. Audit captures what Sonnet wanted to do for
+          // safety review before the operator opt-in is enabled.
+          await recon.writeAudit({
+            userId: input.userId,
+            sessionId: input.sessionId,
+            decision: "DELETE_SUPPRESSED",
+            targetMemoryId: target.id,
+            resultingMemoryId: target.id,
+            candidateContent: input.content,
+            reasoning: `[DELETE_SUPPRESSED] ${decision.reasoning}`,
+            model: recon.model,
+            inputTokens: rInput,
+            outputTokens: rOutput,
+          });
+          if (enrichmentOutput && input.sessionId) {
+            fireMemoryCostTelemetry(db, input.sessionId, "enricher", enrichmentOutput.inputTokens, enrichmentOutput.outputTokens);
+          }
+          if (input.sessionId) {
+            fireMemoryCostTelemetry(db, input.sessionId, "reconciler", rInput, rOutput);
+          }
+          return target as Memory;
+        }
+      }
+      // ADD or DELETE-authorized falls through to INSERT below.
+    }
 
     // Dedup index on (user_id, conversation_id, type, md5(content)) — migration
     // 202604220000002. WDK step retries re-extract the same memories from the
@@ -108,10 +404,41 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
         confidence: input.confidence,
         status: input.status ?? 'confirmed',
         embedding: JSON.stringify(vector),
+        category,
+        keywords,
+        context_description: contextDescription,
+        tier: input.tier ?? 'raw',
+        parent_memory_ids: input.parentMemoryIds ?? null,
       })
       .select('*')
       .single();
 
+    // Fire cost telemetry AFTER the memory persists. We only telemetry when
+    // the enricher actually ran (not when the caller pre-enriched), and
+    // when we have a sessionId to attribute the cost to. Cron consolidation
+    // (Piece 4) runs without a session and skips telemetry — Vercel native
+    // billing covers cron observability per master plan §11 lean call.
+    if (enrichmentOutput && input.sessionId) {
+      fireMemoryCostTelemetry(
+        db,
+        input.sessionId,
+        'enricher',
+        enrichmentOutput.inputTokens,
+        enrichmentOutput.outputTokens,
+      );
+    }
+    // Reconciler telemetry for the ADD / DELETE-authorized branches.
+    if (reconcilerCallOutput && input.sessionId) {
+      fireMemoryCostTelemetry(
+        db,
+        input.sessionId,
+        'reconciler',
+        reconcilerCallOutput.inputTokens,
+        reconcilerCallOutput.outputTokens,
+      );
+    }
+
+    let resultRow: MemoryRow;
     if (error) {
       const isDupe =
         (error as { code?: string }).code === '23505' ||
@@ -138,14 +465,35 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
           `Failed to save memory and dedup row missing: ${error.message}`,
         );
       }
-      return rowToMemory(lookup.data as MemoryRow);
-    }
-
-    if (!data) {
+      resultRow = lookup.data as MemoryRow;
+    } else if (!data) {
       throw new Error('Failed to save memory: no row returned');
+    } else {
+      resultRow = data as MemoryRow;
     }
 
-    return rowToMemory(data as MemoryRow);
+    // Sprint M Piece 2: audit row for ADD / DELETE-authorized branches.
+    // (NOOP / UPDATE / DELETE_SUPPRESSED returned earlier with their own
+    // audit rows.) Audit AFTER the INSERT succeeds so a failed INSERT
+    // doesn't leave a misleading audit trail.
+    if (reconcilerCallOutput && reconciler) {
+      const action = reconcilerCallOutput.decision.action;
+      const auditDecision = action === "DELETE" ? "DELETE" : "ADD";
+      await reconciler.writeAudit({
+        userId: input.userId,
+        sessionId: input.sessionId,
+        decision: auditDecision,
+        targetMemoryId: reconcilerCallOutput.decision.targetMemoryId,
+        resultingMemoryId: resultRow.id,
+        candidateContent: input.content,
+        reasoning: reconcilerCallOutput.decision.reasoning,
+        model: reconciler.model,
+        inputTokens: reconcilerCallOutput.inputTokens,
+        outputTokens: reconcilerCallOutput.outputTokens,
+      });
+    }
+
+    return rowToMemory(resultRow);
   }
 
   async function embedQuery(query: string, signal?: AbortSignal): Promise<number[]> {
@@ -159,6 +507,13 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     opts: RetrievalOptions = {},
   ): Promise<ScoredMemory[]> {
     const { agentId, projectId, types, limit = 15 } = opts;
+    // Sprint M Piece 4: defaults for the v3 SQL function.
+    //   preferTier='consolidated' — consolidated rows ride +0.4 RRF.
+    //   projectScope='boost' — current behavior preserved (+0.3 for project
+    //     match). Sprint 3 will read projects.memory_scope and override
+    //     when 'isolate' or 'global'.
+    const preferTier = opts.preferTier === undefined ? 'consolidated' : opts.preferTier;
+    const projectScope = opts.projectScope === undefined ? 'boost' : opts.projectScope;
 
     const { data, error } = await db.rpc('hybrid_memory_search', {
       p_user_id: userId,
@@ -168,6 +523,8 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
       p_agent_id: agentId ?? null,
       p_types: types ?? null,
       p_project_id: projectId ?? null,
+      p_prefer_tier: preferTier,
+      p_project_scope: projectScope,
     });
 
     if (error) {
@@ -291,7 +648,7 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
   }
 
   async function listMemories(userId: string, opts: ListOptions = {}): Promise<Memory[]> {
-    const { type, status, agentId, limit = 50, offset = 0 } = opts;
+    const { type, status, agentId, tier, limit = 50, offset = 0 } = opts;
 
     let query = db
       .from('memories')
@@ -302,11 +659,212 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     if (type) query = query.eq('type', type);
     if (status) query = query.eq('status', status);
     if (agentId) query = query.eq('agent_id', agentId);
+    if (tier) query = query.eq('tier', tier);
 
     const { data, error } = await query.range(offset, offset + limit - 1);
     if (error) console.warn('[memory] listMemories error:', error.message);
 
     return (data ?? []).map(rowToMemory);
+  }
+
+  /**
+   * Sprint M Piece 4: lightweight stats for the consolidation trigger gate.
+   * Computed via a single SELECT with conditional aggregation. Bound to the
+   * last 30 days to mirror the consolidation prompt's lookback window.
+   */
+  async function getRawMemoryStats(
+    userId: string,
+    agentId: string,
+    category?: string,
+  ): Promise<RawMemoryStats> {
+    // Use listMemories under the hood (in-process aggregation). A direct
+    // SQL aggregate would be cheaper but adding a new SQL function for one
+    // count is overkill. The 50-row cap on raw memories per agent (per the
+    // consolidation prompt's MAX_RAW_FOR_PROMPT) keeps this fast in practice.
+    const rows = await listMemories(userId, {
+      tier: 'raw',
+      agentId,
+      status: 'confirmed',
+      limit: 200, // generous cap for the count
+    });
+    const totalRawCount = rows.length;
+    const sameCategoryCount = category
+      ? rows.filter((m) => m.category === category).length
+      : 0;
+    return { totalRawCount, sameCategoryCount };
+  }
+
+  /**
+   * Sprint M Piece 4: read the cooldown timestamp for (userId, agentId).
+   * Returns null if no prior attempt exists.
+   */
+  async function readConsolidationCooldown(
+    userId: string,
+    agentId: string,
+  ): Promise<Date | null> {
+    const { data, error } = await db
+      .from('memory_consolidation_attempts')
+      .select('last_attempt_at')
+      .eq('user_id', userId)
+      .eq('agent_id', agentId)
+      .maybeSingle();
+    if (error) {
+      console.warn('[memory] readConsolidationCooldown failed:', error.message);
+      return null;
+    }
+    if (!data) return null;
+    return new Date((data as { last_attempt_at: string }).last_attempt_at);
+  }
+
+  /**
+   * Sprint M Piece 4: the full consolidation orchestration.
+   *
+   * 1. Cooldown check — skip if last attempt was within CONSOLIDATION_COOLDOWN_MS.
+   * 2. Raw fetch — pull tier='raw' memories for (userId, agentId), bounded
+   *    to the last 30 days, capped at 50.
+   * 3. Quality gate — average importance must clear the threshold (skips
+   *    consolidating low-signal system_detected pile-ups that nobody uses).
+   * 4. Sonnet — call the consolidator to generalize.
+   * 5. INSERT each consolidation via saveMemory (pre-enriched, tier=
+   *    'consolidated', parent_memory_ids=[parents]).
+   * 6. Mark cooldown attempt — even on no-patterns / failure outcomes, so
+   *    we don't re-fire the trigger on the next saveMemory ADD.
+   *
+   * Idempotent under concurrent calls via the cooldown gate. Failures are
+   * graceful: a Sonnet timeout returns 'sonnet-failure' but doesn't bubble
+   * up to the caller (which is fire-and-forget from the workflow body).
+   */
+  async function consolidateAgent(
+    userId: string,
+    agentId: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<ConsolidationAttemptResult> {
+    if (!consolidator) {
+      // Test path / no consolidator wired — back-compat.
+      return { outcome: 'no-raw', consolidationsCreated: 0, consolidationDetails: [] };
+    }
+
+    // 1. Cooldown
+    const lastAttempt = await readConsolidationCooldown(userId, agentId);
+    if (lastAttempt) {
+      const elapsed = Date.now() - lastAttempt.getTime();
+      if (elapsed < CONSOLIDATION_COOLDOWN_MS) {
+        return {
+          outcome: 'cooldown',
+          consolidationsCreated: 0,
+          consolidationDetails: [],
+          cooldownRemainingMs: CONSOLIDATION_COOLDOWN_MS - elapsed,
+        };
+      }
+    }
+
+    // 2. Raw fetch — last 30 days, cap 50, raw tier only.
+    const allRaw = await listMemories(userId, {
+      tier: 'raw',
+      agentId,
+      status: 'confirmed',
+      limit: 50,
+    });
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const rawMemories = allRaw.filter((m) => m.createdAt.getTime() >= cutoff);
+
+    if (rawMemories.length < MIN_RAW_FOR_CONSOLIDATION) {
+      // Nothing to consolidate. Mark the attempt so the cooldown ticks.
+      await markConsolidationAttempt(userId, agentId, 0);
+      return { outcome: 'no-raw', consolidationsCreated: 0, consolidationDetails: [] };
+    }
+
+    // 3. Quality gate
+    if (!passesQualityGate(rawMemories)) {
+      await markConsolidationAttempt(userId, agentId, 0);
+      return { outcome: 'quality-gate', consolidationsCreated: 0, consolidationDetails: [] };
+    }
+
+    // 4. Sonnet
+    const output = await consolidator.consolidate({
+      rawMemories,
+      signal: opts.signal,
+    });
+    if (!output) {
+      // Sonnet transient failure / malformed response. Cooldown still
+      // ticks so the next trigger doesn't immediately retry.
+      await markConsolidationAttempt(userId, agentId, 0);
+      return { outcome: 'sonnet-failure', consolidationsCreated: 0, consolidationDetails: [] };
+    }
+
+    // 5. INSERT consolidations as pre-enriched memories.
+    let saved = 0;
+    const consolidationDetails: ConsolidationAttemptResult["consolidationDetails"] = [];
+    for (const consolidation of output.consolidations) {
+      try {
+        const insertedMemory = await saveMemory(
+          {
+            userId,
+            agentId,
+            type: consolidation.type,
+            content: consolidation.content,
+            source: 'system_detected',
+            confidence: 'high',
+            status: 'confirmed',
+            // Pre-enriched: skips Haiku enricher AND Piece 2 reconciler
+            // (both Piece 1 + Piece 2's `isPreEnriched` check fires).
+            category: consolidation.category,
+            keywords: consolidation.keywords,
+            contextDescription: consolidation.contextDescription,
+            tier: 'consolidated',
+            parentMemoryIds: consolidation.parentMemoryIds,
+          },
+          { signal: opts.signal },
+        );
+        saved++;
+        // Piece 6: capture detail so the caller can fire memory_consolidated
+        // SSE events. The id is the just-INSERTed row's; parents come from
+        // the Sonnet-supplied list (same set the row's parent_memory_ids
+        // column carries, since saveMemory passes it through).
+        consolidationDetails.push({
+          consolidatedMemoryId: insertedMemory.id,
+          parentMemoryIds: consolidation.parentMemoryIds,
+          reasoning: consolidation.reasoning,
+        });
+      } catch (err) {
+        console.warn(
+          '[memory.consolidateAgent] saveMemory failed for one consolidation:',
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+
+    // 6. Mark cooldown attempt regardless of how many landed.
+    await markConsolidationAttempt(userId, agentId, saved);
+
+    return {
+      outcome: saved > 0 ? 'success' : 'no-patterns',
+      consolidationsCreated: saved,
+      consolidationDetails,
+    };
+  }
+
+  /**
+   * Sprint M Piece 4: atomic UPSERT into memory_consolidation_attempts.
+   * Mirrors the increment_session_tokens / set_task_status pattern (single
+   * statement, server-side, no JS read-modify-write).
+   */
+  async function markConsolidationAttempt(
+    userId: string,
+    agentId: string,
+    consolidationsCreated: number,
+  ): Promise<void> {
+    const { error } = await db.rpc('mark_consolidation_attempt', {
+      p_user_id: userId,
+      p_agent_id: agentId,
+      p_consolidations_created: consolidationsCreated,
+    });
+    if (error) {
+      console.warn(
+        '[memory] mark_consolidation_attempt failed:',
+        error.message ?? error,
+      );
+    }
   }
 
   async function updateMemory(userId: string, id: string, content: string): Promise<Memory> {
@@ -361,5 +919,7 @@ export function createMemoryModule(db: Database, embedding: EmbeddingModule): Me
     updateMemory,
     deleteMemory,
     pinMemory,
+    getRawMemoryStats,
+    consolidateAgent,
   };
 }

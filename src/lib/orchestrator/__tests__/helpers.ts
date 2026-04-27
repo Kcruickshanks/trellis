@@ -143,6 +143,11 @@ export function createMockMemory(): MemoryModule {
       pinned: false,
       accessCount: 0,
       lastAccessedAt: null,
+      category: input.category ?? null,
+      keywords: input.keywords ?? null,
+      contextDescription: input.contextDescription ?? null,
+      tier: input.tier ?? "raw",
+      parentMemoryIds: input.parentMemoryIds ?? null,
       createdAt: new Date(),
       updatedAt: new Date(),
     }),
@@ -167,6 +172,11 @@ export function createMockMemory(): MemoryModule {
       pinned: false,
       accessCount: 0,
       lastAccessedAt: null,
+      category: null,
+      keywords: null,
+      contextDescription: null,
+      tier: "raw" as const,
+      parentMemoryIds: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     }),
@@ -189,11 +199,18 @@ export function createMockMemory(): MemoryModule {
       pinned: false,
       accessCount: 0,
       lastAccessedAt: null,
+      category: null,
+      keywords: null,
+      contextDescription: null,
+      tier: "raw" as const,
+      parentMemoryIds: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     }),
     deleteMemory: async (_userId: string) => {},
     pinMemory: async (_userId: string) => {},
+    getRawMemoryStats: async () => ({ totalRawCount: 0, sameCategoryCount: 0 }),
+    consolidateAgent: async () => ({ outcome: 'no-raw' as const, consolidationsCreated: 0, consolidationDetails: [] }),
   };
 }
 
@@ -434,6 +451,13 @@ export function createMockContextProfile(): ContextProfileModule {
     lastSource: 'system' as UpdateSource,
     createdAt: new Date(),
     updatedAt: new Date(),
+    // Sprint M Piece 5 — proposal columns default to inactive.
+    status: 'active' as const,
+    proposedContent: null,
+    proposedByAgentId: null,
+    proposedReasoning: null,
+    proposedAt: null,
+    proposedSourceMemoryId: null,
   });
 
   return {
@@ -445,6 +469,10 @@ export function createMockContextProfile(): ContextProfileModule {
     ),
     updateSection: async (userId, key) => makeSection(userId, key),
     proposeUpdate: async (userId, key) => ({ accepted: false, section: makeSection(userId, key) }),
+    proposeUpdateAsAgent: async (userId, key) => makeSection(userId, key),
+    listPendingProposals: async () => [],
+    acceptProposal: async (userId, key) => makeSection(userId, key),
+    rejectProposal: async (userId, key) => makeSection(userId, key),
     initializeSections: async () => {},
   };
 }

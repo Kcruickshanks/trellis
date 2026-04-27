@@ -27,16 +27,19 @@ import {
   assembleRevisionHandoff,
   assembleSynthesisHandoff,
   parseReviewToolCall,
+  parsePcpProposalToolCall,
   buildMemoryBlock,
   buildWorkspaceContextBlock,
   buildWorkspaceContextSummary,
   assembleTeamLeadDecision,
   parseTeamLeadDecision,
   type ReviewResult,
+  type ParsedPcpProposal,
   type TemporalProjectContext,
   type TeamLeadDecisionResult,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+import { evaluateTrigger as evaluateConsolidationTrigger } from "../memory/consolidation";
 // archetypes.ts is pure data — same Layer 2 approved exception as
 // task-families.ts. Used to validate missingArchetype inputs before they
 // reach the DB or downstream archetype-keyed logic.
@@ -989,21 +992,70 @@ export function createOrchestrator({
     }
 
     let reviewResult: ReviewResult = { verdict: "approve" };
+    let pcpProposal: ParsedPcpProposal | null = null;
     try {
       const reviewEnvelope = assembleReviewHandoff(leadName, userMessage, specialistOutputs, allSections, history, briefs, toolUsage, displayName, undefined, temporal);
       const reviewResponse = await agentExecution.executeAgent(
         {
           systemBlocks: reviewEnvelope.systemBlocks,
-          tools: [reviewEnvelope.tool],
+          // Sprint M Piece 5: dual-tool surface (submit_review + propose_pcp_update).
+          tools: reviewEnvelope.tools,
           toolChoice: reviewEnvelope.toolChoice,
         },
         reviewEnvelope.messages,
       );
       // Log review token usage
       session.logTokens(sessionId, reviewResponse.inputTokens, reviewResponse.outputTokens).catch(err => console.warn('[orchestrator]', err?.message ?? err));
-      reviewResult = parseReviewToolCall(reviewResponse.toolCalls?.[0]);
+      // Sprint M Piece 3: agentId enum validation. Mirrors the WDK path in
+      // workflow-steps.ts:reviewOutputsStep. Single source of truth on
+      // agentIds is `specialistOutputs[].agentId` + the "team_lead" sentinel.
+      const validAgentIds = new Set<string>([
+        ...specialistOutputs.map((o) => o.agentId),
+        "team_lead",
+      ]);
+      const reviewToolCall = reviewResponse.toolCalls?.find(
+        (t) => t.name === "submit_review",
+      );
+      const pcpToolCall = reviewResponse.toolCalls?.find(
+        (t) => t.name === "propose_pcp_update",
+      );
+      reviewResult = parseReviewToolCall(reviewToolCall, validAgentIds);
+      pcpProposal = parsePcpProposalToolCall(pcpToolCall);
     } catch (err) {
       console.warn('[orchestrator] review failed, defaulting to approve:', err instanceof Error ? err.message : err);
+    }
+
+    // Sprint M Piece 5: persist PCP proposal as pending_review on the
+    // matching context_sections row. Mirrors the WDK path in
+    // workflow-steps.ts:reviewOutputsStep. Best-effort — the legacy
+    // path is being retired in Chunk 3 (Stage 4); behavior parity
+    // during the transition window matters more than perfect telemetry.
+    if (pcpProposal) {
+      try {
+        const legacyTeamLeadAgent = team.agents.find((a) => a.isTeamLead);
+        if (legacyTeamLeadAgent) {
+          await contextProfile.proposeUpdateAsAgent(
+            userId,
+            pcpProposal.section,
+            pcpProposal.proposedContent,
+            pcpProposal.reasoning,
+            legacyTeamLeadAgent.id,
+          );
+          // Sprint M Piece 6: parity with WDK path — emit pcp_proposal event.
+          yield {
+            type: "pcp_proposal",
+            runId: runId ?? "",
+            section: pcpProposal.section,
+            proposedContent: pcpProposal.proposedContent,
+            reasoning: pcpProposal.reasoning,
+          };
+        }
+      } catch (err) {
+        console.warn(
+          "[orchestrator] proposePcpUpdate non-critical:",
+          err instanceof Error ? err.message : err,
+        );
+      }
     }
 
     // Persist review verdict to workflow_runs — queued
@@ -1017,6 +1069,11 @@ export function createOrchestrator({
 
     // ── Process extracted memories (R1+R2) ────────────────────────────────
     if (reviewResult.memories?.length) {
+      // Sprint M Piece 3: find the team lead's actual agent UUID for
+      // sentinel translation. Mirrors workflow-steps.ts:reviewOutputsStep
+      // (the WDK path); the legacy orchestrator must produce identically
+      // attributed memories during the Stage 4 transition window.
+      const legacyTeamLead = team.agents.find((a) => a.isTeamLead);
       for (const extracted of reviewResult.memories) {
         try {
           // R1: only user_explicit and user_approved auto-save at high confidence
@@ -1024,8 +1081,14 @@ export function createOrchestrator({
             extracted.confidence === "high" &&
             (extracted.source === "user_explicit" || extracted.source === "user_approved");
 
+          const resolvedAgentId =
+            extracted.agentId === "team_lead"
+              ? legacyTeamLead?.id
+              : extracted.agentId;
+
           const saved = await memory.saveMemory({
             userId,
+            agentId: resolvedAgentId,
             sessionId,
             conversationId,
             type: extracted.type,
@@ -1043,6 +1106,16 @@ export function createOrchestrator({
               content: extracted.content,
               memoryType: extracted.type,
             };
+            // Sprint M Piece 6: parity with WDK path — emit memory_learned
+            // for the Memory tab live feed.
+            yield {
+              type: "memory_learned",
+              runId: runId ?? undefined,
+              memoryId: saved.id,
+              agentId: saved.agentId,
+              content: extracted.content,
+              memoryType: extracted.type,
+            };
           } else {
             yield {
               type: "memory_suggestion",
@@ -1050,6 +1123,31 @@ export function createOrchestrator({
               content: extracted.content,
               memoryType: extracted.type,
             };
+          }
+
+          // Sprint M Piece 4: fire-and-forget consolidation trigger.
+          // Mirrors the WDK path in workflow-steps.ts:reviewOutputsStep.
+          // Cooldown gating in memoryModule.consolidateAgent prevents
+          // thrash. The cron 24h backstop catches anything missed.
+          if (isAutoSave && saved.tier === "raw" && resolvedAgentId) {
+            void (async () => {
+              try {
+                const stats = await memory.getRawMemoryStats(
+                  userId,
+                  resolvedAgentId,
+                  saved.category ?? undefined,
+                );
+                const trigger = evaluateConsolidationTrigger(stats);
+                if (trigger) {
+                  await memory.consolidateAgent(userId, resolvedAgentId);
+                }
+              } catch (err) {
+                console.warn(
+                  "[orchestrator] consolidation-trigger non-critical:",
+                  err instanceof Error ? err.message : err,
+                );
+              }
+            })();
           }
         } catch (err) {
           console.warn('[orchestrator] memory save failed (non-critical):', err instanceof Error ? err.message : err);

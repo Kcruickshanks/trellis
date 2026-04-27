@@ -2,7 +2,7 @@
 
 Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints in its "Recent Changes" section; older entries live here.
 
-**Current: Option C Chunks 0.6 + 0.5 + 1 live in CLAUDE.md "Recent Changes". Everything below is archive — Phases 1-11, Sprints 1-2, WDK Stages 1-3.5a, Workflow audit, Fix-sprint Chunks 01-06, VPR + gap-card fix, Option C Chunk 0.**
+**Current: Option C Chunks 1 + 1.5 + 2 (Sprint M) live in CLAUDE.md "Recent Changes". Everything below is archive — Phases 1-11, Sprints 1-2, WDK Stages 1-3.5a, Workflow audit, Fix-sprint Chunks 01-06, VPR + gap-card fix, Option C Chunks 0 / 0.6 / 0.5.**
 
 ## Index
 
@@ -35,6 +35,7 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Shared Verification Protocol refactor (VPR) + gap-card replay-idempotence fix — 2026-04-24](#shared-verification-protocol-refactor-vpr--gap-card-replay-idempotence-fix--2026-04-24)
 - [Option C Chunk 0 — Voice-block-for-specialists tactical patch — 2026-04-25](#option-c-chunk-0--voice-block-for-specialists-tactical-patch--2026-04-25)
 - [Option C Chunk 0.6 — Team-lead silent-substitution rule + global Temporal/Project Context — 2026-04-25](#option-c-chunk-06--team-lead-silent-substitution-rule--global-temporalproject-context--2026-04-25)
+- [Option C Chunk 0.5 — Prompt-cache split (static prefix + variable suffix) — 2026-04-25](#option-c-chunk-05--prompt-cache-split-static-prefix--variable-suffix--2026-04-25)
 
 ---
 
@@ -559,4 +560,25 @@ Closes the team-lead silent-substitution failure mode Kyle surfaced in Chunk 0's
 **CLAUDE.md invariants added:** 3 new ⭐ Prompts (silent-substitution applies to all user-facing surfaces; Temporal Context contract; reliable-knowledge-cutoff values, not raw training-data). Plus 1 ⭐ entry in `docs/design-decisions.md` `[prompts]`.
 
 Tests: 619 → **665 + 21 skipped** (+46 across `model-cutoffs.test.ts` (12), `prompt-assembler.test.ts` (25+ for Temporal/Project blocks + threading regressions), `content-team.test.ts` (9 for Layer 1 silent-substitution), `wdk-runner.test.ts` (fixture extension)). Typecheck clean.
+
+## Option C Chunk 0.5 — Prompt-cache split (static prefix + variable suffix) — 2026-04-25
+
+Pre-fix: every dispatch's full system prompt went to Anthropic as a single block. The whole-prompt cache key included the user's PCP, memory block, Temporal Context — content that varies per request and per user. Result: cache hit rate ~0% on the dominant dispatch surface.
+
+**What shipped (commit `1e27bd6` + verification commits `86f5693`/`b24bce0`/`6b632d0`/`09b8b95`/`a8a5981` via PR #19, squashed as `2d3669a`, +963 / −225 across 15 files).**
+
+- **`agent-execution/types.ts`** — new `SystemBlocks` interface `{ staticPrefix: string; variableSuffix: string }`. `AgentConfig.systemPrompt: string` REMOVED and replaced by `AgentConfig.systemBlocks: SystemBlocks`. Breaking change for callers; all 18 sites updated.
+- **`agent-execution/index.ts`** — new `buildSystemContent(blocks)` helper builds the `system` content array sent to Anthropic: 1 element when `variableSuffix` is empty, 2 elements when non-empty (`cache_control: ephemeral` on the first only). `prepareSdkTools(tools)` adds `cache_control: ephemeral` to the LAST tool entry — caches all tool definitions cumulatively per Anthropic's prefix-caching rule.
+- **`orchestrator/types.ts`** — `HandoffEnvelope` carries `systemBlocks: SystemBlocks` (canonical) plus a derived `systemPrompt: string` (concatenation `staticPrefix + variableSuffix`, kept for backward-compat with tests + read-only inspectors).
+- **`orchestrator/prompt-assembler.ts`** — new `compileStaticPrefix(agent)` returns archetype `behavioralProtocol` + Platform Context only. Byte-stable across all agents of the same archetype on the same Trellis deployment. **This is the cross-user cache key.** All 5 user-facing assemblers (`assembleAgentHandoff`, `assembleRevisionHandoff`, `assembleDirectHandoff`, `assembleReviewHandoff`, `assembleSynthesisHandoff`) populate `systemBlocks` per the membership contract. `buildSpecialistVoiceForAgent(agent, contextSections)` now returns `{staticRules, communicationStyleLine}` separately (the one-line caller change Chunk 0 designed for) — assembler routes static rules → prefix, comm-style line → suffix. `applyPromptBudgetGuard` measures combined prompt and trims memory's low-confidence subsection from the variable suffix only when over budget.
+- **All callers updated**: 6 sites in `workflow-steps.ts`, 11 in legacy `orchestrator/index.ts`, 1 in `agent-management/index.ts` (interview). Three raw-string call sites wrap as `{ staticPrefix: theString, variableSuffix: "" }` — same caching as pre-0.5 for those non-handoff paths.
+- **Lightweight cache log** (kept after diagnostic verification): `agent-execution` emits one `CACHE r=N w=N i=N o=N <model>` console.warn per Anthropic turn (both `executeAgent` and `streamAgent`). Front-loaded so `r=N w=N` fits in Vercel's log-table preview (~30 chars), making `query="CACHE r="` filtering cheap. Kept in production as a cost-analysis surface.
+
+**CLAUDE.md `Streaming & Reliability`**: 2 new ⭐ invariants — "System prompt MUST split into static prefix + variable suffix" naming the canonical `AgentConfig.systemBlocks` shape, the membership contract for both specialist and team-lead surfaces, the order change in rendered specialist prompts, and the tools-cache rule (cache_control on LAST tool entry); plus the `CACHE r=N w=N i=N o=N` log invariant.
+
+**What this unlocks + cost impact:** On a busy session of 10 dispatches in 5 minutes, the static prefix portion bills at ~20% of pre-0.5 cost (1 cache write + 9 cache reads at 0.1× base, vs 10 full writes pre-fix). Tools cache adds ~200-500 tokens of free caching. Sprint M's added Sonnet load (reconciliation + consolidation in Chunk 2) BENEFITS from this — without 0.5 first, Sprint M's memory writes would each have meant a cache miss.
+
+**What was deferred** (per close-handoff): agent-scoped second cache breakpoint; `buildVoiceBlock` static-vs-variable split for team-lead surfaces; review tool's dynamic agentId-enum schema (can't cache cleanly because the agentId enum varies per run — acceptable); per-archetype tool caching split (tools are static per archetype today; one cache_control on the LAST tool entry caches all of them); real-API integration test (preview verification covers it more flexibly + the wire-shape unit pin in `fallback.test.ts` validates the request payload).
+
+Tests: 665 → **688 + 21 skipped** (+23 across `prompt-assembler.test.ts` (19 pins for staticPrefix/variableSuffix membership + cross-user byte-stability + same-user byte-stability + voice-block routing + budget guard) + `fallback.test.ts` (4 pins for system content array shape + cache_control placement)). Typecheck clean.
 

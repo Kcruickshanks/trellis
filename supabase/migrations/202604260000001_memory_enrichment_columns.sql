@@ -44,23 +44,47 @@ ALTER TABLE memories ADD CONSTRAINT memories_tier_check CHECK (
 
 -- ─── memories.search_text: include enrichment fields ────────────────────────
 --
--- The existing search_text is a GENERATED ALWAYS AS column over `content`
--- alone. Postgres doesn't support altering a generated column's expression
--- in place, so the only path is DROP + re-ADD. The column is regenerated
--- automatically from the row's current values, so existing rows stay
--- searchable; new rows pick up the enrichment fields the moment Piece 1
--- starts populating them.
+-- Postgres rejects `to_tsvector('english', ...)` directly inside a STORED
+-- generated column expression on Postgres 16+ because the regconfig-aware
+-- variant of to_tsvector is classified STABLE (the dictionary lookup CAN
+-- change at session level via default_text_search_config). The wrapper
+-- function below asserts IMMUTABLE — safe in our deployment because we
+-- never override the text-search dictionary at runtime. Standard Postgres
+-- workaround for storing tsvectors as generated columns.
 --
--- Index is dropped with the column and re-added below.
+-- (The original create_memories.sql migration applied this same raw
+-- `to_tsvector(...)` pattern back when Supabase ran an older Postgres that
+-- didn't enforce the immutability check. After this migration runs, that
+-- column gets dropped + re-added through the wrapper, so the pattern in
+-- create_memories.sql is vestigial — historical record of the original
+-- column shape, not the current one.)
+CREATE OR REPLACE FUNCTION memories_compute_search_text(
+  p_content TEXT,
+  p_keywords TEXT[],
+  p_category TEXT,
+  p_context_description TEXT
+) RETURNS tsvector
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+  SELECT to_tsvector(
+    'english'::regconfig,
+    coalesce(p_content, '') || ' ' ||
+    coalesce(array_to_string(p_keywords, ' '), '') || ' ' ||
+    coalesce(p_category, '') || ' ' ||
+    coalesce(p_context_description, '')
+  )
+$$;
+
+-- DROP + re-ADD because Postgres doesn't support altering a generated
+-- column's expression in place. The column is regenerated automatically
+-- from the row's current values, so existing rows stay searchable; new
+-- rows pick up the enrichment fields the moment Piece 1 starts populating
+-- them. Index is dropped with the column and re-added below.
 ALTER TABLE memories DROP COLUMN IF EXISTS search_text;
 ALTER TABLE memories ADD COLUMN search_text tsvector GENERATED ALWAYS AS (
-  to_tsvector(
-    'english',
-    coalesce(content, '') || ' ' ||
-    coalesce(array_to_string(keywords, ' '), '') || ' ' ||
-    coalesce(category, '') || ' ' ||
-    coalesce(context_description, '')
-  )
+  memories_compute_search_text(content, keywords, category, context_description)
 ) STORED;
 
 DROP INDEX IF EXISTS idx_memories_search_text;

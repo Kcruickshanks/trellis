@@ -280,6 +280,26 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
             },
           ];
         });
+      } else if (json.type === "memory_applied") {
+        // memory-surfaces-atmospheric: the narrator's warm prose surfaces.
+        // Land them on the brief card (italic line) + specialist tab body
+        // (passage). Server emits exactly one event per specialist dispatch
+        // with non-empty memory selection, so replay-idempotency is just
+        // last-writer-wins (the panel store action overwrites silently).
+        const appliedRunId = json.runId as string | undefined;
+        const appliedAgentId = json.agentId as string | undefined;
+        const briefLine = json.briefLine as string | undefined;
+        const passageText = json.passageText as string | undefined;
+        const memoryIds = (json.memoryIds as string[] | undefined) ?? [];
+        if (appliedRunId && appliedAgentId && briefLine && passageText) {
+          usePanelStore
+            .getState()
+            .setMemoryApplied(appliedRunId, appliedAgentId, {
+              briefLine,
+              passageText,
+              memoryIds,
+            });
+        }
       } else if (
         json.type === "memory_learned" ||
         json.type === "memory_reconciled" ||

@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { usePanelStore, type ToolActivity, type SourceUrl } from "@/stores/panel-store";
 import { ARCHETYPES } from "@/lib/agent-management/archetypes";
 import { remarkPlugins, markdownComponents } from "@/components/chat/markdown-config";
+import { MemoryAppliedPassage } from "./memory/MemoryAppliedPassage";
 
 /* ── Tool display config ──────────────────────────────────────────── */
 
@@ -461,6 +462,14 @@ export function SpecialistTabContent() {
             failureReason={runSummary.failureReason}
           />
         )}
+        {/* memory-surfaces-atmospheric: prose passage at TOP of body —
+            order is "prompt was shaped (passage) → output streams →
+            sources arrive". Renders only when memory_applied landed. */}
+        <MemoryAppliedPassage
+          runId={activeTab.runId}
+          agentId={activeTab.agentId}
+          agentName={activeTab.agentName}
+        />
         {activeTab.content ? (
           <div className="prose prose-sm max-w-none text-text-primary streaming-content">
             <Markdown remarkPlugins={remarkPlugins} components={markdownComponents}>

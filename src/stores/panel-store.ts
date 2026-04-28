@@ -6,6 +6,21 @@ import { persist } from "zustand/middleware";
 export type PanelTab = "tasks" | "documents" | "specialist";
 
 export type TaskStatus = "pending" | "running" | "done" | "skipped" | "cancelled" | "reviewing" | "approved";
+
+/**
+ * memory-surfaces-atmospheric: the warm-prose surfaces emitted by the
+ * orchestrator's memory narrator for one specialist dispatch. Driven by
+ * the `memory_applied` SSE event handled in `chat/sse-processor.ts`.
+ *
+ * Lives keyed by composite (runId, agentId) — a specialist dispatch is
+ * identified per-run-per-agent. Both fields are non-empty (empty memory
+ * sets short-circuit narrator-side, no event fires).
+ */
+export interface MemoryAppliedData {
+  briefLine: string;
+  passageText: string;
+  memoryIds: string[];
+}
 export type ExecutionMode = "auto" | "interactive";
 
 /** Lightweight type matching the SSE decomposition payload (no backend imports) */
@@ -215,6 +230,15 @@ interface PanelState {
     revisionNumber: number;
   }>>;
 
+  /**
+   * memory-surfaces-atmospheric: per-run-per-agent narrated memory surfaces
+   * for the brief card italic line and the specialist tab prose passage.
+   * Set by the `memory_applied` SSE handler. NOT persisted — session-scoped.
+   * If users want to see what their team has learned historically, they go
+   * to the team page Notebook.
+   */
+  memoryApplied: Record<string, Record<string, MemoryAppliedData>>;
+
   openPanel: () => void;
   closePanel: () => void;
   togglePanel: () => void;
@@ -319,6 +343,18 @@ interface PanelState {
   clearCheckpoint: () => void;
   /** Sprint 1 HITL: reset a specialist tab's content for revision re-stream */
   resetSpecialistTabForRevision: (runId: string, agentId: string) => void;
+
+  /**
+   * memory-surfaces-atmospheric: set the warm-prose surfaces for one
+   * specialist dispatch. Called by the SSE processor's memory_applied
+   * handler. Idempotent under replay — same payload overwrites silently
+   * (the narrator is deterministic in voice, not necessarily byte-stable).
+   */
+  setMemoryApplied: (
+    runId: string,
+    agentId: string,
+    data: MemoryAppliedData,
+  ) => void;
 }
 
 export { PANEL_MIN_WIDTH, PANEL_MAX_WIDTH };
@@ -341,6 +377,7 @@ export const usePanelStore = create<PanelState>()(
       skeletonUserMessage: "",
       checkpoint: null,
       revisionInfo: {},
+      memoryApplied: {},
 
       openPanel: () => set({ panelOpen: true }),
       closePanel: () => set({ panelOpen: false }),
@@ -615,6 +652,13 @@ export const usePanelStore = create<PanelState>()(
                 }
               : t,
           ),
+        })),
+      setMemoryApplied: (runId, agentId, data) =>
+        set((state) => ({
+          memoryApplied: {
+            ...state.memoryApplied,
+            [runId]: { ...(state.memoryApplied[runId] ?? {}), [agentId]: data },
+          },
         })),
     }),
     {

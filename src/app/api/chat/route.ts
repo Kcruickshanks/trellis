@@ -2,12 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
 // Sprint 1 HITL: checkpoint pauses can hold the SSE stream for up to 3 minutes
-// per specialist. Sequential pipelines with 2 specialists need headroom for
-// 2 checkpoints + specialist execution. Also needed pre-Sprint-1 for long
-// Researcher + Writer sequential pipelines that already approach 60s.
-// Stage 3 note: under USE_WDK_ORCHESTRATOR the workflow suspends on hook —
-// no wall-clock burn during checkpoints — but keep maxDuration high so the
-// legacy path (flag off) still works.
+// per specialist. The WDK orchestrator suspends on hook — no wall-clock burn
+// during checkpoints — but keep maxDuration high to absorb sequential
+// Researcher + Writer pipelines that approach 60s of active execution.
 export const maxDuration = 300; // seconds
 
 import {
@@ -16,10 +13,8 @@ import {
   sessionModule,
   userModule,
   projectModule,
-  createOrchestratorForTeam,
 } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
-import { isWdkOrchestratorEnabledForUser } from "@/lib/feature-flags";
 import { startWdkOrchestratorRun } from "@/lib/orchestrator/wdk-runner";
 import {
   formatCurrentDate,
@@ -59,9 +54,9 @@ const BodySchema = z.object({
    */
   resumeRunId: z.string().uuid().optional(),
   /**
-   * Stage 3 retry-from-step (WDK flag on only): load briefs + prior completed
-   * specialists from a failed run, skip what already succeeded, resume at the
-   * failed step. The old run's row stays as audit + retry source.
+   * Retry-from-step: load briefs + prior completed specialists from a failed
+   * run, skip what already succeeded, resume at the failed step. The old run's
+   * row stays as audit + retry source.
    */
   retryOfRunId: z.string().uuid().optional(),
 }).refine(
@@ -149,93 +144,33 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // ─── Stage 3 WDK routing branch ────────────────────────────────────────
-  //
-  // Users on the allowlist go through the WDK workflow. Everyone else falls
-  // through to the legacy async-generator orchestrator below. One release
-  // cycle of dogfood then the flag default flips in Stage 4.
-  if (isWdkOrchestratorEnabledForUser(user.id)) {
-    try {
-      const wdkResponse = await startWdkOrchestratorRun({
-        userId: user.id,
-        team,
-        message: message ?? "",
-        conversationId,
-        sessionId: activeSession.id,
-        projectId: projectId ?? null,
-        executionMode,
-        displayName,
-        currentDate,
-        trainingCutoff,
-        monthsElapsedSinceCutoff,
-        projectName,
-        projectBrief,
-        activeRunId: activeRunId ?? null,
-        resumeRunId: resumeRunId ?? null,
-        retryOfRunId: retryOfRunId ?? null,
-      });
-      return wdkResponse;
-    } catch (err) {
-      // If WDK start() itself fails, emit a failure event and return — let
-      // the user retry. Don't silently fall through to the legacy path;
-      // that'd mask a WDK-level infrastructure problem.
-      console.error(
-        "[chat] WDK start() failed:",
-        err instanceof Error ? err.message : err,
-      );
-      return NextResponse.json(
-        { error: "Failed to start workflow", detail: err instanceof Error ? err.message : String(err) },
-        { status: 500 },
-      );
-    }
+  try {
+    return await startWdkOrchestratorRun({
+      userId: user.id,
+      team,
+      message: message ?? "",
+      conversationId,
+      sessionId: activeSession.id,
+      projectId: projectId ?? null,
+      executionMode,
+      displayName,
+      currentDate,
+      trainingCutoff,
+      monthsElapsedSinceCutoff,
+      projectName,
+      projectBrief,
+      activeRunId: activeRunId ?? null,
+      resumeRunId: resumeRunId ?? null,
+      retryOfRunId: retryOfRunId ?? null,
+    });
+  } catch (err) {
+    console.error(
+      "[chat] WDK start() failed:",
+      err instanceof Error ? err.message : err,
+    );
+    return NextResponse.json(
+      { error: "Failed to start workflow", detail: err instanceof Error ? err.message : String(err) },
+      { status: 500 },
+    );
   }
-
-  // ─── Legacy async-generator orchestrator (flag off) ────────────────────
-
-  const orchestrator = createOrchestratorForTeam(team, conversationModule);
-
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    async start(controller) {
-      try {
-        // Send the conversationId as the first event so the frontend knows it
-        const convPayload = JSON.stringify({ type: "conversation_id", id: conversationId });
-        controller.enqueue(encoder.encode(`data: ${convPayload}\n\n`));
-
-        // Send session_id so frontend can fire sendBeacon on tab close
-        const sessionPayload = JSON.stringify({ type: "session_id", id: activeSession.id });
-        controller.enqueue(encoder.encode(`data: ${sessionPayload}\n\n`));
-
-        for await (const event of orchestrator.handleMessage(message ?? "", conversationId, user.id, activeSession.id, { executionMode, activeRunId, resumeRunId, displayName, currentDate, trainingCutoff, monthsElapsedSinceCutoff, projectName, projectBrief })) {
-          const payload = JSON.stringify(event);
-          controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
-        }
-      } catch (error) {
-        console.error("[chat] Stream error:", error);
-        let errMsg = "Unknown error";
-        if (error instanceof Error) {
-          const msg = error.message;
-          if (msg.includes("401")) errMsg = "authentication";
-          else if (msg.includes("402") || msg.includes("Could not resolve")) errMsg = "billing";
-          else if (msg.includes("429")) errMsg = "rate";
-          else if (msg.includes("500") || msg.includes("529") || /overload/i.test(msg)) errMsg = "500";
-          else errMsg = msg;
-        }
-        const payload = JSON.stringify({ type: "error", content: errMsg });
-        controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
-        const done = JSON.stringify({ type: "done" });
-        controller.enqueue(encoder.encode(`data: ${done}\n\n`));
-      } finally {
-        controller.close();
-      }
-    },
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    },
-  });
 }

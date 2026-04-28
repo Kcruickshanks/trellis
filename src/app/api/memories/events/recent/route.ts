@@ -3,27 +3,24 @@ import { memoryModule, contextProfileModule } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
 /**
- * GET /api/memories/events/recent?limit=50
+ * GET /api/memories/events/recent?limit=50&agentId=<optional>
  *
- * Sprint M Piece 6: rebuild the Memory tab's live events feed on tab open.
+ * Powers the team page Notebook tab's "Recently learned" section.
+ * (Originally drove the workspace MemoryTab's live feed before that tab
+ * was retired in memory-surfaces-atmospheric, 2026-04-28.)
  *
- * The live feed accumulates from SSE handlers during a session, but isn't
- * persisted to localStorage. When the user opens the Memory tab fresh
- * (page reload, new session), this endpoint produces the recent activity
- * by querying the underlying state:
- *
+ * Returns synthetic SSE-equivalent events drawn from the DB state:
  *   - memory_learned: most recent confirmed raw + consolidated memories
  *     (each tier emits one event per row).
  *   - memory_consolidated: most recent consolidated rows (their
  *     parent_memory_ids carry the provenance).
  *   - pcp_proposal: pending PCP proposals (status='pending_review').
  *
- * The API constructs synthetic SSE-equivalent events from the DB state.
- * Each event keeps the same shape the live SSE handler produces, so the
- * client can `setMemoryEvents` directly.
+ * Each event keeps the same MemoryEvent shape exported from
+ * `src/lib/shared-types/memory-events.ts`.
  *
- * `memory_reconciled` is sourced from the memory_reconciliations audit
- * table; query is bounded to recent rows.
+ * `agentId` is an optional filter — when present, restricts memories to
+ * that agent's notebook. Omit to get the cross-team feed.
  *
  * Authenticated. Caller's user_id scopes the query.
  */

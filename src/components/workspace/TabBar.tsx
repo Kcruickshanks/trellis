@@ -11,9 +11,6 @@ export function TabBar() {
   const activeSpecialistTab = usePanelStore((s) => s.activeSpecialistTab);
   const setPanelTab = usePanelStore((s) => s.setPanelTab);
   const setActiveSpecialistTab = usePanelStore((s) => s.setActiveSpecialistTab);
-  // Sprint M Piece 6: unread badge count for the Memory tab.
-  const memoryTabUnreadCount = usePanelStore((s) => s.memoryTabUnreadCount);
-  const memoryEvents = usePanelStore((s) => s.memoryEvents);
 
   // specialistTabs is keyed by composite (runId, agentId) and may contain tabs
   // from multiple runs simultaneously (mid-stream pill click etc.). Filter to
@@ -23,11 +20,7 @@ export function TabBar() {
     : [];
 
   const hasSpecialists = specialistTabs.length > 0;
-  // Sprint M Piece 6: Memory tab is visible whenever there's any memory
-  // activity (live events OR a session-active tab) so the user can find
-  // it once anything has happened.
-  const hasMemoryActivity = memoryEvents.length > 0 || memoryTabUnreadCount > 0;
-  if (!hasSpecialists && briefs.length === 0 && !hasMemoryActivity) return null;
+  if (!hasSpecialists && briefs.length === 0) return null;
 
   return (
     <div className="flex items-center gap-1 px-3 py-1.5 border-b border-border-subtle overflow-x-auto scrollbar-none">
@@ -49,40 +42,6 @@ export function TabBar() {
             <rect x="7" y="7" width="4" height="4" rx="0.75" stroke="currentColor" strokeWidth="1.2" />
           </svg>
           Tasks
-        </button>
-      )}
-
-      {/* Sprint M Piece 6: Memory tab — rightmost, with unread badge */}
-      {hasMemoryActivity && (
-        <button
-          onClick={() => setPanelTab("memory")}
-          className="shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ml-auto"
-          style={{
-            color: panelTab === "memory" ? "var(--color-accent-primary)" : "var(--color-text-secondary)",
-            backgroundColor: panelTab === "memory" ? "rgba(27, 67, 50, 0.08)" : "transparent",
-            transitionDuration: "var(--duration-micro)",
-          }}
-        >
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-            <path
-              d="M2 2.5C2 2 2.5 1.5 3 1.5H8C8.5 1.5 9 2 9 2.5V10.5L6 8.5L3 10.5V2.5Z"
-              stroke="currentColor"
-              strokeWidth="1.2"
-              strokeLinejoin="round"
-            />
-          </svg>
-          Memory
-          {memoryTabUnreadCount > 0 && (
-            <span
-              className="text-[9px] font-semibold rounded-full px-1.5 py-px"
-              style={{
-                backgroundColor: "var(--color-accent-energy)",
-                color: "var(--color-bg-elevated)",
-              }}
-            >
-              {memoryTabUnreadCount > 9 ? "9+" : memoryTabUnreadCount}
-            </span>
-          )}
         </button>
       )}
 

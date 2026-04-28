@@ -280,68 +280,16 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
             },
           ];
         });
-      } else if (json.type === "memory_learned") {
-        // Sprint M Piece 6: live Memory tab feed. appendMemoryEvent is
-        // idempotent under replay — same `id` (memoryId) → no duplicate
-        // card. Mirrors the stable-derived-id pattern codified by Chunk 04.
-        const memoryId = json.memoryId as string;
-        if (memoryId) {
-          usePanelStore.getState().appendMemoryEvent({
-            kind: "memory_learned",
-            id: memoryId,
-            runId: json.runId as string | undefined,
-            agentId: (json.agentId as string | null) ?? null,
-            content: json.content as string,
-            memoryType: json.memoryType as string,
-            timestamp: Date.now(),
-          });
-        }
-      } else if (json.type === "memory_reconciled") {
-        const resultingMemoryId = json.resultingMemoryId as string;
-        if (resultingMemoryId) {
-          usePanelStore.getState().appendMemoryEvent({
-            kind: "memory_reconciled",
-            id: resultingMemoryId,
-            runId: json.runId as string | undefined,
-            action: json.action as
-              | "ADD"
-              | "UPDATE"
-              | "NOOP"
-              | "DELETE"
-              | "DELETE_SUPPRESSED",
-            targetMemoryId: (json.targetMemoryId as string | null) ?? null,
-            reasoning: (json.reasoning as string) ?? "",
-            timestamp: Date.now(),
-          });
-        }
-      } else if (json.type === "memory_consolidated") {
-        const consolidatedMemoryId = json.consolidatedMemoryId as string;
-        if (consolidatedMemoryId) {
-          usePanelStore.getState().appendMemoryEvent({
-            kind: "memory_consolidated",
-            id: consolidatedMemoryId,
-            runId: json.runId as string | undefined,
-            agentId: json.agentId as string,
-            parentMemoryIds: (json.parentMemoryIds as string[]) ?? [],
-            reasoning: (json.reasoning as string) ?? "",
-            timestamp: Date.now(),
-          });
-        }
-      } else if (json.type === "pcp_proposal") {
-        // Sprint M Piece 6: stable id is the section key (one pending
-        // proposal per section by design — latest overwrites previous).
-        const section = json.section as string;
-        if (section) {
-          usePanelStore.getState().appendMemoryEvent({
-            kind: "pcp_proposal",
-            id: section,
-            runId: json.runId as string,
-            section,
-            proposedContent: json.proposedContent as string,
-            reasoning: json.reasoning as string,
-            timestamp: Date.now(),
-          });
-        }
+      } else if (
+        json.type === "memory_learned" ||
+        json.type === "memory_reconciled" ||
+        json.type === "memory_consolidated" ||
+        json.type === "pcp_proposal"
+      ) {
+        // Memory archive events are no longer surfaced in the workspace
+        // panel — they're consumed by the team page Notebook tab via
+        // /api/memories/events/recent. Server still emits these for
+        // event-log replay continuity; the workspace handler is a no-op.
       } else if (json.type === "tool_activity") {
         const toolName = json.toolName as string;
         const TOOL_DISPLAY: Record<string, { icon: string; label: string }> = {

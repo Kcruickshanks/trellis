@@ -3,59 +3,8 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-export type PanelTab = "tasks" | "documents" | "specialist" | "memory";
+export type PanelTab = "tasks" | "documents" | "specialist";
 
-/**
- * Sprint M Piece 6: live memory event for the Memory tab feed.
- *
- * Each variant maps to one of the 5 SSE event types added to
- * OrchestratorEvent in `orchestrator/types.ts`. The handler in
- * `chat/sse-processor.ts` upserts by stable `id` per CLAUDE.md
- * `Streaming & Reliability` idempotence-under-replay invariant.
- *
- * Capped to 200 events per project in panel-store; older events drop off
- * the live feed. The agent notebook view queries `/api/memories/notebook`
- * for full history; the live feed is the recently-active surface.
- */
-export type MemoryEvent =
-  | {
-      kind: "memory_learned";
-      id: string; // memoryId
-      runId?: string;
-      agentId: string | null;
-      content: string;
-      memoryType: string;
-      timestamp: number;
-    }
-  | {
-      kind: "memory_reconciled";
-      id: string; // resultingMemoryId
-      runId?: string;
-      action: "ADD" | "UPDATE" | "NOOP" | "DELETE" | "DELETE_SUPPRESSED";
-      targetMemoryId: string | null;
-      reasoning: string;
-      timestamp: number;
-    }
-  | {
-      kind: "memory_consolidated";
-      id: string; // consolidatedMemoryId
-      runId?: string;
-      agentId: string;
-      parentMemoryIds: string[];
-      reasoning: string;
-      timestamp: number;
-    }
-  | {
-      kind: "pcp_proposal";
-      id: string; // section (one pending per section, so section is the stable key)
-      runId: string;
-      section: string;
-      proposedContent: string;
-      reasoning: string;
-      timestamp: number;
-    };
-
-export const MEMORY_EVENTS_CAP = 200;
 export type TaskStatus = "pending" | "running" | "done" | "skipped" | "cancelled" | "reviewing" | "approved";
 export type ExecutionMode = "auto" | "interactive";
 
@@ -266,23 +215,6 @@ interface PanelState {
     revisionNumber: number;
   }>>;
 
-  /**
-   * Sprint M Piece 6: live memory events feed for the Memory tab.
-   *
-   * Capped to MEMORY_EVENTS_CAP per project (newest first). NOT persisted
-   * to localStorage — the Memory tab fetches recent events on open via
-   * `/api/memories/events/recent` to rebuild the feed; the live feed is
-   * the in-flight surface that accumulates from SSE handlers during a
-   * session.
-   */
-  memoryEvents: MemoryEvent[];
-  /**
-   * Sprint M Piece 6: count of memory events that arrived while the user
-   * wasn't viewing the Memory tab. Cleared when `setPanelTab('memory')`
-   * fires. Drives the unread-count badge in TabBar.
-   */
-  memoryTabUnreadCount: number;
-
   openPanel: () => void;
   closePanel: () => void;
   togglePanel: () => void;
@@ -387,20 +319,6 @@ interface PanelState {
   clearCheckpoint: () => void;
   /** Sprint 1 HITL: reset a specialist tab's content for revision re-stream */
   resetSpecialistTabForRevision: (runId: string, agentId: string) => void;
-  /**
-   * Sprint M Piece 6: append a memory event to the live feed.
-   *
-   * Idempotent under replay (CLAUDE.md `Streaming & Reliability` invariant):
-   * if an event with the same `id` already exists, this is a no-op. The
-   * cap (MEMORY_EVENTS_CAP) drops the oldest event when the buffer is
-   * full. Increments `memoryTabUnreadCount` unless the user is already
-   * viewing the Memory tab.
-   */
-  appendMemoryEvent: (event: MemoryEvent) => void;
-  /** Sprint M Piece 6: replace the live feed (used by tab-open rebuild). */
-  setMemoryEvents: (events: MemoryEvent[]) => void;
-  /** Sprint M Piece 6: clear the unread badge count. */
-  markMemoryTabRead: () => void;
 }
 
 export { PANEL_MIN_WIDTH, PANEL_MAX_WIDTH };
@@ -423,18 +341,11 @@ export const usePanelStore = create<PanelState>()(
       skeletonUserMessage: "",
       checkpoint: null,
       revisionInfo: {},
-      memoryEvents: [],
-      memoryTabUnreadCount: 0,
 
       openPanel: () => set({ panelOpen: true }),
       closePanel: () => set({ panelOpen: false }),
       togglePanel: () => set((state) => ({ panelOpen: !state.panelOpen })),
-      setPanelTab: (tab) =>
-        set((state) => ({
-          panelTab: tab,
-          // Sprint M Piece 6: clear unread count when user opens the tab.
-          memoryTabUnreadCount: tab === "memory" ? 0 : state.memoryTabUnreadCount,
-        })),
+      setPanelTab: (tab) => set({ panelTab: tab }),
       setPanelWidth: (width) =>
         set({ panelWidth: Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, width)) }),
       setExecutionMode: (mode) => set({ executionMode: mode }),
@@ -705,30 +616,6 @@ export const usePanelStore = create<PanelState>()(
               : t,
           ),
         })),
-
-      // Sprint M Piece 6: memory events feed.
-      appendMemoryEvent: (event) =>
-        set((state) => {
-          // Idempotent under replay: if an event with the same id already
-          // exists, return state unchanged. Same-id reflects same memory
-          // state-change; SSE replay doesn't duplicate cards.
-          const existing = state.memoryEvents.find(
-            (e) => e.kind === event.kind && e.id === event.id,
-          );
-          if (existing) return state;
-          // Insert newest-first; cap at MEMORY_EVENTS_CAP.
-          const next = [event, ...state.memoryEvents].slice(0, MEMORY_EVENTS_CAP);
-          return {
-            memoryEvents: next,
-            memoryTabUnreadCount:
-              state.panelTab === "memory"
-                ? state.memoryTabUnreadCount
-                : state.memoryTabUnreadCount + 1,
-          };
-        }),
-      setMemoryEvents: (events) =>
-        set({ memoryEvents: events.slice(0, MEMORY_EVENTS_CAP) }),
-      markMemoryTabRead: () => set({ memoryTabUnreadCount: 0 }),
     }),
     {
       name: "trellis-panel",

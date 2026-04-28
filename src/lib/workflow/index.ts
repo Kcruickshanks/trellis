@@ -105,18 +105,11 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
  * Factory for the Layer 2 workflow module. Depends only on `db` — no other
  * Layer 2 modules imported (modular monolith rule).
  *
- * Stage 3.5 broadcast reduction: the five specialist-output-mutation methods
- * (appendSpecialistOutput, updateSpecialistContent, addToolActivity,
- * addSourceUrl, markSpecialistDone) write ONLY to the normalized tables
+ * Specialist output reads/writes are sourced from the normalized tables
  * (workflow_specialist_outputs / workflow_tool_activities /
- * workflow_source_urls). The legacy JSONB column `specialist_outputs` on
- * workflow_runs is no longer written by these methods — every write to it
- * fires a Supabase Realtime broadcast, and we saw 127 "running"-status
- * broadcasts per run from dual-writes that add no information (normalized
- * has been source-of-truth since Stage 2's read migration). Dropping the
- * JSONB writes takes the per-run broadcast count from ~134 to ~15-20.
- * The hydrateRun fallback below remains for pre-Stage-3.5 runs that still
- * have JSONB content; new runs leave JSONB empty for these fields.
+ * workflow_source_urls). The legacy `workflow_runs.specialist_outputs`
+ * JSONB column was retired in Stage 4 (Chunk 3); new runs never wrote to it
+ * after Stage 3.5, and the column was dropped from the schema in this chunk.
  *
  * State-transition writes (setBriefs, setCheckpoint(AndStatus), setTitle,
  * setReview, setRunStatus, setTaskStatus, finalize, setFailureStatus,
@@ -127,38 +120,9 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
 export function createWorkflowModule(db: Database): WorkflowModule {
   const normalized = createNormalizedWrites(db);
 
-  // Stage 2 read path. Produces a WorkflowRun whose specialistOutputs come from
-  // the normalized tables (workflow_specialist_outputs + friends), matching the
-  // JSONB shape the UI has always consumed. If the normalized read is missing
-  // agents that the legacy JSONB column has, fall in the gaps from JSONB per
-  // agent — don't wholesale-discard normalized content just because JSONB knows
-  // about an agent normalized doesn't. This catches runs where the Stage 1
-  // dual-write dropped its shadow copy under a transient error (the .catch(warn)
-  // in the write path means it CAN fail silently — the per-agent merge guards
-  // the read side without sacrificing the up-to-date content for agents that
-  // are fully covered by normalized).
-  //
-  // WF-F2 (Chunk 05): pre-fix behavior was an all-or-nothing fallback — if
-  // normalized had fewer unique agents than JSONB, the ENTIRE normalized read
-  // was discarded and JSONB was returned instead. That threw away newer
-  // normalized content for agents that WERE covered, returning stale JSONB
-  // content for them. Per-agent merge preferring normalized is the correct
-  // semantic: normalized-wins for agents both tables know about; JSONB-only
-  // agents fill the gap.
   async function hydrateRun(row: WorkflowRunRow): Promise<WorkflowRun> {
     const run = rowToRun(row);
-    const normalizedOutputs = await normalized.getSpecialistOutputsForRun(row.id);
-    const jsonbOutputs = row.specialist_outputs ?? [];
-
-    const normalizedIds = new Set(normalizedOutputs.map((o) => o.agentId));
-    const jsonbOnly = jsonbOutputs.filter((o) => !normalizedIds.has(o.agentId));
-
-    if (jsonbOnly.length > 0) {
-      console.warn(
-        `[workflow.readFallback] run=${row.id} covering ${jsonbOnly.length} agent(s) from JSONB (normalized missing for these agents)`,
-      );
-    }
-    run.specialistOutputs = [...normalizedOutputs, ...jsonbOnly];
+    run.specialistOutputs = await normalized.getSpecialistOutputsForRun(row.id);
     return run;
   }
 

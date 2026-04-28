@@ -11,9 +11,16 @@ interface AgentDetailPanelProps {
   onClose: () => void;
   onAgentUpdated?: () => void;
   onAgentDeleted?: () => void;
+  /**
+   * memory-surfaces-atmospheric: when true, mount directly into edit mode
+   * (skip the read-only slide-in and open the AgentEditor modal). The
+   * /team page now renders read mode inline; this flag preserves the
+   * existing edit-modal experience without a second click.
+   */
+  initialEditing?: boolean;
 }
 
-export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDeleted }: AgentDetailPanelProps) {
+export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDeleted, initialEditing }: AgentDetailPanelProps) {
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -32,10 +39,24 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
   const [editInputExamples, setEditInputExamples] = useState("");
 
   useEffect(() => {
-    setEditing(false);
+    if (initialEditing && agent) {
+      // Pre-fill the editor and skip read-mode slide-in entirely.
+      setEditName(agent.name);
+      setEditRole(agent.role);
+      setEditDomain(agent.domain ?? "");
+      setEditPersonality(agent.personalitySummary ?? "");
+      setEditPrompt(agent.systemPrompt);
+      setEditSteps(agent.steps ?? "");
+      setEditGotchas(agent.gotchas ?? "");
+      setEditTriggers((agent.triggerPhrases ?? []).join(", "));
+      setEditInputExamples((agent.inputExamples ?? []).join("\n"));
+      setEditing(true);
+    } else {
+      setEditing(false);
+    }
     setPromptExpanded(false);
     setConfirmDelete(false);
-  }, [agent?.id]);
+  }, [agent?.id, initialEditing]);
 
   function enterEditMode() {
     if (!agent) return;

@@ -32,16 +32,21 @@ export async function GET(req: NextRequest) {
 
   const { searchParams } = new URL(req.url);
   const limit = Math.min(100, Math.max(1, Number(searchParams.get("limit")) || 50));
+  const agentIdFilter = searchParams.get("agentId");
 
   try {
     // 1. Recent memories (both tiers) → memory_learned + memory_consolidated.
     const recentMemories = await memoryModule.listMemories(user.id, {
       status: "confirmed",
       limit,
+      ...(agentIdFilter ? { agentId: agentIdFilter } : {}),
     });
 
-    // 2. Pending PCP proposals → pcp_proposal events.
-    const pendingProposals = await contextProfileModule.listPendingProposals(user.id);
+    // 2. Pending PCP proposals → pcp_proposal events. Cross-team scope only;
+    // PCP proposals aren't agent-scoped, so omit when agentId filter applied.
+    const pendingProposals = agentIdFilter
+      ? []
+      : await contextProfileModule.listPendingProposals(user.id);
 
     type Evt =
       | {

@@ -48,6 +48,8 @@ import {
   briefToUserMessage,
 } from "./prompt-assembler";
 import { selectMemoriesForAgent, MEMORY_TOKEN_BUDGET } from "./memory-selector";
+import { narrateAppliedMemories } from "./memory-narrator";
+import type { ScoredMemory } from "../memory/types";
 import { evaluateTrigger } from "../memory/consolidation";
 import { createToolLifecycleTracker, type ToolLifecycleWrites } from "./tool-lifecycle";
 import { buildDirectAnswerPrompt } from "../templates/content-team";
@@ -354,8 +356,27 @@ async function buildAgentMemoryBlock(
   archetype: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  // Step-level catch keeps memory retrieval failures from failing the whole
-  // workflow — missing memory is an acceptable degrade, not a fatal error.
+  return (await buildAgentMemoryContext(userId, projectId, query, archetype, signal)).block;
+}
+
+/**
+ * Specialist-aware variant: returns both the formatted prompt block AND the
+ * raw ScoredMemory[] selected, so the caller can hand the memories to the
+ * memory narrator without re-querying.
+ *
+ * Wraps `buildAgentMemoryBlock` semantically. Same retrieval rules
+ * (per-archetype filtering, project scoping, 800-token budget).
+ *
+ * Returns { block: "", memories: [] } on any retrieval error — same
+ * graceful-degrade contract as the original function.
+ */
+async function buildAgentMemoryContext(
+  userId: string,
+  projectId: string | null,
+  query: string,
+  archetype: string,
+  signal?: AbortSignal,
+): Promise<{ block: string; memories: ScoredMemory[] }> {
   try {
     const queryVector = await memoryModule.embedQuery(query, signal);
     const memories = await selectMemoriesForAgent(
@@ -367,13 +388,16 @@ async function buildAgentMemoryBlock(
       undefined,
       projectId ?? undefined,
     );
-    return buildMemoryBlock(memories, MEMORY_TOKEN_BUDGET);
+    return {
+      block: buildMemoryBlock(memories, MEMORY_TOKEN_BUDGET),
+      memories,
+    };
   } catch (err) {
     console.warn(
-      "[wdk.buildAgentMemoryBlock] degraded (empty memory):",
+      "[wdk.buildAgentMemoryContext] degraded (empty memory):",
       err instanceof Error ? err.message : err,
     );
-    return "";
+    return { block: "", memories: [] };
   }
 }
 
@@ -1058,13 +1082,34 @@ export async function dispatchSpecialistStep(
   const resolvedTools = toolsModule.resolveToolsForAgent(agent.archetype, agent.toolConfig ?? undefined);
   const effectiveTools = downstreamOfResearcher ? [] : resolvedTools.tools;
 
-  const memoryBlock = await buildAgentMemoryBlock(
+  const memCtx = await buildAgentMemoryContext(
     input.userId,
     input.projectId,
     context.memoryQuery,
     agent.archetype ?? "custom",
     signal,
   );
+  const memoryBlock = memCtx.block;
+
+  // Memory narrator — runs concurrently with prompt assembly + streamAgent.
+  // Surfaces a warm-prose italic line on the brief card and a 2-3 paragraph
+  // passage at the top of the specialist tab body. Empty memory set
+  // short-circuits to null (graceful absence; no SSE emit, no UI).
+  const narrationPromise =
+    memCtx.memories.length > 0
+      ? narrateAppliedMemories(agentExecution, {
+          agentName: agent.name,
+          archetype: agent.archetype ?? undefined,
+          memories: memCtx.memories,
+          signal,
+        }).catch((err) => {
+          console.warn(
+            "[wdk.dispatchSpecialist] narrator:",
+            err instanceof Error ? err.message : err,
+          );
+          return null;
+        })
+      : Promise.resolve(null);
 
   const priorAgentOutputs: AgentOutput[] = priorOutputs.map((o) => ({
     agentId: o.agentId,
@@ -1128,6 +1173,30 @@ export async function dispatchSpecialistStep(
       agentId: agent.id,
       runId: input.trellisRunId,
     });
+
+    // Memory narrator emit — fire-and-forget. Lands when the narrator's
+    // Haiku call returns (~1-2s typical), painting the italic line on the
+    // brief card and the prose passage at the top of the specialist tab
+    // body. Awaited before step return so the SSE event is in-flight by
+    // the time the step exits.
+    const memoryAppliedEmit: Promise<void> = narrationPromise
+      .then(async (narration) => {
+        if (!narration) return;
+        await emitToStream({
+          type: "memory_applied",
+          runId: input.trellisRunId,
+          agentId: agent.id,
+          briefLine: narration.briefLine,
+          passageText: narration.passageText,
+          memoryIds: narration.memoryIds,
+        });
+      })
+      .catch((err) => {
+        console.warn(
+          "[wdk.dispatchSpecialist] memory_applied emit:",
+          err instanceof Error ? err.message : err,
+        );
+      });
 
     // Load-bearing: the specialist_output row has to exist for every
     // downstream write (updateSpecialistContent, addToolActivity,
@@ -1307,6 +1376,11 @@ export async function dispatchSpecialistStep(
           console.warn("[wdk.dispatchSpecialist] logTokens:", err instanceof Error ? err.message : err),
         );
     }
+
+    // Make sure the memory_applied SSE event has flushed before the step
+    // closes its writer. .catch on the promise above ensures this can never
+    // throw (graceful degrade).
+    await memoryAppliedEmit;
 
     return {
       agentId: agent.id,
@@ -1525,13 +1599,44 @@ export async function dispatchSpecialistTeamStep(
             // other. Across waves, completed-wave outputs ride in via
             // `priorAgentOutputs` (built once at the top of the team-step
             // from the workflow body's accumulated `completedOutputs`).
-            const memoryBlock = await buildAgentMemoryBlock(
+            const memCtx = await buildAgentMemoryContext(
               input.userId,
               input.projectId,
               context.memoryQuery,
               agent.archetype ?? "custom",
               signal,
             );
+            const memoryBlock = memCtx.block;
+
+            // Memory narrator — runs concurrently with the streamAgent loop.
+            // Emits memory_applied via the LOCAL events buffer so the
+            // team-step's drain phase delivers it on the wire alongside
+            // each specialist's other events (preserves per-agent ordering).
+            if (memCtx.memories.length > 0) {
+              try {
+                const narration = await narrateAppliedMemories(agentExecution, {
+                  agentName: agent.name,
+                  archetype: agent.archetype ?? undefined,
+                  memories: memCtx.memories,
+                  signal,
+                });
+                if (narration) {
+                  events.push({
+                    type: "memory_applied",
+                    runId: input.trellisRunId,
+                    agentId: agent.id,
+                    briefLine: narration.briefLine,
+                    passageText: narration.passageText,
+                    memoryIds: narration.memoryIds,
+                  });
+                }
+              } catch (err) {
+                console.warn(
+                  "[wdk.dispatchSpecialistTeam] narrator:",
+                  err instanceof Error ? err.message : err,
+                );
+              }
+            }
 
             const priorWork = priorWorkMap.get(agent.id);
 

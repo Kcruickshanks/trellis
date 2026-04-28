@@ -235,13 +235,24 @@ export type OrchestratorEvent =
       memoryType: string;
       reasoning?: string;
     }
+  /**
+   * memory-surfaces-atmospheric (2026-04-28): activated. Fires once per
+   * specialist dispatch with non-empty memory selection. Carries the
+   * narrator's warm-prose surfaces (italic line for the brief card +
+   * 2-3 paragraph passage for the specialist tab body) plus the memory
+   * ids that informed them so the forget action can mark them.
+   *
+   * Sprint M Piece 6 reserved this event wire-stable but never emitted it;
+   * the new shape replaces the original per-memory shape in favor of the
+   * per-dispatch one the new UI surfaces consume.
+   */
   | {
       type: "memory_applied";
       runId: string;
-      memoryId: string;
       agentId: string;
-      appliedToAgentId: string;
-      content: string;
+      briefLine: string;
+      passageText: string;
+      memoryIds: string[];
     }
   | {
       type: "memory_reconciled";

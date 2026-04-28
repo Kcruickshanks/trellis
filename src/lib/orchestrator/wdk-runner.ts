@@ -81,10 +81,9 @@ export async function startWdkOrchestratorRun(params: WdkStartParams): Promise<R
   }
 
   // Persist the user message to the `messages` table so it survives hard
-  // refreshes. Legacy orchestrator did this synchronously before yielding
-  // (`src/lib/orchestrator/index.ts:620-623`); WDK steps only ever write
-  // `role='assistant'` rows, which left the chat missing the user's prompt
-  // on any mid-run reload. We gate on BOTH flags:
+  // refreshes. WDK steps only ever write `role='assistant'` rows, so without
+  // this insert the chat would lose the user's prompt on any mid-run reload.
+  // We gate on BOTH flags:
   //   - resumeRunId: gap-block auto-resume. The original run already wrote
   //     the user message — don't duplicate.
   //   - retryOfRunId: retry-from-step. The original failed run already

@@ -8,7 +8,6 @@ import {
   projectModule,
 } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
-import { isWdkOrchestratorEnabledForUser } from "@/lib/feature-flags";
 import { startWdkOrchestratorRun } from "@/lib/orchestrator/wdk-runner";
 import {
   formatCurrentDate,
@@ -21,12 +20,9 @@ import {
 // fresh so the retry sees current date rather than the original failed run's.
 const PRIMARY_TEXT_MODEL_ID = "claude-sonnet-4-20250514";
 
-// Stage 3 retry-from-step endpoint. User clicks "Retry from here" on a
-// failed run; client POSTs { retryOfRunId } and we start a fresh workflow
-// seeded with the original run's briefs + any already-completed specialists.
-//
-// Only available under USE_WDK_ORCHESTRATOR. The legacy path (flag off) has
-// no retry-from-step capability — user has to retype their message.
+// Retry-from-step endpoint. User clicks "Retry from here" on a failed run;
+// client POSTs { retryOfRunId } and we start a fresh workflow seeded with
+// the original run's briefs + any already-completed specialists.
 export const maxDuration = 300;
 
 const BodySchema = z.object({
@@ -37,13 +33,6 @@ export async function POST(req: NextRequest) {
   const user = await getAuthenticatedUser();
   if (!user) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  if (!isWdkOrchestratorEnabledForUser(user.id)) {
-    return NextResponse.json(
-      { error: "Retry-from-step is not enabled for this account" },
-      { status: 403 },
-    );
   }
 
   const parsed = BodySchema.safeParse(await req.json());

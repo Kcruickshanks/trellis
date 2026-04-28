@@ -112,19 +112,18 @@ export function createConversationModule(db: Database): ConversationModule {
     conversationId: string,
     msg: NewMessage,
   ): Promise<{ id: string }> {
-    // Deterministic-id path (preferred for WDK-era callers): pass `msg.id`
-    // computed via `messageIdFor(kind, runId, ...)` from src/lib/uuid.ts.
-    // The INSERT writes that value as `messages.id` (overriding the
-    // column's `gen_random_uuid()` default). WDK step retries produce the
-    // same UUID and collide on the PRIMARY KEY — we catch 23505, look up
-    // the row by id, and return it. All WDK-era emit sites in
+    // Deterministic-id path: callers compute `msg.id` via
+    // `messageIdFor(kind, runId, ...)` from src/lib/uuid.ts. The INSERT
+    // writes that value as `messages.id` (overriding the column's
+    // `gen_random_uuid()` default). WDK step retries produce the same UUID
+    // and collide on the PRIMARY KEY — we catch 23505, look up the row by
+    // id, and return it. All orchestrator emit sites in
     // orchestrator/workflow-steps.ts use this path.
     //
-    // Legacy path (no msg.id): Postgres generates a random UUID. The
-    // pre-WDK orchestrator (src/lib/orchestrator/index.ts, retired in
-    // Stage 4) + direct user-message inserts still use this shape. There
-    // is no cross-call dedup in this path — which is correct, because
-    // the legacy orchestrator doesn't do WDK step retries.
+    // Random-id path (no msg.id): Postgres generates a random UUID. Direct
+    // user-message inserts from API routes use this shape. There is no
+    // cross-call dedup in this path, which is correct because those
+    // callers don't retry.
     const insertPayload: Record<string, unknown> = {
       conversation_id: conversationId,
       agent_id: msg.agentId ?? null,

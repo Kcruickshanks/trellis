@@ -14,10 +14,6 @@ import { createConsolidator } from "./memory/consolidation";
 import { createToolsModule } from "./tools";
 import { createProjectModule } from "./project";
 import { createWorkflowModule } from "./workflow";
-import { createOrchestrator } from "./orchestrator";
-import { buildDirectAnswerPrompt } from "./templates/content-team";
-import type { TeamTemplate } from "./shared-types/team";
-import type { ConversationModule } from "./conversation/types";
 
 const db = createDb();
 const agentExecution = createAgentExecutionModule();
@@ -53,25 +49,6 @@ const toolsModule = createToolsModule();
 const projectModule = createProjectModule(db);
 const workflowModule = createWorkflowModule(db);
 
-/**
- * Create an orchestrator for a specific team.
- * Called per-request since teams differ per user.
- */
-function createOrchestratorForTeam(team: TeamTemplate, conversation: ConversationModule) {
-  const directAnswerPrompt = buildDirectAnswerPrompt(team);
-  return createOrchestrator({
-    agentExecution,
-    team,
-    directAnswerPrompt,
-    conversation,
-    contextProfile: contextProfileModule,
-    session: sessionModule,
-    memory: memoryModule,
-    tools: toolsModule,
-    workflow: workflowModule,
-  });
-}
-
 export {
   agentExecution,
   userModule,
@@ -84,5 +61,4 @@ export {
   toolsModule,
   projectModule,
   workflowModule,
-  createOrchestratorForTeam,
 };

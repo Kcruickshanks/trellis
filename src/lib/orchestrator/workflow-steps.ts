@@ -822,8 +822,8 @@ export async function persistBriefsStep(
     // reads "research X", not "blog post from research"). Resume/retry runs
     // skip this (isFirstDispatch is false for both — resume is after gap
     // fill, retry is a rerun of a failed run that already had a title).
-    // Fire-and-forget mirrors the legacy orchestrator path
-    // (src/lib/orchestrator/index.ts) which this step replaces.
+    // Fire-and-forget so a transient updateTitle failure doesn't fail the
+    // dispatch.
     if (isFirstDispatch) {
       conversationModule
         .updateTitle(conversationId, title)
@@ -2258,10 +2258,7 @@ export async function reviewOutputsStep(
     }
   }
 
-  // Persist extracted memories + emit SSE events. Mirrors the legacy
-  // orchestrator/index.ts:964-999 pattern. Without this, the WDK path silently
-  // drops review-extracted memories — a Stage 4 blocker surfaced during Stage 3
-  // preview (plan: elegant-imagining-puddle.md, Part 2C).
+  // Persist extracted memories + emit SSE events.
   if (parsed.memories?.length) {
     for (const extracted of parsed.memories) {
       try {

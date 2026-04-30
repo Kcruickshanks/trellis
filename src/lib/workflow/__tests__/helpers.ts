@@ -11,10 +11,9 @@ import type { Database } from "../../db";
  *   - .from('workflow_runs').update(patch).eq('id', id)
  *   - .from('workflow_runs').update(patch).eq('status', 'running').lt('updated_at', cutoff).select('id')
  *
- * Stage 1 extension: also tracks the three normalized tables that dual-write
- * lands in (workflow_specialist_outputs, workflow_tool_activities,
- * workflow_source_urls). Returns normalizedRows so parity tests can assert on
- * them row-for-row against the legacy JSONB store.
+ * Also tracks the three normalized tables (workflow_specialist_outputs,
+ * workflow_tool_activities, workflow_source_urls) — the source of truth for
+ * specialist output reads since Stage 4 dropped the legacy JSONB column.
  */
 export interface WorkflowRunRow {
   id: string;
@@ -32,7 +31,6 @@ export interface WorkflowRunRow {
   status: string;
   briefs: unknown[];
   task_statuses: Record<string, string>;
-  specialist_outputs: Array<Record<string, unknown>>;
   review_verdict: string | null;
   review_feedback: string | null;
   // WF-F3: track retry_of so the partial UNIQUE INDEX (migration
@@ -110,7 +108,6 @@ export function makeWorkflowRunRow(overrides: Partial<WorkflowRunRow> = {}): Wor
     status: "running",
     briefs: [],
     task_statuses: {},
-    specialist_outputs: [],
     review_verdict: null,
     review_feedback: null,
     retry_of: null,

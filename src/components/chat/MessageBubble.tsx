@@ -366,10 +366,12 @@ function MessageBubbleInner({
         } else if (msg.workflowRunId) {
           // Belt-and-suspenders: if the hydrated run doesn't contain a tab
           // matching this message's agent, log it. Historically this happened
-          // when concurrent workflow writes raced on the specialist_outputs
-          // jsonb column and dropped entries; that's fixed now, but if an
-          // agent gets renamed or a future regression reintroduces drops,
-          // this warning makes the mismatch visible in the browser console.
+          // when concurrent workflow writes raced on the legacy
+          // specialist_outputs JSONB column and dropped entries; the
+          // normalized workflow_specialist_outputs table replaced that path
+          // and the JSONB column was dropped in Stage 4. If an agent gets
+          // renamed or a future regression reintroduces drops, this warning
+          // makes the mismatch visible in the browser console.
           console.warn(
             "[chat] pill click: no matching specialist tab for",
             msg.agent,

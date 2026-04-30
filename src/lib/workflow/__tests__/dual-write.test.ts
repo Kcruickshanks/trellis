@@ -4,23 +4,19 @@ import { createMockWorkflowDb, makeWorkflowRunRow } from "./helpers";
 import type { SpecialistOutput } from "../types";
 
 /**
- * Stage 3.5 broadcast-reduction behavior tests.
+ * Normalized specialist-write behavior tests.
  *
- * Previously (Stages 1–3) these five workflow methods dual-wrote to both the
- * legacy JSONB column (workflow_runs.specialist_outputs) AND the normalized
- * tables (workflow_specialist_outputs / workflow_tool_activities /
- * workflow_source_urls). Stage 2 moved UI reads onto normalized; JSONB was a
- * read-only safety net. Stage 3.5 drops the JSONB writes entirely because
- * every workflow_runs UPDATE fires a Supabase Realtime broadcast — 127 pure
- * append-noise broadcasts per run reduced to 0.
+ * Specialist writes (appendSpecialistOutput / updateSpecialistContent /
+ * addToolActivity / addSourceUrl / markSpecialistDone) land exclusively in
+ * the normalized tables: workflow_specialist_outputs, workflow_tool_activities,
+ * and workflow_source_urls. The legacy JSONB `workflow_runs.specialist_outputs`
+ * column was retired in Stage 4 (Chunk 3), so these tests verify only that
+ * the normalized rows take the expected shape.
  *
- * These tests pin the new contract:
- *   1. Normalized tables still get the expected rows (behavior preserved).
- *   2. workflow_runs.specialist_outputs stays untouched (the JSONB invariant
- *      that drives the broadcast reduction).
- *
- * File keeps its historical name (dual-write.test.ts) because it's what
- * callers cross-reference; the assertions have been updated in-place.
+ * Historical context (preserved here for cross-reference): the file was
+ * originally named for the Stage 1–3 "dual-write" parity tests that compared
+ * JSONB against normalized. Stage 3.5 dropped the JSONB writes (broadcast
+ * reduction); Stage 4 dropped the column. The filename stayed as-is.
  */
 
 const runId = "run-dual";
@@ -66,18 +62,6 @@ describe("workflow module — Stage 3.5 normalized-only specialist writes", () =
       expect(wso.revision_index).toBe(0);
     });
 
-    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
-      const initial = makeWorkflowRunRow({ id: runId });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
-
-      // The JSONB column stays at its initial empty array — no broadcast
-      // fires for this write (normalized table write only).
-      expect(rows[0].specialist_outputs).toEqual([]);
-    });
-
     it("does not cross-contaminate multiple agents in the same run", async () => {
       const initial = makeWorkflowRunRow({ id: runId });
       const { db, normalized } = createMockWorkflowDb([initial]);
@@ -113,17 +97,6 @@ describe("workflow module — Stage 3.5 normalized-only specialist writes", () =
       expect(normalized.specialistOutputs).toHaveLength(1);
       expect(normalized.specialistOutputs[0].content).toBe("second pass");
     });
-
-    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
-      const initial = makeWorkflowRunRow({ id: runId });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
-      await mod.updateSpecialistContent({ runId, agentId, content: "streaming text" });
-
-      expect(rows[0].specialist_outputs).toEqual([]);
-    });
   });
 
   describe("addToolActivity", () => {
@@ -158,17 +131,6 @@ describe("workflow module — Stage 3.5 normalized-only specialist writes", () =
       await mod.addToolActivity({ runId, agentId, activity: { toolName: "web_search" } });
 
       expect(normalized.toolActivities).toHaveLength(3);
-    });
-
-    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
-      const initial = makeWorkflowRunRow({ id: runId });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
-      await mod.addToolActivity({ runId, agentId, activity: { toolName: "web_search" } });
-
-      expect(rows[0].specialist_outputs).toEqual([]);
     });
   });
 
@@ -206,17 +168,6 @@ describe("workflow module — Stage 3.5 normalized-only specialist writes", () =
 
       expect(normalized.sourceUrls).toHaveLength(2);
     });
-
-    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
-      const initial = makeWorkflowRunRow({ id: runId });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
-      await mod.addSourceUrl({ runId, agentId, source: { url: "https://x.com" } });
-
-      expect(rows[0].specialist_outputs).toEqual([]);
-    });
   });
 
   describe("markSpecialistDone", () => {
@@ -234,23 +185,12 @@ describe("workflow module — Stage 3.5 normalized-only specialist writes", () =
       expect(normalized.specialistOutputs[0].status).toBe("done");
       expect(normalized.specialistOutputs[0].ended_at).not.toBeNull();
     });
-
-    it("does not touch workflow_runs.specialist_outputs JSONB", async () => {
-      const initial = makeWorkflowRunRow({ id: runId });
-      const { db, rows } = createMockWorkflowDb([initial]);
-      const mod = createWorkflowModule(db);
-
-      await mod.appendSpecialistOutput({ runId, output: baseOutput() });
-      await mod.markSpecialistDone({ runId, agentId });
-
-      expect(rows[0].specialist_outputs).toEqual([]);
-    });
   });
 
-  describe("end-to-end: full run populates only normalized tables", () => {
-    it("2-specialist run produces zero writes to workflow_runs.specialist_outputs JSONB", async () => {
+  describe("end-to-end: full run populates the normalized tables", () => {
+    it("2-specialist run lands every write in the normalized tables with correct FK linkage", async () => {
       const initial = makeWorkflowRunRow({ id: runId });
-      const { db, rows, normalized } = createMockWorkflowDb([initial]);
+      const { db, normalized } = createMockWorkflowDb([initial]);
       const mod = createWorkflowModule(db);
 
       // Two specialists, three tool calls between them, three sources, both complete.
@@ -267,9 +207,6 @@ describe("workflow module — Stage 3.5 normalized-only specialist writes", () =
       await mod.addSourceUrl({ runId, agentId: secondAgentId, source: { url: "https://c.com" } });
       await mod.updateSpecialistContent({ runId, agentId: secondAgentId, content: "polished copy" });
       await mod.markSpecialistDone({ runId, agentId: secondAgentId });
-
-      // Invariant: every write above landed in normalized, NONE in JSONB.
-      expect(rows[0].specialist_outputs).toEqual([]);
 
       // Normalized has the full picture.
       expect(normalized.specialistOutputs).toHaveLength(2);

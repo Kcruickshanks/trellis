@@ -84,11 +84,12 @@ export interface SourceUrl {
 }
 
 /**
- * One specialist's output within a workflow run. Stored as an element of
- * `specialist_outputs` jsonb (array). The `type` discriminator is what future
- * sprints will extend for code execution ('code_exec'), web previews
- * ('web_preview'), tool results ('tool_result'), etc. Sprint 2 only writes
- * `type: 'text'`.
+ * One specialist's output within a workflow run. Stored as a row in the
+ * normalized `workflow_specialist_outputs` table (the legacy JSONB
+ * `workflow_runs.specialist_outputs` column was retired in Stage 4). The
+ * `type` discriminator is what future sprints will extend for code execution
+ * ('code_exec'), web previews ('web_preview'), tool results ('tool_result'),
+ * etc. Currently only `type: 'text'` is written.
  */
 export interface SpecialistOutput {
   agentId: string;

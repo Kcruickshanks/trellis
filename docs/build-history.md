@@ -40,6 +40,8 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Option C Chunk 1.5 — DAG dispatch (per-brief dependsOn) + one-brief-per-agentId contract — 2026-04-26](#option-c-chunk-15--dag-dispatch-per-brief-dependson--one-brief-per-agentid-contract--2026-04-26)
 - [Option C Chunk 2 — Sprint M (Memory Upgrade) — 2026-04-27](#option-c-chunk-2--sprint-m-memory-upgrade--2026-04-27)
 - [Option C Chunk 3 — Stage 4 (legacy orchestrator retirement) — 2026-04-27](#option-c-chunk-3--stage-4-legacy-orchestrator-retirement--2026-04-27)
+- [Memory Shared Surface — Per-agent Notebook → /memory page — 2026-04-29](#memory-shared-surface--per-agent-notebook--memory-page--2026-04-29)
+- [Option C Chunk 4 — Stage 3.5 integration tests — 2026-04-30](#option-c-chunk-4--stage-35-integration-tests--2026-04-30)
 
 ---
 
@@ -757,4 +759,57 @@ New `/memory` page (`src/app/memory/page.tsx` + `src/components/memory/SharedMem
 - Persist `memory_applied` events → enable a "Recently used" section atop `/memory` showing the memories that shaped the last N dispatches. Already on Sprint M.5 backlog.
 
 Tests: 842 + 21 skipped (no net delta — added new component infrastructure but did not add new test files in this sprint; existing memory-narrator + sse-processor + memory module suites continue to pass).
+
+## Option C Chunk 4 — Stage 3.5 integration tests — 2026-04-30
+
+Closes Option C. Ships `src/lib/orchestrator/__tests__/workflow-integration.test.ts` (~600 lines) covering all 10 scenarios from `~/.claude/plans/option-c/07-stage-3.5-integration-tests/plan.md`'s post-Stage-4 addendum. The unit suites (`workflow-steps.test.ts`, `wdk-runner.test.ts`, `dispatch-planner.test.ts`, etc.) stay UNCHANGED — they test pure helpers + structural pins; the new file tests the workflow body's COMPOSITION shape end-to-end.
+
+**Architectural pivot in pre-flight.** Master plan §8.2 sketched a `workflow().mockStep("teamLeadDecisionStep", () => ({...}))` API. That API does not exist in the installed `@workflow/vitest@4.0.5` (the package ships only LICENSE.md, no README; the .d.ts is the only documentation). The actual surface:
+- `workflow()` — returns a Vite plugin array that wires up `globalSetup` + `setupFiles`.
+- `buildWorkflowTests()` — for `globalSetup`. Builds REAL workflow + step bundles to `.workflow-vitest/` via esbuild.
+- `setupWorkflowTests()` / `teardownWorkflowTests()` — for `setupFiles`. Registers in-process handlers via `@workflow/world-local`.
+- `waitForSleep(run)` / `waitForHook(run)` — polling helpers (the only "test API").
+- **No step-mock primitive.** Steps run real code.
+
+Empirically tested on a smoke test: minimal `start(orchestratorWorkflow, [input])` + `vi.mock('../../modules')`. Bundle build succeeded (~770ms). `start()` returned a Run handle. Then the workflow's first module call from a step crashed with `Error: Cannot find module 'C:\Users\Kyle\...\src\lib\modules.js' imported from C:\Users\Kyle\...\.workflow-vitest\steps.mjs`.
+
+**Root cause** — `createStepsBundle` is invoked with `externalizeNonSteps: true`. esbuild preserves the externalized import path **as-written**: a step's `import { agentExecution } from "../modules"` (relative to `src/lib/orchestrator/workflow-steps.ts`) becomes the same `../modules` literal in the bundle at `.workflow-vitest/steps.mjs`, which now resolves relative to the new file location → tries `./modules.js`, doesn't exist (Trellis source is TypeScript, no parallel `.js` shadow). The bundle is loaded via `import(/* @vite-ignore */ pathToFileURL(...))` which bypasses vitest's resolver, so `vi.mock('../../modules')` never gets a chance to intercept across the bundle boundary.
+
+This is a production-shape limitation of the framework, not a config issue. Fixes that would unblock Option A — migrating all `../modules` imports to `@/lib/modules` path aliases, standing up a parallel `.js` shadow tree before tests run, configuring `externalizeNonSteps: false` so non-steps inline (then mocks need a different injection path), or waiting for a `mockStep` primitive — are all out of scope for Chunk 4. Documented in `~/.claude/plans/option-c/07-stage-3.5-integration-tests/feedback/agent.md`.
+
+**Pivot to hand-mocked pattern (Option B in the agent.md decision tree).** Extends the existing `workflow-steps.test.ts` / `wdk-runner.test.ts` style:
+- `vi.mock("../../modules", ...)` returns empty stubs to keep `db.ts createDb()` from running at module load.
+- `vi.mock("workflow", ...)` provides `createHook`, `getWritable` (vi.fn), `FatalError` (real Error subclass) for the runtime.
+- `vi.mock("../workflow-steps", async (importOriginal) => { const actual = await importOriginal(); return { ...actual, ...stepMocks }; })` partial-overrides each step function with `vi.fn()` while preserving constants (`MAX_REVISIONS`), types, and pure helpers.
+- Each scenario configures step return values via `mockResolvedValue` / `mockImplementation` (the latter for cases where the workflow body mutates an array argument by reference, requiring snapshot-at-call-time semantics — DAG dispatch + parallel team-step).
+- Workflow body's branching logic + loop structure runs unmodified, so we test what the body chooses, not what the steps do internally.
+
+**Tradeoff vs Option A.** What's lost: real WDK replay-determinism testing (the WDK team's responsibility). What's gained: 10 scenarios actually shippable, fast (12 tests run in ~700ms after a 360ms transform), and the integration tests' value-add — composition shape, branch coverage, error routing, dispatch mode (team-step vs per-brief), wave ordering, brief-vs-completed-output threading — is fully preserved.
+
+**The 10 scenarios.**
+1. **Direct mode** — `decideRoute → { kind: "direct" }`. Asserts: `streamDirectAnswerStep` + `finalizeRunStep("done")` fire; `persistBriefsStep` / `dispatchSpecialistStep` / `dispatchSpecialistTeamStep` / `reviewOutputsStep` / `synthesizeStep` / `handleGapBlockStep` / `handleFailureStep` / `emitKickoffStep` do NOT fire; no `workspace_open` emit from the body.
+2. **Single-agent dispatch** — `decideRoute → { kind: "single_agent", brief, ... }`, executionMode "auto". Asserts: `persistBriefsStep` called with brief + isFirstDispatch=true; `emitKickoffStep` fires; `dispatchSpecialistStep` (single-brief wave) fires once with empty `completedOutputs` and `dispatchSpecialistTeamStep` does NOT; review-then-synthesize boundary at the right place; `finalizeRunStep("done")`. `workspace_open` emit precedes persistBriefs.
+3. **Multi-agent parallel team-step** — `decideRoute → { kind: "team", briefs: [a, b] }`, no `dependsOn`, executionMode "auto". Asserts: `dispatchSpecialistTeamStep` called once with both briefs (one wave, multi-brief, auto); `dispatchSpecialistStep` does NOT fire; review sees both outputs in input-brief order. Uses `mockImplementationOnce` to snapshot the briefs + completedOutputs arguments at call time — the body mutates `completedOutputs` after the team-step returns by pushing the team's outputs.
+4. **Multi-agent DAG dispatch** — briefs `[a, b]` with `b.dependsOn = ["a"]`. `planDispatchWaves` orders into 2 waves (each single-brief). Asserts: `dispatchSpecialistTeamStep` does NOT fire; `dispatchSpecialistStep` fires twice; wave 1 (Alice) sees empty `completedOutputs` at call time; wave 2 (Bob) sees `[outputA]` threaded forward. `mockImplementation` snapshots required for the same reason as scenario 3.
+5. **Interactive checkpoint resume** — executionMode "interactive". Two sub-tests: (a) hook yields `{ action: "continue" }` → `resolveCheckpointStep("continue")` + `hook.dispose()`; (b) hook yields `{ action: "revise", feedback }` then `{ action: "continue" }` → `rerunSpecialistStep` fires once with `source="user"` + `revisionNumber=1`, checkpoint bar re-emits, synthesis sees the revised output. Custom `makeMockHook` builds an AsyncIterable + dispose mock around a decisions array.
+6. **Revision flow (team-lead-initiated)** — `reviewOutputsStep → { verdict: "revise", target, feedback }`. Asserts: `rerunSpecialistStep` fires once with `source="team_lead"` + `revisionNumber=1`; `synthesizeStep` sees the revised output; review only ran once (workflow body doesn't loop on team-lead revise — caps the rerun at 1 per specialist).
+7. **Gap-block flow** — `decideRoute → { kind: "gap", missingRole: "engineer" }`. Asserts: `handleGapBlockStep` fires with the missingRole + effectiveMessage; emit "done" SSE; `finalizeRunStep` does NOT fire; no dispatch / review / synthesize; result is `{ status: "awaiting_gap" }`.
+8. **Retry-from-step** — `loadRunContext` returns `priorRunOutputs` containing Alice's prior output (from a failed prior run); team plan is `[a, b]`. Asserts: only Bob is re-dispatched (single-brief wave through `dispatchSpecialistStep`, not team-step); Alice's prior output is reused via the `priorRunOutputs.find` skip; review sees BOTH outputs (Alice from priorRunOutputs, Bob fresh).
+9. **Failure flow** — Two sub-tests: (a) `dispatchSpecialistStep` rejects with `Error("Anthropic 529 overloaded")` → `handleFailureStep` fires with the sanitized reason + `currentPhase` matching `/dispatchSpecialist/`, briefs threaded for failure-blurb; review/synthesize/finalize do NOT fire; result `status: "failed"`. (b) `dispatchSpecialistStep` rejects with `Error` named `APIUserAbortError` → `finalizeRunStep("cancelled")` short-circuits via `isUserCancelError`; `handleFailureStep` does NOT fire; result `{ status: "failed", reason: "cancelled" }`.
+10. **Sprint M memory side-effect boundary** — `dispatchSpecialistTeamStep` returns 2 outputs, review approves. Asserts via `mock.invocationCallOrder`: dispatch < review < synthesize. Reviews receives both outputs + both briefs (the dynamic agentId enum source for `submit_review`'s schema). `workspace_open` emit fires before `persistBriefsStep`. Note: the actual `memoryModule.saveMemory` calls + `propose_pcp_update` SSE event emission happen INSIDE `reviewOutputsStep` — which is mocked here. Validating those internals lives in `reviewOutputsStep`'s own unit tests + production usage; mocking modules deeply through a step we're already mocking would create fragile assertions.
+
+**Test architecture.** Single file `workflow-integration.test.ts`. Shared scaffolding at top: `makeAgent`, `makeTeamLead`, `makeTeam`, `makeInput`, `makeContext`, `makeBrief`, `makeDispatchResult`, `configureBaselineMocks`, `emittedEventTypes`, `makeMockHook`. `beforeEach(() => { vi.clearAllMocks(); configureBaselineMocks(); })`. Each scenario is its own `describe` block with 1-2 `it` cases (~30-50 lines each). Total file ~610 lines. Per-scenario runtime ~1-2ms.
+
+**Test delta**: 842 → 854 + 21 skipped (+12 net — 10 scenarios, with Scenarios 5 and 9 each contributing 2 tests). All passing in 696-740ms locally. tsc clean at branch tip.
+
+**No CLAUDE.md invariant additions.** The integration suite VALIDATES existing invariants (steps write DB state LAST, single-writer-in-team-step, FatalError-ends-the-run, user-cancel-isn't-a-failure, hook-token format, replay-after-retry-from-step skips priorRunOutputs); it doesn't add new rules. File-structure ref gets one new line for the test file. Recent Changes rolls Chunk 1.5 out (its prose was already in this file's index since 2026-04-26).
+
+**What's deferred for a future agent:**
+- `@workflow/vitest`-based replay-determinism tests if/when the framework's bundler config catches up to TypeScript-source projects without `.js` shadows. Today's hand-mocked tests cover composition; replay-determinism is a framework-runtime guarantee Trellis depends on but doesn't itself test.
+- Backfill conversation-derived `agent_id` for the 298 NULL-attributed production memories (carryover from Memory Shared Surface — would make the `/memory` per-agent filter genuinely useful instead of mostly cosmetic).
+- Consolidation tier diagnostic (carryover — 0 consolidated rows in production despite 254 confirmed raw memories).
+- Cosmetic dead-code cleanup carryover from Stage 4: `WorkflowRunRow.specialist_outputs` field + `rowToRun`'s `?? []` fallback in `src/lib/workflow/index.ts`. 5-minute single-PR cleanup.
+- `dual-write.test.ts`'s `expect(rows[0].specialist_outputs).toEqual([])` assertions all pass trivially (production code stopped writing to that field at Stage 3.5; column gone post-Stage-4); the file's premise is moot.
+
+**Option C is closed.** Bootstrap folder for any post-Option-C reading: `~/.claude/plans/option-c/07-stage-3.5-integration-tests/`. Next sprint sequence per `docs/roadmap-post-phase11.md`: Sprint M.5 (cost governance) → Sprint 3 (projects) → 4 (tools) → 5 (runtime) → 6 (Drive) → 7 (write + integrations) → V (verification) → BM-Core → BM-Graph.
 

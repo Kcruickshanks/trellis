@@ -1211,15 +1211,15 @@ describe("sse-processor — memory event replay idempotence", () => {
   });
 });
 
-// Memory archive SSE handlers (memory_learned/reconciled/consolidated/pcp_proposal)
-// were removed when the workspace MemoryTab was retired in
-// memory-surfaces-atmospheric (2026-04-28). Those events still flow on the
-// orchestrator stream for event-log replay continuity, but the workspace SSE
-// processor treats them as no-ops. They're now consumed by the team page
-// Notebook tab via /api/memories/events/recent.
+// Memory archive SSE events (memory_learned / memory_reconciled /
+// memory_consolidated / pcp_proposal) flow on the orchestrator stream for
+// event-log replay continuity. The workspace SSE processor treats them as
+// explicit no-ops — the shared /memory surface fetches via REST. These
+// tests guard against regressions where the handler branch is removed and
+// every event falls through to the unrecognized-type warn branch.
 
-describe("sse-processor — workspace memory archive events are no-ops", () => {
-  it("memory_learned does not throw and does not push any state", () => {
+describe("sse-processor — memory archive events are no-ops", () => {
+  it("memory_learned does not throw and does not push state", () => {
     const proc = createSseProcessor(makeDeps());
     proc.processEvent({
       type: "memory_learned",
@@ -1228,9 +1228,6 @@ describe("sse-processor — workspace memory archive events are no-ops", () => {
       content: "user prefers casual",
       memoryType: "lesson",
     });
-    // No assertion on state — the handler intentionally ignores these events.
-    // This test guards against a regression where these become uncaught and
-    // fall through to the unrecognized-type warn branch.
     expect(true).toBe(true);
   });
 

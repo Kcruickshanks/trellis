@@ -31,6 +31,7 @@ export function Sidebar() {
         </button>
         <div className="flex flex-col items-center gap-1 mt-1">
           <CollapsedIcon emoji="💬" label="Chats" href="/chat" active />
+          <CollapsedIcon emoji="🌿" label="Memory" href="/memory" />
           <CollapsedIcon emoji="👥" label="Team" href="/team" />
           <CollapsedIcon emoji="➕" label="Add teammate" href="/interview?type=specialist" />
         </div>
@@ -78,6 +79,9 @@ export function Sidebar() {
           >
             <ConversationList />
           </SidebarSection>
+
+          {/* Memory — flat link, no accordion (no sub-list to expand). */}
+          <MemoryLink />
 
           {/* Team Section */}
           <SidebarSection
@@ -150,6 +154,21 @@ function SidebarSection({
       <div style={{ display: open ? "block" : "none" }}>
         {children}
       </div>
+    </div>
+  );
+}
+
+function MemoryLink() {
+  return (
+    <div className="px-3 pt-2 pb-1">
+      <a
+        href="/memory"
+        className="flex items-center gap-2 rounded px-2 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-text-secondary hover:bg-bg-surface hover:text-text-primary transition-colors"
+        style={{ transitionDuration: "var(--duration-micro)" }}
+      >
+        <span aria-hidden="true" style={{ fontSize: "11px" }}>🌿</span>
+        Memory
+      </a>
     </div>
   );
 }

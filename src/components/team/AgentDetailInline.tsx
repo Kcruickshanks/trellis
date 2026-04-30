@@ -3,23 +3,18 @@
 import { useState } from "react";
 import { ARCHETYPES } from "@/lib/agent-management/archetypes";
 import type { AgentTemplate } from "@/lib/shared-types/team";
-import { MemoryNotebook } from "./MemoryNotebook";
 
 /**
- * memory-surfaces-atmospheric: the inline right pane on the /team page.
+ * Inline right pane on the /team page split layout.
  *
- * Replaces the slide-in AgentDetailPanel for read mode. Always visible
- * when an agent is selected on the team page's split layout. Two tabs:
+ * Shows the selected agent's read-only Profile (Domain, Personality, How
+ * They Work, Trigger Phrases, Work Process, Gotchas, Example Requests,
+ * Created Via, System Prompt). Memory has moved to its own /memory page —
+ * the previously-paired Notebook tab is retired since memory is team-wide,
+ * not per-agent.
  *
- *   - Notebook (default): MemoryNotebook with Recently learned + What
- *     [Agent] Knows About You sections.
- *   - Profile: existing read-only sections (Domain, Personality, How
- *     They Work, Trigger Phrases, Work Process, Gotchas, Example
- *     Requests, Created Via, System Prompt).
- *
- * Edit button calls back to the parent which opens AgentDetailPanel
- * in editor mode (initialEditing={true}). Inline edit will replace the
- * modal in a follow-up.
+ * Edit button calls back to the parent which opens AgentDetailPanel in
+ * editor mode (initialEditing={true}).
  */
 export function AgentDetailInline({
   agent,
@@ -28,7 +23,6 @@ export function AgentDetailInline({
   agent: AgentTemplate;
   onEdit: () => void;
 }) {
-  const [tab, setTab] = useState<"notebook" | "profile">("notebook");
   const [promptExpanded, setPromptExpanded] = useState(false);
 
   const archetype = agent.archetype ? ARCHETYPES[agent.archetype] : null;
@@ -71,42 +65,15 @@ export function AgentDetailInline({
         </div>
       </div>
 
-      {/* Tabs */}
-      <div
-        className="flex gap-0 border-b px-5"
-        style={{
-          backgroundColor: "var(--color-bg-elevated)",
-          borderColor: "var(--color-border-subtle)",
-        }}
-      >
-        <TabButton
-          label="Notebook"
-          active={tab === "notebook"}
-          color={color}
-          onClick={() => setTab("notebook")}
-          showLeaf
-        />
-        <TabButton
-          label="Profile"
-          active={tab === "profile"}
-          color={color}
-          onClick={() => setTab("profile")}
-        />
-      </div>
-
-      {/* Tab content */}
+      {/* Profile content */}
       <div className="flex-1 overflow-y-auto px-5 py-5">
-        {tab === "notebook" ? (
-          <MemoryNotebook agent={agent} archetypeColor={color} />
-        ) : (
-          <ProfileReadOnly
-            agent={agent}
-            color={color}
-            promptExpanded={promptExpanded}
-            onTogglePrompt={() => setPromptExpanded((v) => !v)}
-            isDefault={isDefault}
-          />
-        )}
+        <ProfileReadOnly
+          agent={agent}
+          color={color}
+          promptExpanded={promptExpanded}
+          onTogglePrompt={() => setPromptExpanded((v) => !v)}
+          isDefault={isDefault}
+        />
       </div>
 
       {/* Footer */}
@@ -127,53 +94,6 @@ export function AgentDetailInline({
         </button>
       </div>
     </div>
-  );
-}
-
-function TabButton({
-  label,
-  active,
-  color,
-  onClick,
-  showLeaf,
-}: {
-  label: string;
-  active: boolean;
-  color: string;
-  onClick: () => void;
-  showLeaf?: boolean;
-}) {
-  return (
-    <button
-      onClick={onClick}
-      className="relative flex items-center gap-1.5 px-3 py-2.5 text-[12px] transition-colors"
-      style={{
-        color: active ? color : "var(--color-text-secondary)",
-        fontWeight: active ? 600 : 500,
-        borderBottom: `2px solid ${active ? color : "transparent"}`,
-        transitionDuration: "var(--duration-micro)",
-      }}
-    >
-      {showLeaf && (
-        <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
-          <path
-            d="M2 10c0-4 4-8 8-8 0 4-4 8-8 8z"
-            stroke="currentColor"
-            strokeWidth="0.85"
-            strokeLinejoin="round"
-            fill="rgba(163,177,138,0.45)"
-          />
-          <path
-            d="M2.4 9.6 L6 6"
-            stroke="currentColor"
-            strokeWidth="0.85"
-            strokeLinecap="round"
-            fill="none"
-          />
-        </svg>
-      )}
-      {label}
-    </button>
   );
 }
 

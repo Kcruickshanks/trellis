@@ -306,10 +306,10 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
         json.type === "memory_consolidated" ||
         json.type === "pcp_proposal"
       ) {
-        // Memory archive events are no longer surfaced in the workspace
-        // panel — they're consumed by the team page Notebook tab via
-        // /api/memories/events/recent. Server still emits these for
-        // event-log replay continuity; the workspace handler is a no-op.
+        // Memory archive events still flow on the orchestrator stream for
+        // event-log replay continuity. The workspace doesn't render them.
+        // The shared /memory surface fetches via REST and may subscribe to
+        // these events for live updates in a future version.
       } else if (json.type === "tool_activity") {
         const toolName = json.toolName as string;
         const TOOL_DISPLAY: Record<string, { icon: string; label: string }> = {

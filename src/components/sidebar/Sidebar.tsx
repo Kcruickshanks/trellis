@@ -35,6 +35,7 @@ export function Sidebar() {
           <CollapsedIcon emoji="➕" label="Add teammate" href="/interview?type=specialist" />
         </div>
         <div className="flex-1" />
+        <CollapsedIcon emoji="🌿" label="Memory" href="/memory" />
         <CollapsedIcon emoji="&#9881;" label="Settings" href="/settings" />
         <div className="mt-1" />
         <UserArea collapsed />
@@ -90,6 +91,11 @@ export function Sidebar() {
             <TeamList />
           </SidebarSection>
         </div>
+
+        {/* Memory — fixed flat link just above the user area, separated by
+            UserArea's top border. Lives outside the scroll region so it
+            stays anchored alongside the auth/settings affordances. */}
+        <MemoryLink />
 
         {/* User Area */}
         <UserArea />
@@ -150,6 +156,21 @@ function SidebarSection({
       <div style={{ display: open ? "block" : "none" }}>
         {children}
       </div>
+    </div>
+  );
+}
+
+function MemoryLink() {
+  return (
+    <div className="px-3 pb-2 pt-2">
+      <a
+        href="/memory"
+        className="flex items-center gap-2 rounded px-2 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-text-secondary hover:bg-bg-surface hover:text-text-primary transition-colors"
+        style={{ transitionDuration: "var(--duration-micro)" }}
+      >
+        <span aria-hidden="true" style={{ fontSize: "11px" }}>🌿</span>
+        Memory
+      </a>
     </div>
   );
 }

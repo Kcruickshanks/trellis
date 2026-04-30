@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { ARCHETYPES } from "@/lib/agent-management/archetypes";
 import { usePanelStore, type TaskBriefInfo, type TaskStatus } from "@/stores/panel-store";
 import { TaskPanelSkeleton } from "./TaskPanelSkeleton";
+import { MemoryAppliedLine } from "./memory/MemoryAppliedLine";
 
 /* ── Status badge ─────────────────────────────────────────────────── */
 
@@ -90,12 +91,14 @@ function TaskBriefCard({
   index,
   hasSpecialistTab,
   revisionInfo,
+  runId,
 }: {
   brief: TaskBriefInfo;
   status: TaskStatus;
   index: number;
   hasSpecialistTab: boolean;
   revisionInfo?: { feedback: string; source: "team_lead" | "user"; revisionNumber: number };
+  runId: string | null;
 }) {
   const archetype = brief.archetype ? ARCHETYPES[brief.archetype] : null;
   const color = archetype?.color ?? "var(--color-accent-soft)";
@@ -107,6 +110,12 @@ function TaskBriefCard({
 
   const handleClick = () => {
     if (!isClickable) return;
+    const store = usePanelStore.getState();
+    store.setActiveSpecialistTab(brief.agentId);
+    store.setPanelTab("specialist");
+  };
+
+  const handleViewMore = () => {
     const store = usePanelStore.getState();
     store.setActiveSpecialistTab(brief.agentId);
     store.setPanelTab("specialist");
@@ -199,6 +208,18 @@ function TaskBriefCard({
             <p className="text-text-secondary leading-relaxed line-clamp-3">
               {revisionInfo.feedback}
             </p>
+          </div>
+        )}
+
+        {/* memory-surfaces-atmospheric: italic line — only renders when
+            memory_applied event landed for this dispatch */}
+        {runId && (
+          <div className="ml-[26px]">
+            <MemoryAppliedLine
+              runId={runId}
+              agentId={brief.agentId}
+              onMore={isClickable ? handleViewMore : undefined}
+            />
           </div>
         )}
       </div>
@@ -295,6 +316,7 @@ export function TaskPanel({ briefs, taskStatuses }: TaskPanelProps) {
               index={i}
               hasSpecialistTab={specialistIds.has(brief.agentId)}
               revisionInfo={activeRunId ? revisionInfo[activeRunId]?.[brief.agentId] : undefined}
+              runId={activeRunId}
             />
           ))}
         </AnimatePresence>

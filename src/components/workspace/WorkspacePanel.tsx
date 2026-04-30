@@ -9,7 +9,6 @@ import { TabBar } from "./TabBar";
 import { SpecialistTabContent } from "./SpecialistTabContent";
 import { RunHistoryStrip } from "./RunHistoryStrip";
 import { CheckpointBar } from "./CheckpointBar";
-import { MemoryTab } from "./memory/MemoryTab";
 
 export function WorkspacePanel() {
   const panelOpen = usePanelStore((s) => s.panelOpen);
@@ -119,8 +118,6 @@ export function WorkspacePanel() {
         >
           {panelTab === "specialist" ? (
             <SpecialistTabContent />
-          ) : panelTab === "memory" ? (
-            <MemoryTab />
           ) : (
             <TaskPanel briefs={briefs} taskStatuses={taskStatuses} />
           )}

@@ -2,7 +2,7 @@
 
 Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints in its "Recent Changes" section; older entries live here.
 
-**Current: Option C Chunks 1 + 1.5 + 3 (Stage 4 — Legacy Orchestrator Retirement) live in CLAUDE.md "Recent Changes". Everything below is archive — Phases 1-11, Sprints 1-2, WDK Stages 1-3.5a, Workflow audit, Fix-sprint Chunks 01-06, VPR + gap-card fix, Option C Chunks 0 / 0.6 / 0.5 / 2 (Sprint M — rolled out post-Stage-4).**
+**All shipped phases and sprints are archived here (Phases 1-11, Sprints 1-2, WDK Stages 1-3.5a, Workflow audit, Fix-sprint Chunks 01-06, VPR + gap-card fix, Option C Chunks 0 / 0.6 / 0.5 / 1 / 1.5 / 2 (Sprint M) / 3 (Stage 4)). CLAUDE.md "Recent Changes" carries one-paragraph summaries with anchor links into this file.**
 
 ## Index
 
@@ -36,6 +36,10 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Option C Chunk 0 — Voice-block-for-specialists tactical patch — 2026-04-25](#option-c-chunk-0--voice-block-for-specialists-tactical-patch--2026-04-25)
 - [Option C Chunk 0.6 — Team-lead silent-substitution rule + global Temporal/Project Context — 2026-04-25](#option-c-chunk-06--team-lead-silent-substitution-rule--global-temporalproject-context--2026-04-25)
 - [Option C Chunk 0.5 — Prompt-cache split (static prefix + variable suffix) — 2026-04-25](#option-c-chunk-05--prompt-cache-split-static-prefix--variable-suffix--2026-04-25)
+- [Option C Chunk 1 — Stage 3.5-parallel (auto-mode parallel dispatch) + workspace_open ordering fix — 2026-04-26](#option-c-chunk-1--stage-35-parallel-auto-mode-parallel-dispatch--workspace_open-ordering-fix--2026-04-26)
+- [Option C Chunk 1.5 — DAG dispatch (per-brief dependsOn) + one-brief-per-agentId contract — 2026-04-26](#option-c-chunk-15--dag-dispatch-per-brief-dependson--one-brief-per-agentid-contract--2026-04-26)
+- [Option C Chunk 2 — Sprint M (Memory Upgrade) — 2026-04-27](#option-c-chunk-2--sprint-m-memory-upgrade--2026-04-27)
+- [Option C Chunk 3 — Stage 4 (legacy orchestrator retirement) — 2026-04-27](#option-c-chunk-3--stage-4-legacy-orchestrator-retirement--2026-04-27)
 
 ---
 
@@ -582,6 +586,66 @@ Pre-fix: every dispatch's full system prompt went to Anthropic as a single block
 
 Tests: 665 → **688 + 21 skipped** (+23 across `prompt-assembler.test.ts` (19 pins for staticPrefix/variableSuffix membership + cross-user byte-stability + same-user byte-stability + voice-block routing + budget guard) + `fallback.test.ts` (4 pins for system content array shape + cache_control placement)). Typecheck clean.
 
+## Option C Chunk 1 — Stage 3.5-parallel (auto-mode parallel dispatch) + workspace_open ordering fix — 2026-04-26
+
+Two pieces shipped on PR #20 (squash commit `9e2aa75`).
+
+**(a) Parallel auto-mode multi-agent dispatch via `dispatchSpecialistTeamStep` (commit `f6338f9`, +799 / −23 across 5 files).**
+
+- **`src/lib/orchestrator/workflow-steps.ts`** — new `"use step"` function `dispatchSpecialistTeamStep(input, briefs, context)` that owns the team-step's single `getWritable()` writer via `withStepWriter`. **Phase 1**: pre-stream events (task_status running + status + agent_start + appendSpecialistOutput + setTaskStatus running) for every specialist serialized through the single writer. **Phase 2**: `Promise.all` of internal async work — each specialist's `streamAgent` runs concurrently with events buffered into a per-agent local `events: OrchestratorEvent[]` array via a `localEmit` closure. Per-specialist `createToolLifecycleTracker` instances point their `emit` callback at `localEmit`, NEVER at `emitToStream` — that's the regression-guard contract that closes the writer-contention class structurally. **Phase 3**: drain buffers in input-brief order through the single writer (text/source_url/tool_activity for agent[0] → agent_done + task_status done → addSourceUrl + updateSpecialistContent + markSpecialistDone + addMessage → next agent).
+- **New pure helper `shouldUseParallelDispatch({executionMode, briefs, team})`** — gates parallel iff `executionMode === "auto"` AND `briefs.length > 1` AND no Researcher → Writer/Communicator pipeline (writer needs researcher's output as input). Mirrors legacy parallel/sequential gating at `index.ts:1659-1661`.
+- **`src/lib/orchestrator/workflow.ts`** — workflow body branches on `useParallel`. When parallel: `await dispatchSpecialistTeamStep(input, briefsToDispatch, context)`, append all results to `completedOutputs`. When sequential: existing for-loop over `dispatchSpecialistStep` + interactive-mode checkpoint suspension preserved unchanged. Retry-from-step continuity preserved (`priorRunOutputs` filtering happens BEFORE the gating decision so the team-step never sees already-done briefs).
+- **CLAUDE.md WDK Orchestrator**: 1 ⭐ invariant added covering the routing rule + the writer-contention regression class + the `localEmit` per-specialist contract.
+
+**(b) Bundled fix: workspace_open SSE ordering bug (commit `37aa363`, pre-existing from `8d1da46` 2026-04-21).**
+
+`persistBriefsStep` emits the `decomposition` SSE event (`workflow-steps.ts:862-869`). Pre-fix, `workflow.ts` emitted `workspace_open` AFTER `persistBriefsStep` returned, so the wire order was reversed:
+
+```
+decomposition  → client clears skeletonMode, populates cards
+workspace_open → client sets skeletonMode=true, hides cards behind skeleton
+```
+
+Result: cards visible briefly after decomposition, then immediately re-hidden under "your team is planning this…" until the POST stream ended at the first checkpoint and ChatPanel.tsx:1033's last-resort `closeSkeletonGracefully()` fired. Reconnect streams (post-Continue clicks) had no `workspace_open` event so subsequent specialists' runs didn't blank — but the first specialist always did. Surfaced 2026-04-26 by Kyle's preview-test of PR #20. Fix moves the emit one block earlier (matches legacy `index.ts:797/810` ordering: `workspace_open` BEFORE the dispatch generator runs decomposition). Source-content test pin asserts position-of-emit < position-of-persistBriefsStep-call in the workflow.ts source — same pattern as Chunk 1's structural pins.
+
+**What this unlocks + what's deferred:**
+- **Unlocks**: True parallel dispatch in auto mode for non-pipeline teams. A 3-agent run that took ~45-60s sequentially now finishes in ~15-25s (bounded by the slowest specialist's stream time, not the sum of all three). Cards-blanking UX bug closed structurally.
+- **Deferred to Chunk 1.5 (next)**: per-brief `dependsOn` replaces the team-archetype heuristic. Kyle's preview-test surfaced that the heuristic over-fires — a Researcher + Writer + Analyst team running on three INDEPENDENT topics (alpacas / Energizer batteries / Q3 numbers) was forced sequential because of team composition, not actual brief dependency. Plan at `~/.claude/plans/well-by-default-would-ancient-backus.md`. Folder: `~/.claude/plans/option-c/04.5-dag-dispatch/`.
+- **Deferred to Chunk 4**: full `@workflow/vitest` integration test suite — unit-level pins are sufficient for ship.
+
+Tests: 688 → **703 + 21 skipped** (+15 across `shouldUseParallelDispatch` gating (11 pure pins) + team-step source-content pins (3 — withStepWriter / localEmit / systemBlocks) + workspace_open ordering pin (1)). Typecheck clean.
+
+## Option C Chunk 1.5 — DAG dispatch (per-brief dependsOn) + one-brief-per-agentId contract — 2026-04-26
+
+Squash-merged as `9e5c31e` on main via PR #22. Ships in two pieces — DAG dispatch (a) and a follow-up bug-class fix (b) surfaced during preview verification of (a).
+
+**(a) Per-brief dependency-driven wave dispatch (commit `71132fc`, +742 / −290 across 10 files).**
+
+- **`src/lib/orchestrator/dispatch-planner.ts`** (NEW) — pure function `planDispatchWaves(briefs)` exporting `DispatchPlan { waves, cycle, droppedDependencies }`. Kahn's algorithm: repeatedly batch all zero-in-degree briefs as the next wave, remove their edges, repeat. Stable input order within waves (replay-safe). Cycle → fall back to per-brief sequential, `cycle: true`. Stale `dependsOn` (referencing agentIds NOT in this dispatch) drops at plan time and surfaces in `droppedDependencies`.
+- **`src/lib/orchestrator/types.ts`** — `TaskBrief` gains `dependsOn?: string[]` (agentIds within the same dispatch).
+- **`src/lib/orchestrator/prompt-assembler.ts`** — `team_lead_decision` tool's brief schema accepts `dependsOn`; `parseTeamLeadDecision` filters non-strings + drops self-references. New "DEPENDENCIES (briefs[i].dependsOn)" section in `assembleTeamLeadDecision` prompt body teaches Haiku when to set it (real data dependency) vs. omit it (independent topics, parallel-by-default).
+- **`src/lib/orchestrator/workflow-steps.ts`** — `dispatchSpecialistTeamStep` signature gains `priorOutputs: SpecialistDispatchResult[]`; threaded into every per-specialist `assembleAgentHandoff` call as `priorAgentOutputs` (replacing the prior literal `[]` — Chunk 1's single-wave assumption was wrong with waves). `shouldUseParallelDispatch` deleted entirely.
+- **`src/lib/orchestrator/workflow.ts`** — wave loop replaces the boolean `useParallel` branch. For each wave: `useTeamStep = (executionMode === "auto" && wave.length > 1)`. Multi-brief waves go through the team-step (single writer + localEmit buffering); single-brief waves and interactive mode go through `dispatchSpecialistStep` with per-brief checkpoints (UX unchanged from pre-1.5 — interactive mode still pauses between every brief in topological order).
+
+**(b) One-brief-per-agentId contract — three-layer enforcement (commit `338c7af`, +228 / −15 across 7 files).**
+
+Bug surfaced during preview verification of (a). Kyle's prompt *"Have Maya research alpacas and Maya research llamas in parallel, then have Alex write a comparison post"* triggered Haiku to produce two briefs both with `agentId=maya`. Three structural failures combined: workflow tables UNIQUE on `(run, agent, revision)` upserted onto each other; workspace UI keys tabs on `agentId` (collapsed into one tab); `planDispatchWaves` tracked `placed` by agentId via `Set` — duplicates collapsed, the termination invariant `placed.size < briefs.length` broke, Kahn's algorithm fell into the cycle fallback → per-brief sequential. SSE showed the full agent lifecycle for Maya twice serially; llama research overwrote alpaca research in the same tab.
+
+- **Layer 1 (prompt)** — new "When the user names a specialist by name" section in `assembleTeamLeadDecision` (match by ARCHETYPE, not user-spoken name; never set `missingRole` for a name mismatch). New "One brief per agentId (uniqueness)" section instructing Haiku to combine multi-task asks for the same specialist into one brief. Tightened `### missingRole` — archetype-PRESENCE only; two false positives explicitly ruled out (name-mismatch and headcount-shortfall). Tool schema `agentId` description: "Must appear at most once across briefs[]."
+- **Layer 2 (parser)** — `parseTeamLeadDecision` dedupes duplicate agentIds with `[team_lead_decision] Dropping duplicate-agentId brief` warn-log. Drops subsequent, keeps first; the slip is visible in operator output.
+- **Layer 3 (planner)** — `planDispatchWaves` tracks `placed` via per-brief boolean array indexed by position (not agentId Set). Defense in depth: even if duplicates somehow reach the planner, Kahn's algorithm stays correct. **Don't reintroduce agentId-Set placement tracking** — it silently breaks the termination invariant.
+
+**CLAUDE.md invariants added:** WDK Orchestrator section's Chunk 1 ⭐ invariant rewritten to the wave model (preserving the team-step structural contract verbatim). 2 new ⭐ Routing invariants for the one-brief-per-agentId three-layer enforcement and the missingRole archetype-presence-only semantics. `docs/design-decisions.md` `[workflow]` ⭐ for Chunk 1.5; `[routing]` ⭐ for the bug-class follow-up.
+
+**Sprint X filed.** TRUE parallel-same-agent (e.g., 2 research streams from one Researcher with their own tabs and DB rows) requires making `briefId` the addressable unit instead of `agentId` — separate ~2-3-day sprint. Filed as a *conditional* Sprint X in `docs/roadmap-post-phase11.md` between BM-Graph and React Flow sections. Greenlight signal: ≥3 distinct preview users explicitly request parallel-same-agent OR the parser dedupe warn-log fires often. Until then, the simpler "one brief per agent" contract is the answer; "I want true parallelism" → "add another Researcher to your team."
+
+**What this unlocks + what's deferred:**
+- **Unlocks**: True DAG dispatches in auto mode. Kyle's "Maya research X, Riley research Y, then Casey compare" pattern works correctly with two researchers running in parallel and the writer waiting on both. Independent parallel dispatches (3 specialists on unrelated topics) work without the team-archetype heuristic over-firing. Structurally closes the user-named-imaginary-specialist gap-card class (Haiku no longer claims missingRole=researcher when team has Maya the Researcher but user named "Riley").
+- **Deferred to Sprint X (filed)**: TRUE parallel-same-agent capability with `briefId` as addressable unit. Conditional on greenlight signal.
+- **Deferred to Chunk 4**: full `@workflow/vitest` integration test suite — unit-level pins are sufficient for ship.
+
+Tests: 703 → **724 + 21 skipped** (+21 net across both pieces: −11 retired `shouldUseParallelDispatch` pins, +18 `planDispatchWaves` pins, +6 parser pins (dependsOn + dedupe), +3 prompt-content pins for new sections + 2 schema pins, +3 prompt-content pins for Chunk 1.5 follow-up). Typecheck clean.
+
 ## Option C Chunk 2 — Sprint M (Memory Upgrade) — 2026-04-27
 
 Squash-merged via PR #24. 6 sub-pieces, 6 commits on `sprint/memory-m`, 7 migrations, +158 tests (724 → 882 + 21 skipped). Closes the "Casey writes too AI" failure trace from §6.11 of the master plan at all three architectural layers.
@@ -607,4 +671,90 @@ Squash-merged via PR #24. 6 sub-pieces, 6 commits on `sprint/memory-m`, 7 migrat
 **Net delta: 724 → 882 tests (+158)** — Piece 1 +33, Piece 2 +40, Piece 3 +13, Piece 4 +44, Piece 5 +19, Piece 6 +9. Typecheck clean at every per-piece commit and at the branch tip.
 
 **What's deferred to follow-ups** (full list in `~/.claude/plans/option-c/05-sprint-m/close-handoff.md`): `memory_reconciled` + `memory_applied` SSE emission (wire-stable; small follow-ups); DELETE authorization flip (Sprint M.5 reviews audit-table evidence first); Memory tab provenance click-through; Piece 7 (interview-prompt rewrite + editable agent voice UI) — *conditional* on whether Sprint M's per-agent consolidation alone fixes the AI-ish-ness regression in preview; full `@workflow/vitest` integration tests (Chunk 4).
+
+## Option C Chunk 3 — Stage 4 (legacy orchestrator retirement) — 2026-04-27
+
+Six commits on `chunk-3/stage-4-retirement`. The WDK orchestrator (`workflow.ts` + `workflow-steps.ts`) becomes the only orchestration code path; the legacy async-generator (`orchestrator/index.ts` + `feature-flags.ts`) is deleted; the JSONB `workflow_runs.specialist_outputs` column is dropped. **No behavior shift** — every real run since PR #28 already routed through WDK; this chunk is about removing the dead safety net.
+
+**Per-step commits:**
+
+**(Step 2 — feature flag drop, commit `163c0d0`).** `api/chat/route.ts` and `api/chat/retry/route.ts` lose the `if (isWdkOrchestratorEnabledForUser(user.id))` branch — the WDK call is now the unconditional path. The legacy fallback in `route.ts` (the `ReadableStream` building events from `orchestrator.handleMessage(...)`) is gone; the retry route's 403-when-flag-off guard is gone. `src/lib/feature-flags.ts` deleted entirely. Stale "USE_WDK_ORCHESTRATOR / Stage 3" framing removed from doc-comments around `maxDuration` + the `retryOfRunId` Zod schema.
+
+**(Step 3 — legacy generator + tests deleted, commit `a91b8ce`).** `src/lib/orchestrator/index.ts` (2141 lines: `handleMessage` / `handleDirect` / `handleSingleAgent` / `handleTeam` / `reviewAndSynthesize` / `wfSafe` / `awaitCheckpoint` / `createOrchestrator`) deleted. `__tests__/orchestrator.test.ts` + `__tests__/checkpoint.test.ts` + `__tests__/helpers.ts` deleted (only the deleted tests imported helpers; `workflow-steps.test.ts` and `wdk-runner.test.ts` mock `../../modules` directly). `src/lib/modules.ts` lost the `createOrchestratorForTeam` factory + the `createOrchestrator` / `buildDirectAnswerPrompt` / `TeamTemplate` / `ConversationModule` imports it pulled in (`buildDirectAnswerPrompt` itself stays — `workflow-steps.ts` calls it).
+
+**(Step 4 — stale citation sweep, commit `32a396a`).** Five `// src/lib/orchestrator/index.ts:NNN` line-number citations in surviving files (`conversation/index.ts`, `orchestrator/workflow.ts`, `orchestrator/workflow-steps.ts` × 2, `orchestrator/wdk-runner.ts`) point at a now-deleted file. Pruned to keep the WHY without the dead link. The `awaitCheckpoint[N]` phase-identifier strings in `workflow.ts` / `workflow-steps.ts` (used by `failure_reason` + tests) are preserved — they're a live WDK phase label, not a reference to the deleted function.
+
+**(Step 5 — hydrateRun JSONB fallback dropped, commit `0810081`).** `workflow/index.ts:hydrateRun` no longer merges the JSONB column with normalized rows; it reads exclusively from `workflow_specialist_outputs / workflow_tool_activities / workflow_source_urls` via `getSpecialistOutputsForRun(row.id)`. The `[workflow.readFallback]` warn-log site is gone. Three `workflow.test.ts` cases that exclusively exercised the JSONB fallback (`falls back to JSONB and warns`, `WF-F2 per-agent merge`, `partial dual-write drift`) deleted; the surrounding describe block renamed from "Stage 2: normalized read path" to "normalized read path". `dual-write.test.ts` assertions that JSONB stays empty (`expect(rows[0].specialist_outputs).toEqual([])`) remain in place — they pass trivially because production code stopped writing to that field at Stage 3.5; rewriting that file was out of scope for this chunk.
+
+**(Step 6 — DROP COLUMN migration, commit `5714f56`).** `supabase/migrations/202604270000001_drop_workflow_runs_specialist_outputs.sql`: `ALTER TABLE workflow_runs DROP COLUMN IF EXISTS specialist_outputs; NOTIFY pgrst, 'reload schema';`. DROP COLUMN is metadata-only on Postgres (no heap rewrite), so unlike Sprint M's STORED-column-add migrations this one needs no `SET LOCAL maintenance_work_mem` bump. Idempotent via IF EXISTS for safe re-runs in dev/staging. Pre-flight confirmed zero data-loss risk — 96 historical rows carry non-empty JSONB content; all 96 are dual-written into the normalized tables (Trina's one outlier was an abandoned empty-data run). `WorkflowRunRow.specialist_outputs` field + `rowToRun`'s `?? []` fallback stay in JS — they no-op against the post-migration response (PostgREST omits absent columns) and removing them was deferred as cosmetic cleanup outside this chunk's scope.
+
+**(Step 7 — docs).** Recent Changes entry. Sprint M's full block rolled to `docs/build-history.md` per the maintenance protocol. CLAUDE.md updates: Tech Stack durable-workflows line dropped the "Stage 4 / Chunk 3" trailing clause; `WDK Orchestrator (Stage 3+)` heading collapsed to `WDK Orchestrator`; the `awaitCheckpoint poll loop is retired in Stage 4` invariant trailer dropped; the `JSONB column read-only during Stage 3` invariant rewritten to "retired in Stage 4 (Chunk 3)"; File Structure Reference removed `feature-flags.ts` + `orchestrator/index.ts` listings + dropped Stage-3 qualifiers from the `/api/chat/*` route descriptions. Active Known Gaps' Sprint M.5 explainer dropped its "after Stage 4 retirement" qualifier (Stage 4 done now). `.env.example` removed the `USE_WDK_ORCHESTRATOR_USER_IDS=` line + its lead-in comment block (the env var is dead config in Vercel; can be deleted from the project's environment variable configuration whenever convenient — leaving it set is harmless since nothing reads it). `docs/design-decisions.md` `[workflow]` ⭐ entry added.
+
+**Test delta**: 882 → 840 + 21 skipped (−42 net). −39 from removed `orchestrator.test.ts` + `checkpoint.test.ts` (the legacy generator's structural pins); −3 from `workflow.test.ts` JSONB-fallback cases. Typecheck clean at every step + at the branch tip.
+
+**What's deferred**: nothing new. Chunk 4 (Stage 3.5 integration tests via `@workflow/vitest`) was already the next-up chunk; Stage 4 doesn't unlock it but does close the "test the only orchestrator" framing that Chunk 4 ships under. `WorkflowRunRow.specialist_outputs` field plus `rowToRun`'s reference to it stay in JS as cosmetic dead code (the column doesn't exist post-migration; the `?? []` fallback returns `[]` against an absent column response) — removable any time, no functional impact.
+
+## Memory Shared Surface — Per-agent Notebook → /memory page — 2026-04-29
+
+Originated as a small visibility fix (`includeUnattributed: true` on `listMemories` so per-agent notebooks would surface cross-team memories), but a direct query of the production `memories` table during planning revealed the foundation was wrong: 302 confirmed rows, **298 (98.7%) with `agent_id IS NULL`**, only 4 attributed (all from 2026-04-28 — per-agent attribution had only just started working). The per-agent Notebook strictly filtered on `agent_id` was empty for every agent; `includeUnattributed` only "fixed" that by inflating every agent's notebook with the same 298-row pool. The redundancy was structural, and the trading-card "What Maya Knows" framing was misleading about an essentially team-wide pool.
+
+**The pivot.** Memory in Trellis is shared knowledge with per-agent attribution as a retrieval boost (`hybrid_memory_search` v3 — `+0.15` for matching `agent_id`, NOT a filter). The user-facing surface should match that shape. Retire the per-agent Notebook tab; build `/memory` as a single shared library with calm-library aesthetics. Per-dispatch surfaces (italic line on brief card + prose passage atop specialist tab) remain unchanged — they're the per-agent narrative voice during a run.
+
+**Two commits on `memory-shared-surface` branched from `memory-surfaces-atmospheric` (the prior 5-commit polish branch).**
+
+**(1) The pivot itself, commit `bd98d6f`.** Reverted in-flight `includeUnattributed` field + `query.or(...)` branch in `listMemories` — the function returns to its baseline shape with `agent_id` as a strict filter (only used now by code that genuinely wants per-agent rows). New `GET /api/memories/list` route returns all confirmed memories with project_name from a small in-memory JOIN to `projects`; optional `?agentId=X` applies a sort-only reorder (attributed-to-X first, then NULL/team-wide, then other agents). Boost-only `hybrid_memory_search` reorder deferred to v2 — would require extending the SQL function to support boost-only ranking with no query vector.
+
+New `/memory` page (`src/app/memory/page.tsx` + `src/components/memory/SharedMemory.tsx`):
+- **Hero tally** in Fraunces italic 20px deep-sage `#6B8552`, with first-load count-up animation via `requestAnimationFrame` easeOutCubic. Voice adapts per agent lens: *"Through Maya's eyes, the library reorders to surface what they tend to draw on first."*
+- **Lens controls strip** — `MemoryAgentFilter` token row. "Whole team" pill (sage-filled) + per-agent tokens (archetype-color sliver on left, agent name in Fraunces 12px, archetype glyph). Click reorders the list with a FLIP-style slide via framer-motion's `<LayoutGroup>` + `motion.div layout` props. Selected token gets a subtle ring in archetype color; others dim 30%.
+- **Search box** (`MemorySearch`) — sage hairline border, italic placeholder *"find a memory…"*, debounced 200ms. In-memory filter on `content` + `contextQualifier`.
+- **Library body** with **Recent (last 7d) / Earlier** groupings. Section headers in Fraunces italic small-caps + vine-leaf glyph. Memory paragraphs in DM Sans 14.5px, 1.65 line-height, 0.5em first-line indent (book-typography touch). No card boxes, no borders — visual breaks from spacing only.
+- **Inline italic provenance** (`MemoryProvenance`) — one short line below each paragraph with precedence: `contextQualifier` verbatim → "from your work in `{projectName}`" → "from a conversation `{relativeDate}`" → graceful absence. `relativeDate` is calm voice ("today"/"yesterday"/"this week"/"earlier this month"/"in March"), never a raw timestamp.
+- **Hover + forget** (`MemoryProse`) — paragraph hover band paints a 1px sage hairline on the left margin (book marginalia) + parchment tint at 30% opacity; the affordance is the italic word *"let go"*, not a button shape. Click triggers a 400ms ease-out fade + max-height collapse, then calls `POST /api/memories/[memoryId]/forget` and prunes from list.
+- **Adaptive sparse states** — empty (warm prose, no CTA), 1-10 memories (no Recent/Earlier split, no per-agent filter, voice tally "A few things your team has noticed"), <30 memories (hide per-agent filter), <15 memories (hide search). Threshold logic guards against silly-with-5 dashboards.
+- **Atmospherics** — subtle SVG noise overlay at 4% opacity multiply-blended over the cream background (paper grain).
+
+**Cleanup beyond the in-flight revert:**
+- `src/components/team/MemoryNotebook.tsx` (323 lines) deleted — the prior split-pane Notebook tab content.
+- `src/components/team/MemoryProse.tsx` (105 lines) moved + extended to `src/components/memory/MemoryProse.tsx` (now renders `<MemoryProvenance>` and uses the journal-paragraph hover band instead of a forget badge).
+- `src/app/api/memories/notebook/route.ts` (92 lines) deleted — replaced by `/api/memories/list`.
+- `src/app/api/memories/events/recent/route.ts` (130 lines) deleted — its only consumer was MemoryNotebook's "Recently learned" feed; the new design derives Recent/Earlier from `createdAt` directly.
+- `src/lib/shared-types/memory-events.ts` (52 lines) deleted — orphaned `MemoryEvent` discriminated union; no remaining consumers post-route deletion.
+- `AgentDetailInline.tsx` — Notebook tab + tab-switcher UI dropped; right pane shows `ProfileReadOnly` content directly. Footer "Edit Agent →" button removed; the header-band ✎ Edit is the only edit affordance.
+- `sse-processor.ts` — kept the no-op handler block for `memory_learned` / `memory_reconciled` / `memory_consolidated` / `pcp_proposal` events so they don't fall through to the unrecognized-type warn (server still emits them for v2 live-update on `/memory`); cleaned the stale comment that pointed at the deleted `/api/memories/events/recent`.
+
+**Sidebar nav** — added 🌿 Memory link in both collapsed icon rail and expanded view. Expanded version sits between the scrollable Chats/Team area and the User Area footer (anchored above the auth/settings line for visibility). Collapsed version sits just above the Settings icon in the bottom-anchored cluster.
+
+**(2) Five preview-review fixes, commit `7ccf820`.** Bug pass after Vercel preview verification:
+1. `/memory` page wasn't scrolling — `SidebarLayout`'s `<main>` doesn't scroll, so wrapped the page contents in `h-full overflow-y-auto` and dropped the now-redundant `min-h-full` from `SharedMemory`'s outer div.
+2. Memory link moved to sit above the User Area in both views (Kyle preferred it as a fixed anchor near the auth/settings affordances rather than a section in the scroll area).
+3. `/team` empty right pane copy updated — was "Pick a teammate to see what they've learned about you" referencing the retired notebook; now "Pick a teammate to see their profile" + a sage `/memory` link for the team's shared memory.
+4. Two edit buttons → one — `AgentDetailInline` previously rendered the header-band ✎ Edit AND a footer "Edit Agent →" link; both opened the same modal. Footer reduced to just the level/status indicator.
+5. **Slide-in shelf bug.** The legacy `AgentDetailPanel` had two render modes — read-mode slide-in shelf + full-screen edit modal — switched on an internal `editing` state. When `/team` mounted it with `initialEditing={true}`, the user could save or cancel the edit, internally `editing` flipped to `false`, but the parent's `editingAgent` stayed set until `onClose` fired. The `useEffect` would re-run with `editing=false` + `agent` still defined, and the panel rendered the legacy slide-in shelf as a leftover overlay over the inline pane. Fix: when `initialEditing` is true, both `handleSave` (after PATCH success) and the new `handleCancelEdit` call `onClose()` to fully unmount instead of falling back to read-mode.
+
+**(3) Sidebar reposition + dead-code sweep, commit `<this commit>`.** Memory link moved to sit **just above** the User Area (collapsed: above Settings icon in bottom cluster; expanded: between scroll region and the UserArea border). The legacy slide-in read-shelf in `AgentDetailPanel.tsx` is now structurally unreachable — `/team` is the only call site and always opens the editor — so the read-mode rendering, the `enterEditMode` helper, the `ReadSection` sub-component, the `editing` state machine, the `promptExpanded` state, the `initialEditing` prop, and the conditional in `useEffect` were all stripped. Component is now a slim ~270-line file: pre-fill the editor from `agent` on mount, render `<AgentEditor>`, close fully on save/cancel/delete. Stale `project_memory_tab_bugs.md` user-memory note removed (both bugs it tracked are structurally resolved by the new design).
+
+**Production data context (queried via Supabase MCP, 2026-04-29):**
+- 302 confirmed memories total
+- 298 (98.7%) with `agent_id IS NULL`
+- 4 attributed (1.3%) — all from 2026-04-28
+- 0 consolidated (consolidation tier hasn't fired in production — separate diagnostic flagged for follow-up)
+- 0 with `category` set (Sprint M Piece 1 enum unpopulated retroactively — backfill or accept as forward-looking)
+- 86% of NULL-agent memories have `conversation_id` (provenance is recoverable)
+- 33% have `context_qualifier` ("for blog writing", "for BI team analysis", etc.)
+
+**CLAUDE.md updates:**
+- New `Memory` invariant: memory is team-wide on `/memory`; per-agent `agent_id` is a retrieval boost, not a UI filter; per-agent narrative lives on per-dispatch surfaces only.
+- Two new Active Known Gaps: per-agent reorder is sort-only in v1 (boost-only `hybrid_memory_search` deferred to v2); memory archive SSE events still emit server-side for future v2 live-update on `/memory`.
+
+**What's deferred:**
+- `hybrid_memory_search` boost-only mode → makes per-agent filter genuinely match dispatch retrieval (currently sort-only). Worth picking up once attributed memories are a meaningful share of the pool.
+- Live-update subscription on `/memory` → connect to the still-emitted server SSE events for real-time inserts. Wire-stable; small client follow-up.
+- Backfill conversation-derived `agent_id` → cron to look at NULL memories with `conversation_id`, infer the dominant specialist in that conversation, retroactively set attribution. Would shrink the NULL pool meaningfully and make the per-agent filter immediately useful.
+- Consolidation tier diagnostic — 0 consolidated rows in production is suspicious. Either triggers aren't firing or quality gate is rejecting everything. Separate one-PR investigation.
+- Closed-vocab `category` enum population — only 2 of 302 historical memories have it set. Backfill script or accept as forward-looking only.
+- Undo toast on forget — design called for a 5s "remembered something? bring it back" toast; deferred from v1.
+- Persist `memory_applied` events → enable a "Recently used" section atop `/memory` showing the memories that shaped the last N dispatches. Already on Sprint M.5 backlog.
+
+Tests: 842 + 21 skipped (no net delta — added new component infrastructure but did not add new test files in this sprint; existing memory-narrator + sse-processor + memory module suites continue to pass).
 

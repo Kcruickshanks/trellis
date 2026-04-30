@@ -1,11 +1,20 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import { toast } from "sonner";
 import { ARCHETYPES } from "@/lib/agent-management/archetypes";
 import type { AgentTemplate } from "@/lib/shared-types/team";
 
+/**
+ * AgentDetailPanel — full-screen modal for editing an agent.
+ *
+ * The /team page renders read-mode inline via AgentDetailInline; this
+ * component is mounted only when the user clicks "Edit." The legacy
+ * slide-in read shelf was retired with the shared /memory surface
+ * (memory-shared-surface, 2026-04-29) — read-mode UI lives entirely on
+ * the inline pane now.
+ */
 interface AgentDetailPanelProps {
   agent: AgentTemplate | null;
   onClose: () => void;
@@ -14,13 +23,10 @@ interface AgentDetailPanelProps {
 }
 
 export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDeleted }: AgentDetailPanelProps) {
-  const [promptExpanded, setPromptExpanded] = useState(false);
-  const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // Editable fields
   const [editName, setEditName] = useState("");
   const [editRole, setEditRole] = useState("");
   const [editDomain, setEditDomain] = useState("");
@@ -32,12 +38,6 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
   const [editInputExamples, setEditInputExamples] = useState("");
 
   useEffect(() => {
-    setEditing(false);
-    setPromptExpanded(false);
-    setConfirmDelete(false);
-  }, [agent?.id]);
-
-  function enterEditMode() {
     if (!agent) return;
     setEditName(agent.name);
     setEditRole(agent.role);
@@ -48,8 +48,8 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
     setEditGotchas(agent.gotchas ?? "");
     setEditTriggers((agent.triggerPhrases ?? []).join(", "));
     setEditInputExamples((agent.inputExamples ?? []).join("\n"));
-    setEditing(true);
-  }
+    setConfirmDelete(false);
+  }, [agent?.id]);
 
   async function handleSave() {
     if (!agent) return;
@@ -76,7 +76,7 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
         throw new Error(data.error ?? "Failed to update");
       }
       toast.success(`${editName} updated`);
-      setEditing(false);
+      onClose();
       onAgentUpdated?.();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save changes");
@@ -105,14 +105,15 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
     }
   }
 
-  const archetype = agent?.archetype ? ARCHETYPES[agent.archetype] : null;
-  const color = archetype?.color ?? "#A3B18A";
-  const emoji = agent?.avatarEmoji ?? archetype?.emoji ?? "✦";
-  const isTeamLead = agent?.isTeamLead ?? false;
+  if (!agent) return null;
 
-  // Edit mode renders as a wide centered overlay
-  if (editing && agent) {
-    return <AgentEditor
+  const archetype = agent.archetype ? ARCHETYPES[agent.archetype] : null;
+  const color = archetype?.color ?? "#A3B18A";
+  const emoji = agent.avatarEmoji ?? archetype?.emoji ?? "✦";
+  const isTeamLead = agent.isTeamLead ?? false;
+
+  return (
+    <AgentEditor
       agent={agent}
       color={color}
       emoji={emoji}
@@ -132,153 +133,8 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
       deleting={deleting}
       onSave={handleSave}
       onDelete={handleDelete}
-      onCancel={() => { setEditing(false); setConfirmDelete(false); }}
-    />;
-  }
-
-  // Read-only mode renders as the original slide-in panel
-  return (
-    <AnimatePresence>
-      {agent && (
-        <>
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="fixed inset-0 z-40 bg-black/20 backdrop-blur-[2px]"
-            onClick={onClose}
-          />
-          <motion.div
-            initial={{ x: "100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "100%" }}
-            transition={{ type: "spring", damping: 30, stiffness: 300 }}
-            className="fixed right-0 top-0 z-50 flex h-full w-full max-w-[440px] flex-col overflow-hidden bg-[var(--color-bg-primary)] shadow-2xl"
-          >
-            {/* Header */}
-            <div
-              className="relative flex flex-col items-center pb-8 pt-10 text-center"
-              style={{ backgroundColor: color }}
-            >
-              <button
-                onClick={onClose}
-                className="absolute right-4 top-4 flex h-8 w-8 items-center justify-center rounded-full bg-white/20 text-white/80 transition-colors hover:bg-white/30 hover:text-white"
-              >
-                ✕
-              </button>
-              <div className="mb-3 text-[56px] leading-none">{emoji}</div>
-              <div className="font-[family-name:var(--font-display)] text-2xl font-bold text-white">
-                {agent.name}
-              </div>
-              {archetype && (
-                <div className="mt-1.5 text-[11px] uppercase tracking-[0.2em] text-white/70">
-                  {archetype.name}
-                </div>
-              )}
-              <div className="mt-2 rounded-full bg-white/20 px-3 py-1 text-[11px] font-medium text-white">
-                {agent.role}
-              </div>
-            </div>
-
-            {/* Body */}
-            <div className="flex-1 overflow-y-auto p-6">
-              {agent.domain && (
-                <ReadSection label="Domain" color={color}>
-                  <p className="text-sm leading-relaxed text-text-primary">{agent.domain}</p>
-                </ReadSection>
-              )}
-              {agent.personalitySummary && (
-                <ReadSection label="Personality" color={color}>
-                  <p className="text-sm italic leading-relaxed text-text-secondary">{agent.personalitySummary}</p>
-                </ReadSection>
-              )}
-              {archetype && (
-                <ReadSection label="How They Work" color={color}>
-                  <p className="text-sm leading-relaxed text-text-secondary">{archetype.workPattern}</p>
-                </ReadSection>
-              )}
-
-              {/* Structured fields */}
-              {agent.triggerPhrases && agent.triggerPhrases.length > 0 && (
-                <ReadSection label="Trigger Phrases" color={color}>
-                  <div className="flex flex-wrap gap-1.5">
-                    {agent.triggerPhrases.map((phrase, i) => (
-                      <span key={i} className="rounded-full px-2.5 py-0.5 text-[12px] font-medium" style={{ backgroundColor: `${color}15`, color }}>
-                        {phrase}
-                      </span>
-                    ))}
-                  </div>
-                </ReadSection>
-              )}
-              {agent.steps && (
-                <ReadSection label="Work Process" color={color}>
-                  <pre className="whitespace-pre-wrap text-sm leading-relaxed text-text-secondary font-[family-name:var(--font-body)]">{agent.steps}</pre>
-                </ReadSection>
-              )}
-              {agent.gotchas && (
-                <ReadSection label="Gotchas" color={color}>
-                  <p className="text-sm leading-relaxed text-text-secondary">{agent.gotchas}</p>
-                </ReadSection>
-              )}
-              {agent.inputExamples && agent.inputExamples.length > 0 && (
-                <ReadSection label="Example Requests" color={color}>
-                  <ul className="space-y-1">
-                    {agent.inputExamples.map((ex, i) => (
-                      <li key={i} className="text-sm text-text-secondary before:content-['•_']">{ex}</li>
-                    ))}
-                  </ul>
-                </ReadSection>
-              )}
-
-              {/* Origin */}
-              <ReadSection label="Created Via" color={color}>
-                <div className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium" style={{ backgroundColor: `${color}15`, color }}>
-                  {agent.id === "researcher" || agent.id === "writer" || agent.id === "reviewer"
-                    ? "🌱 Default Template"
-                    : "🎤 Interview"}
-                </div>
-              </ReadSection>
-
-              {/* System Prompt */}
-              <ReadSection label="System Prompt" color={color}>
-                <button
-                  onClick={() => setPromptExpanded((v) => !v)}
-                  className="mb-2 flex items-center gap-2 text-[12px] font-medium transition-colors"
-                  style={{ color }}
-                >
-                  <span>{promptExpanded ? "▼" : "▶"}</span>
-                  {promptExpanded ? "Hide prompt" : "View full prompt"}
-                </button>
-                <AnimatePresence>
-                  {promptExpanded && (
-                    <motion.pre
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: "auto" }}
-                      exit={{ opacity: 0, height: 0 }}
-                      transition={{ duration: 0.25 }}
-                      className="overflow-hidden rounded-xl bg-bg-surface p-4 font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-text-secondary whitespace-pre-wrap"
-                    >
-                      {agent.systemPrompt}
-                    </motion.pre>
-                  )}
-                </AnimatePresence>
-              </ReadSection>
-            </div>
-
-            {/* Footer */}
-            <div className="border-t border-border-subtle p-4">
-              <div className="flex items-center justify-between">
-                <div className="text-[11px] text-text-secondary">Level 1 · New Teammate</div>
-                <button onClick={enterEditMode} className="text-[12px] font-medium transition-colors hover:opacity-80" style={{ color }}>
-                  Edit Agent
-                </button>
-              </div>
-            </div>
-          </motion.div>
-        </>
-      )}
-    </AnimatePresence>
+      onCancel={onClose}
+    />
   );
 }
 
@@ -519,17 +375,6 @@ function AgentEditor({
 /* ────────────────────────────────────────────────────────────────────────────
  * Shared sub-components
  * ──────────────────────────────────────────────────────────────────────────── */
-
-function ReadSection({ label, color, children }: { label: string; color: string; children: React.ReactNode }) {
-  return (
-    <div className="mb-6">
-      <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.15em]" style={{ color }}>
-        {label}
-      </div>
-      {children}
-    </div>
-  );
-}
 
 function SectionHeading({ label, color }: { label: string; color: string }) {
   return (

@@ -8,37 +8,57 @@ interface AgentCardProps {
   agent: AgentTemplate;
   index: number;
   onClick: (agent: AgentTemplate) => void;
+  /**
+   * memory-surfaces-atmospheric: rendered with a 2px archetype-color outer
+   * ring + a subtle pip on the header band so the user can see which card
+   * the team page right pane is showing.
+   */
+  isSelected?: boolean;
 }
 
-export function AgentCard({ agent, index, onClick }: AgentCardProps) {
+export function AgentCard({ agent, index, onClick, isSelected }: AgentCardProps) {
   const archetype = agent.archetype ? ARCHETYPES[agent.archetype] : null;
   const color = archetype?.color ?? "#A3B18A";
   const emoji = agent.avatarEmoji ?? archetype?.emoji ?? "✦";
+
+  const baseShadow = `0 2px 8px ${color}18`;
+  const selectedShadow = `0 0 0 2px var(--color-bg-primary), 0 0 0 4px ${color}, 0 12px 32px ${color}30`;
 
   return (
     <motion.button
       initial={{ opacity: 0, y: 24 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.4, delay: index * 0.07, ease: "easeOut" }}
-      whileHover={{ y: -6, transition: { duration: 0.2, ease: "easeOut" } }}
+      whileHover={isSelected ? undefined : { y: -6, transition: { duration: 0.2, ease: "easeOut" } }}
       onClick={() => onClick(agent)}
       className="group relative w-[220px] cursor-pointer overflow-hidden rounded-2xl border-2 bg-bg-elevated text-left shadow-sm"
       style={{
         borderColor: color,
-        boxShadow: `0 2px 8px ${color}18`,
+        boxShadow: isSelected ? selectedShadow : baseShadow,
+        transform: isSelected ? "translateY(-2px)" : undefined,
       }}
       onMouseEnter={(e) => {
+        if (isSelected) return;
         (e.currentTarget as HTMLButtonElement).style.boxShadow = `0 12px 32px ${color}38, 0 2px 8px rgba(0,0,0,0.06)`;
       }}
       onMouseLeave={(e) => {
-        (e.currentTarget as HTMLButtonElement).style.boxShadow = `0 2px 8px ${color}18`;
+        if (isSelected) return;
+        (e.currentTarget as HTMLButtonElement).style.boxShadow = baseShadow;
       }}
     >
       {/* Card Header */}
       <div
-        className="flex flex-col items-center px-5 pb-5 pt-6"
+        className="relative flex flex-col items-center px-5 pb-5 pt-6"
         style={{ backgroundColor: color }}
       >
+        {/* Selection pip — small white dot ringed in archetype color */}
+        {isSelected && (
+          <span
+            aria-hidden="true"
+            className="absolute right-2.5 top-2.5 h-1.5 w-1.5 rounded-full bg-white"
+            style={{ boxShadow: `0 0 0 2px ${color}, 0 0 12px rgba(255,255,255,0.6)` }}
+          />
+        )}
         <div className="mb-2.5 text-[44px] leading-none">{emoji}</div>
         <div className="font-[family-name:var(--font-display)] text-[19px] font-bold leading-tight text-white">
           {agent.name}

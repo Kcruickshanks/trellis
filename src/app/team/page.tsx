@@ -188,12 +188,9 @@ function TeamContent() {
           </div>
         )}
 
-        {/* Edit modal — opens when an agent is being edited. AgentDetailPanel
-            with initialEditing=true skips the slide-in and goes directly to
-            the editor. */}
+        {/* Edit modal — opens when an agent is being edited. */}
         <AgentDetailPanel
           agent={editingAgent}
-          initialEditing
           onClose={() => setEditingAgent(null)}
           onAgentUpdated={() => {
             handleAgentUpdated();

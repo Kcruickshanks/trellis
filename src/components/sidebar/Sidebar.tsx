@@ -32,10 +32,10 @@ export function Sidebar() {
         <div className="flex flex-col items-center gap-1 mt-1">
           <CollapsedIcon emoji="💬" label="Chats" href="/chat" active />
           <CollapsedIcon emoji="👥" label="Team" href="/team" />
-          <CollapsedIcon emoji="🌿" label="Memory" href="/memory" />
           <CollapsedIcon emoji="➕" label="Add teammate" href="/interview?type=specialist" />
         </div>
         <div className="flex-1" />
+        <CollapsedIcon emoji="🌿" label="Memory" href="/memory" />
         <CollapsedIcon emoji="&#9881;" label="Settings" href="/settings" />
         <div className="mt-1" />
         <UserArea collapsed />
@@ -90,10 +90,12 @@ export function Sidebar() {
           >
             <TeamList />
           </SidebarSection>
-
-          {/* Memory — flat link, no accordion (no sub-list to expand). */}
-          <MemoryLink />
         </div>
+
+        {/* Memory — fixed flat link just above the user area, separated by
+            UserArea's top border. Lives outside the scroll region so it
+            stays anchored alongside the auth/settings affordances. */}
+        <MemoryLink />
 
         {/* User Area */}
         <UserArea />
@@ -160,7 +162,7 @@ function SidebarSection({
 
 function MemoryLink() {
   return (
-    <div className="px-3 pt-2 pb-1">
+    <div className="px-3 pb-2 pt-2">
       <a
         href="/memory"
         className="flex items-center gap-2 rounded px-2 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-text-secondary hover:bg-bg-surface hover:text-text-primary transition-colors"

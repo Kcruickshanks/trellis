@@ -13,8 +13,8 @@ import type { AgentTemplate } from "@/lib/shared-types/team";
  * the previously-paired Notebook tab is retired since memory is team-wide,
  * not per-agent.
  *
- * Edit button calls back to the parent which opens AgentDetailPanel in
- * editor mode (initialEditing={true}).
+ * Edit button calls back to the parent which opens AgentDetailPanel as
+ * a full-screen edit modal.
  */
 export function AgentDetailInline({
   agent,

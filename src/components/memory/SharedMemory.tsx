@@ -136,10 +136,7 @@ export function SharedMemory() {
   }
 
   return (
-    <div
-      className="relative min-h-full"
-      style={{ background: "var(--color-bg-primary)" }}
-    >
+    <div className="relative" style={{ background: "var(--color-bg-primary)" }}>
       <PaperGrain />
       <main
         className="relative mx-auto px-6 pb-24 pt-12"

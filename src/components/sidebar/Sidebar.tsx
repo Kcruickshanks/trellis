@@ -31,8 +31,8 @@ export function Sidebar() {
         </button>
         <div className="flex flex-col items-center gap-1 mt-1">
           <CollapsedIcon emoji="💬" label="Chats" href="/chat" active />
-          <CollapsedIcon emoji="🌿" label="Memory" href="/memory" />
           <CollapsedIcon emoji="👥" label="Team" href="/team" />
+          <CollapsedIcon emoji="🌿" label="Memory" href="/memory" />
           <CollapsedIcon emoji="➕" label="Add teammate" href="/interview?type=specialist" />
         </div>
         <div className="flex-1" />
@@ -80,9 +80,6 @@ export function Sidebar() {
             <ConversationList />
           </SidebarSection>
 
-          {/* Memory — flat link, no accordion (no sub-list to expand). */}
-          <MemoryLink />
-
           {/* Team Section */}
           <SidebarSection
             label="Team"
@@ -93,6 +90,9 @@ export function Sidebar() {
           >
             <TeamList />
           </SidebarSection>
+
+          {/* Memory — flat link, no accordion (no sub-list to expand). */}
+          <MemoryLink />
         </div>
 
         {/* User Area */}

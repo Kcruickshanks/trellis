@@ -8,7 +8,8 @@ export const metadata = {
 export default function MemoryPage() {
   return (
     <SidebarLayout>
-      <div className="min-h-full" style={{ background: "var(--color-bg-primary)" }}>
+      {/* SidebarLayout's <main> doesn't scroll; this wrapper does. */}
+      <div className="h-full overflow-y-auto" style={{ background: "var(--color-bg-primary)" }}>
         <SharedMemory />
       </div>
     </SidebarLayout>

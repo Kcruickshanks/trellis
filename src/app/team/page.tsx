@@ -244,10 +244,18 @@ function EmptyRightPane() {
           lineHeight: 1.4,
         }}
       >
-        Pick a teammate to see what they&apos;ve learned about you.
+        Pick a teammate to see their profile.
       </p>
       <p className="text-xs text-text-secondary">
-        Or add a new one — your team&apos;s notebook grows with each conversation.
+        Your team&apos;s shared memory lives on the{" "}
+        <a
+          href="/memory"
+          className="underline-offset-2 hover:underline"
+          style={{ color: "#6B8552" }}
+        >
+          Memory page
+        </a>
+        .
       </p>
     </div>
   );

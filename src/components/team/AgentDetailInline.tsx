@@ -76,22 +76,15 @@ export function AgentDetailInline({
         />
       </div>
 
-      {/* Footer */}
+      {/* Footer — quiet level/status indicator. Edit lives on the header band. */}
       <div
-        className="flex items-center justify-between border-t px-5 py-3"
+        className="flex items-center justify-start border-t px-5 py-3"
         style={{
           borderColor: "var(--color-border-subtle)",
           backgroundColor: "var(--color-bg-elevated)",
         }}
       >
         <div className="text-[11px] text-text-secondary">Level 1 · New Teammate</div>
-        <button
-          onClick={onEdit}
-          className="text-[12px] font-medium transition-colors hover:opacity-80"
-          style={{ color, transitionDuration: "var(--duration-micro)" }}
-        >
-          Edit Agent →
-        </button>
       </div>
     </div>
   );

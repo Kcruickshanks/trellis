@@ -98,11 +98,27 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
       }
       toast.success(`${editName} updated`);
       setEditing(false);
+      // When the panel was mounted in edit-only mode (from /team's split
+      // layout), close fully instead of falling back to the legacy slide-in
+      // read shelf — read mode lives inline now.
+      if (initialEditing) {
+        onClose();
+      }
       onAgentUpdated?.();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save changes");
     } finally {
       setSaving(false);
+    }
+  }
+
+  function handleCancelEdit() {
+    setEditing(false);
+    setConfirmDelete(false);
+    // Same as handleSave — edit-only mounts fully close on cancel rather
+    // than dropping into the legacy slide-in shelf.
+    if (initialEditing) {
+      onClose();
     }
   }
 
@@ -153,7 +169,7 @@ export function AgentDetailPanel({ agent, onClose, onAgentUpdated, onAgentDelete
       deleting={deleting}
       onSave={handleSave}
       onDelete={handleDelete}
-      onCancel={() => { setEditing(false); setConfirmDelete(false); }}
+      onCancel={handleCancelEdit}
     />;
   }
 

@@ -97,6 +97,15 @@ export interface AgentConfig {
   /** Executor for custom tools — called when the LLM uses a non-server tool */
   toolExecutor?: ToolExecutor;
   /**
+   * Optional sampling temperature passed through to the Anthropic SDK. Range
+   * 0-1 per the Messages API. Omit for the model's default. Set to 0 on
+   * deterministic-output paths like `team_lead_decision` routing where the
+   * same input must produce the same route across retries — see Tier 0.4 of
+   * the chat-latency plan, which surfaced HAR1 vs HAR2 producing different
+   * routes for an identical prompt.
+   */
+  temperature?: number;
+  /**
    * Optional cancellation signal. Forwarded to Anthropic SDK (`messages.create`
    * and `messages.stream`) and to the custom tool executor. On abort:
    *   - In-flight HTTP calls to Anthropic / Exa terminate.

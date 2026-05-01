@@ -759,6 +759,12 @@ export async function decideRoute(
       model: TEAM_LEAD_DECISION_MODEL,
       tools: [handoff.tool],
       toolChoice: handoff.toolChoice,
+      // Tier 0.4 — routing must be deterministic on identical input. HAR1 +
+      // HAR2 captured the same prompt producing different routes (direct vs
+      // single_agent), confirming Haiku non-determinism on this surface.
+      // Sampling temperature 0 collapses that drift; the team-lead-decision
+      // tool schema is structured enough that creativity isn't a benefit.
+      temperature: 0,
       signal,
     },
     handoff.messages,
@@ -773,7 +779,19 @@ export async function decideRoute(
   const parsed = parseTeamLeadDecision(toolCall, validAgentIds);
 
   if (!parsed) {
-    console.warn("[wdk.decideRoute] team_lead_decision returned null — degrading to direct");
+    // Tier 0.5 — structured logging on the silent fallback. Pre-fix this was
+    // a one-liner that hid exactly the failure mode HAR1 surfaced (route
+    // misclassification). Filter Vercel runtime logs for "[routing.fallback]"
+    // to find every silent degradation in production.
+    console.warn(
+      "[routing.fallback] team_lead_decision tool call missing or unparseable — degrading to direct",
+      JSON.stringify({
+        reason: "tool_call_null_or_unparseable",
+        toolCallPresent: Boolean(toolCall),
+        toolCallName: toolCall?.name ?? null,
+        validAgentIds,
+      }),
+    );
     return { kind: "direct" };
   }
 
@@ -791,7 +809,18 @@ export async function decideRoute(
 
   const briefs = parsed.briefs ?? [];
   if (briefs.length === 0) {
-    console.warn("[wdk.decideRoute] dispatch route but no briefs — degrading to direct");
+    // Tier 0.5 — structured logging on the silent fallback. Same `[routing.fallback]`
+    // prefix as above so a single Vercel filter catches both degradation paths.
+    console.warn(
+      "[routing.fallback] team_lead_decision returned dispatch route with empty briefs — degrading to direct",
+      JSON.stringify({
+        reason: "dispatch_route_empty_briefs",
+        route: parsed.route,
+        missingRole: parsed.missingRole,
+        kickoffMessagePresent: Boolean(parsed.kickoffMessage),
+        validAgentIds,
+      }),
+    );
     return { kind: "direct" };
   }
   if (briefs.length === 1) {

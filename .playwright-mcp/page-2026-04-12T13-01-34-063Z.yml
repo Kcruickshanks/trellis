@@ -1,0 +1,80 @@
+- generic [active] [ref=e1]:
+  - generic [ref=e14]:
+    - navigation "Sidebar" [ref=e15]:
+      - generic [ref=e49]:
+        - generic [ref=e50]:
+          - generic [ref=e51]:
+            - generic [ref=e52]: 🌿
+            - generic [ref=e53]: Trellis
+          - button "Collapse sidebar" [ref=e54]: ‹‹
+        - button "Switch project" [ref=e56]:
+          - generic [ref=e57]:
+            - generic [ref=e58]: 📁
+            - generic [ref=e59]: General
+          - generic [ref=e60]: ▾
+        - generic [ref=e61]:
+          - generic [ref=e62]:
+            - generic [ref=e63]:
+              - button "▶ Chats" [expanded] [ref=e64]:
+                - generic [ref=e65]: ▶
+                - text: Chats
+              - link "+" [ref=e66] [cursor=pointer]:
+                - /url: /chat
+            - generic [ref=e68]:
+              - 'button "[SYSTEM: A new teammate was just added to the t..." [ref=e69]':
+                - generic [ref=e70]: "[SYSTEM: A new teammate was just added to the t..."
+              - button "Hi what can you help me with?" [ref=e71]:
+                - generic [ref=e72]: Hi what can you help me with?
+              - button "research the dangers of coming of yaz and write..." [ref=e73]:
+                - generic [ref=e74]: research the dangers of coming of yaz and write...
+              - 'button "[SYSTEM: A new teammate was just added to the t..." [ref=e75]':
+                - generic [ref=e76]: "[SYSTEM: A new teammate was just added to the t..."
+              - button "I need help researching the side effects and wi..." [ref=e77]:
+                - generic [ref=e78]: I need help researching the side effects and wi...
+              - button "View all (10)" [ref=e79]
+          - generic [ref=e80]:
+            - generic [ref=e81]:
+              - button "▶ Team" [expanded] [ref=e82]:
+                - generic [ref=e83]: ▶
+                - text: Team
+              - link "+" [ref=e84] [cursor=pointer]:
+                - /url: /interview?type=specialist
+            - generic [ref=e86]:
+              - button "🚀 Riker Lead" [ref=e87]:
+                - generic [ref=e89]: 🚀
+                - generic [ref=e90]:
+                  - generic [ref=e91]: Riker
+                  - generic [ref=e92]: Lead
+              - button "🩺 Maya Researcher" [ref=e93]:
+                - generic [ref=e95]: 🩺
+                - generic [ref=e96]:
+                  - generic [ref=e97]: Maya
+                  - generic [ref=e98]: Researcher
+              - link "View full team →" [ref=e99] [cursor=pointer]:
+                - /url: /team
+        - generic [ref=e100]:
+          - generic [ref=e102]: KY
+          - generic [ref=e103]:
+            - generic [ref=e104]: kylej.cruickshanks
+            - button "Sign out" [ref=e105]
+    - main [ref=e25]:
+      - generic [ref=e27]:
+        - generic [ref=e28]:
+          - button "Open workspace panel" [ref=e29]:
+            - img [ref=e30]
+          - generic [ref=e33]:
+            - paragraph [ref=e34]: What can I help with?
+            - paragraph [ref=e35]: Send a message to get started.
+        - generic [ref=e38]:
+          - textbox "Send a message to your team..." [ref=e39]
+          - button "Send" [disabled] [ref=e40]
+    - complementary "Workspace panel":
+      - generic [ref=e43]:
+        - generic [ref=e44]:
+          - heading "General" [level=2] [ref=e45]
+          - button "Close workspace panel" [ref=e46]: ✕
+        - paragraph [ref=e48]: Task briefs and specialist output will appear here during team work.
+  - region "Notifications alt+T"
+  - button "Open Next.js Dev Tools" [ref=e9] [cursor=pointer]:
+    - img [ref=e10]
+  - alert [ref=e13]

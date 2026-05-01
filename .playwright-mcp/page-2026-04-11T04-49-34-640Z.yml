@@ -1,0 +1,92 @@
+- generic [ref=e1]:
+  - banner [ref=e2]:
+    - navigation "Main" [ref=e3]:
+      - link "Trellis" [ref=e4] [cursor=pointer]:
+        - /url: /
+      - generic [ref=e5]:
+        - link "Pricing" [ref=e6] [cursor=pointer]:
+          - /url: /pricing
+        - link "Blog" [ref=e7] [cursor=pointer]:
+          - /url: /blog
+        - link "Help" [ref=e8] [cursor=pointer]:
+          - /url: /help
+        - link "Get Started" [ref=e9] [cursor=pointer]:
+          - /url: /login
+  - main [ref=e10]:
+    - generic [ref=e11]:
+      - generic [ref=e13]:
+        - heading "Simple, honest pricing" [level=1] [ref=e14]
+        - paragraph [ref=e15]: No tricks. No tiers to decode. Just one plan that includes everything.
+      - generic [ref=e17]:
+        - generic [ref=e18]:
+          - generic [ref=e19]:
+            - heading "Beta Access" [level=2] [ref=e20]
+            - paragraph [ref=e21]: Everything included
+          - generic [ref=e22]: Invite Only
+        - generic [ref=e23]: Freeduring beta
+        - list [ref=e24]:
+          - listitem [ref=e25]:
+            - img [ref=e26]
+            - text: Unlimited conversations
+          - listitem [ref=e28]:
+            - img [ref=e29]
+            - text: Full team of AI specialists
+          - listitem [ref=e31]:
+            - img [ref=e32]
+            - text: Memory that learns over time
+          - listitem [ref=e34]:
+            - img [ref=e35]
+            - text: All agent archetypes
+          - listitem [ref=e37]:
+            - img [ref=e38]
+            - text: Priority feedback channel
+        - link "Get Started" [ref=e40] [cursor=pointer]:
+          - /url: /login
+      - paragraph [ref=e42]: When we launch publicly, beta testers get early adopter pricing. We'll always keep it simple.
+      - heading "Frequently asked questions" [level=2] [ref=e44]
+      - generic [ref=e46]:
+        - generic [ref=e47]:
+          - button "Is it really free?" [expanded] [active] [ref=e48]:
+            - generic [ref=e49]: Is it really free?
+            - img [ref=e50]
+          - generic [ref=e101]: Yes. During the beta period, everything is included at no cost. We want real feedback before we finalize pricing.
+        - button "Will my work be saved?" [ref=e53]:
+          - generic [ref=e54]: Will my work be saved?
+          - img [ref=e55]
+        - button "What AI model powers it?" [ref=e58]:
+          - generic [ref=e59]: What AI model powers it?
+          - img [ref=e60]
+        - button "Do I need any technical skills?" [ref=e63]:
+          - generic [ref=e64]: Do I need any technical skills?
+          - img [ref=e65]
+        - button "How do I get an invite?" [ref=e68]:
+          - generic [ref=e69]: How do I get an invite?
+          - img [ref=e70]
+  - contentinfo [ref=e72]:
+    - generic [ref=e73]:
+      - generic [ref=e74]:
+        - generic [ref=e75]:
+          - link "Trellis" [ref=e76] [cursor=pointer]:
+            - /url: /
+          - paragraph [ref=e77]: Build AI agent teams that collaborate on your work. Better output, less back-and-forth.
+        - generic [ref=e78]:
+          - heading "Product" [level=3] [ref=e79]
+          - navigation "Product links" [ref=e80]:
+            - link "Pricing" [ref=e81] [cursor=pointer]:
+              - /url: /pricing
+            - link "Blog" [ref=e82] [cursor=pointer]:
+              - /url: /blog
+        - generic [ref=e83]:
+          - heading "Resources" [level=3] [ref=e84]
+          - navigation "Resource links" [ref=e85]:
+            - link "Help" [ref=e86] [cursor=pointer]:
+              - /url: /help
+            - link "About" [ref=e87] [cursor=pointer]:
+              - /url: /about
+      - generic [ref=e88]:
+        - paragraph [ref=e89]: © 2026 Trellis. All rights reserved.
+        - paragraph [ref=e90]: Powered by Claude, by Anthropic
+  - region "Notifications alt+T"
+  - button "Open Next.js Dev Tools" [ref=e96] [cursor=pointer]:
+    - img [ref=e97]
+  - alert [ref=e100]

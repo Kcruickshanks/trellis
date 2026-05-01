@@ -1,0 +1,4 @@
+- generic [active] [ref=e1]:
+  - paragraph [ref=e3]: Trellis
+  - region "Notifications alt+T"
+  - alert [ref=e4]

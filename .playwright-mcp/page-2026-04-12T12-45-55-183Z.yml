@@ -1,0 +1,38 @@
+- generic [active] [ref=e1]:
+  - generic [ref=e2]:
+    - navigation "Sidebar" [ref=e3]:
+      - generic [ref=e4]:
+        - generic [ref=e5]:
+          - generic [ref=e6]:
+            - generic [ref=e7]: 🌿
+            - generic [ref=e8]: Trellis
+          - button "Collapse sidebar" [ref=e9]: ‹‹
+        - button "Switch project" [ref=e11]:
+          - generic [ref=e12]:
+            - generic [ref=e13]: 📁
+            - generic [ref=e14]: Loading...
+          - generic [ref=e15]: ▾
+        - generic [ref=e16]:
+          - generic [ref=e18]:
+            - button "▶ Chats" [expanded] [ref=e19]:
+              - generic [ref=e20]: ▶
+              - text: Chats
+            - link "+" [ref=e21] [cursor=pointer]:
+              - /url: /chat
+          - generic [ref=e28]:
+            - button "▶ Team" [expanded] [ref=e29]:
+              - generic [ref=e30]: ▶
+              - text: Team
+            - link "+" [ref=e31] [cursor=pointer]:
+              - /url: /interview?type=specialist
+        - generic [ref=e43]:
+          - generic [ref=e45]: "??"
+          - generic [ref=e46]:
+            - generic [ref=e47]: User
+            - button "Sign out" [ref=e48]
+    - main [ref=e49]:
+      - generic [ref=e50]:
+        - heading "Your Team" [level=1] [ref=e52]
+        - main [ref=e53]
+  - region "Notifications alt+T"
+  - alert [ref=e58]

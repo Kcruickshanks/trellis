@@ -50,3 +50,6 @@ next-env.d.ts
 
 # supabase CLI runtime state (contains link pooler URL with password)
 supabase/.temp/
+
+# playwright MCP browser-automation snapshots (regenerated each session)
+.playwright-mcp/

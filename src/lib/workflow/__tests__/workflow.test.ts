@@ -167,9 +167,9 @@ describe("createWorkflowModule", () => {
   // Specialist-output write behavior (appendSpecialistOutput,
   // updateSpecialistContent, addSourceUrl, addToolActivity, markSpecialistDone)
   // is covered comprehensively in dual-write.test.ts — those tests pin the
-  // Stage 3.5 invariant that these writes go to normalized tables only and
-  // do NOT touch workflow_runs.specialist_outputs JSONB (the broadcast
-  // reduction that turned 134 per-run Realtime broadcasts into ~15-20).
+  // contract that these writes go to the normalized tables
+  // (workflow_specialist_outputs / workflow_tool_activities /
+  // workflow_source_urls). The legacy JSONB column was retired in Stage 4.
 
   describe("setReview + finalize", () => {
     it("setReview writes verdict and feedback", async () => {
@@ -392,7 +392,7 @@ describe("createWorkflowModule", () => {
   // retired in Stage 4 (Chunk 3) — there is no JSONB fallback.
   describe("normalized read path", () => {
     it("getRunById returns specialistOutputs sourced from normalized tables when present", async () => {
-      const initial = makeWorkflowRunRow({ id: "r-norm", user_id: "user-1", specialist_outputs: [] });
+      const initial = makeWorkflowRunRow({ id: "r-norm", user_id: "user-1" });
       const { db } = createMockWorkflowDb([initial]);
       const n = createNormalizedWrites(db);
       await n.createSpecialistOutput({
@@ -422,7 +422,6 @@ describe("createWorkflowModule", () => {
       const initial = makeWorkflowRunRow({
         id: "r-empty",
         user_id: "user-1",
-        specialist_outputs: [],
       });
       const { db } = createMockWorkflowDb([initial]);
       const mod = createWorkflowModule(db);
@@ -438,14 +437,12 @@ describe("createWorkflowModule", () => {
           id: "r1",
           user_id: "user-1",
           conversation_id: "c1",
-          specialist_outputs: [],
           started_at: "2026-04-19T10:00:00Z",
         }),
         makeWorkflowRunRow({
           id: "r2",
           user_id: "user-1",
           conversation_id: "c1",
-          specialist_outputs: [],
           started_at: "2026-04-19T11:00:00Z",
         }),
       ]);
@@ -461,65 +458,12 @@ describe("createWorkflowModule", () => {
       expect(runs[1].specialistOutputs[0].agentName).toBe("R1-Maya");
     });
 
-    it("prefers normalized over JSONB duplicates (revision path doesn't trigger false fallback)", async () => {
-      // rerunSpecialist (HITL revise) calls appendSpecialistOutput a SECOND
-      // time for the same agent, which appends a duplicate JSONB entry. The
-      // normalized table keeps one row per (run, agent, revision). A naive
-      // "lengths differ" fallback would mis-fire here; the unique-agent check
-      // correctly recognizes both stores describe the same one agent.
-      const duplicatedEntry = {
-        agentId: "a1",
-        agentName: "Maya",
-        role: "Researcher",
-        archetype: "researcher",
-        type: "text" as const,
-        content: "revised",
-        toolActivities: [],
-        sourceUrls: [],
-        status: "done" as const,
-        startedAt: "2026-04-19T00:00:00.000Z",
-      };
-      const initial = makeWorkflowRunRow({
-        id: "r-rev",
-        user_id: "user-1",
-        specialist_outputs: [duplicatedEntry, duplicatedEntry],
-      });
-      const { db } = createMockWorkflowDb([initial]);
-      const n = createNormalizedWrites(db);
-      await n.createSpecialistOutput({
-        runId: "r-rev",
-        agentId: "a1",
-        agentName: "Maya",
-        role: "Researcher",
-        archetype: "researcher",
-      });
-      await n.updateSpecialistContent({ runId: "r-rev", agentId: "a1", content: "revised" });
-      await n.markSpecialistDone({ runId: "r-rev", agentId: "a1" });
-
-      const mod = createWorkflowModule(db);
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-      try {
-        const run = await mod.getRunById({ userId: "user-1", runId: "r-rev" });
-        // Uses normalized (single entry), not JSONB (two duplicate entries).
-        expect(run?.specialistOutputs).toHaveLength(1);
-        expect(run?.specialistOutputs[0].content).toBe("revised");
-        // And critically, no false fallback warning was logged.
-        const readFallbackCalls = warnSpy.mock.calls.filter((args) =>
-          typeof args[0] === "string" && args[0].includes("[workflow.readFallback]"),
-        );
-        expect(readFallbackCalls).toEqual([]);
-      } finally {
-        warnSpy.mockRestore();
-      }
-    });
-
     it("getLatestForConversation sources specialistOutputs from normalized tables", async () => {
       const { db } = createMockWorkflowDb([
         makeWorkflowRunRow({
           id: "r-latest",
           user_id: "user-1",
           conversation_id: "c1",
-          specialist_outputs: [],
         }),
       ]);
       const n = createNormalizedWrites(db);

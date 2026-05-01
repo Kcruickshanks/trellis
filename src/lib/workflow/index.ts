@@ -54,7 +54,6 @@ interface WorkflowRunRow {
   status: string;
   briefs: TaskBrief[] | null;
   task_statuses: TaskStatusMap | null;
-  specialist_outputs: SpecialistOutput[] | null;
   review_verdict: string | null;
   review_feedback: string | null;
   checkpoint?: CheckpointRecord | null;
@@ -90,7 +89,7 @@ function rowToRun(row: WorkflowRunRow): WorkflowRun {
     status: row.status as WorkflowRunStatus,
     briefs: row.briefs ?? [],
     taskStatuses: row.task_statuses ?? {},
-    specialistOutputs: row.specialist_outputs ?? [],
+    specialistOutputs: [],
     reviewVerdict: (row.review_verdict as ReviewVerdict | null) ?? null,
     reviewFeedback: row.review_feedback,
     checkpoint: (row.checkpoint as CheckpointRecord | null) ?? null,
@@ -150,8 +149,9 @@ export function createWorkflowModule(db: Database): WorkflowModule {
           template_id: input.templateId ?? null,
           ...(initialStatus ? { status: initialStatus } : {}),
           ...(gapArchetype ? { gap_archetype: gapArchetype } : {}),
-          // Other defaults (briefs=[], task_statuses={}, specialist_outputs=[])
-          // come from the table's DEFAULT clauses.
+          // Other defaults (briefs=[], task_statuses={}) come from the table's
+          // DEFAULT clauses. specialistOutputs is hydrated from the normalized
+          // workflow_specialist_outputs table by hydrateRun.
         })
         .select("*")
         .single();

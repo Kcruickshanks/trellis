@@ -11,7 +11,7 @@ Each sprint ships as one worktree + one squash commit.
 | 1 | **Sprint M — Memory Upgrade** | 5-piece package: A-MEM enrichment, Mem0 reconciliation, per-agent attribution, reflection/consolidation, PCP self-evolution + Memory tab. | Memory feels like real learning. Agents consolidate feedback into generalized rules. PCP evolves. Each agent has a visible notebook. The core product promise becomes real, not aspirational. | 🔥🔥🔥 |
 | 2 | **Sprint M.5 — Cost Governance** | Per-user-per-day cost rollup, workflow/dispatch limits per pricing tier, pre-dispatch budget checks with friendly warnings. Consumes Sprint M's cost telemetry hooks. | Safe to run Sonnet-heavy memory operations without runaway costs. Invisible to testers; protects Kyle. Resolves Known Gap #4. | 🔥 |
 | 3 | **Sprint 3 — Project-as-Homepage** | New `/project/[id]` homepage. Sidebar reshape (projects top-level, chats nested). Project interview captures `context_brief` at creation. Silent per-project context injection into agent prompts. Workspace panel lives at project level. | Projects become real workspaces. Testers organize ongoing work. Integrations (Drive, runtime) have a project surface to land on. Agents adapt contextually without user-visible roster sprawl. | 🔥🔥 |
-| 4 | **Sprint 4 — Tool Registry Refactor** | `tools` module becomes pluggable registry with adapter interface. Built-in tools (web_search, Exa) wrapped as adapters. Permission grant table + scope checking primitives. | Foundation for Sprints 5–7. Invisible to testers; required for everything that follows. Adding a new tool = one adapter file. | 🔥 |
+| 4 | **Sprint 4 — Tool Registry Refactor** | `tools` module becomes pluggable registry with adapter interface. **MCP as wire protocol** (validated by ecosystem coverage audit). Built-in tools (web_search, Exa, **Anthropic `code_execution`**) wrapped as adapters. Permission grant table + scope checking primitives. | Foundation for Sprints 5–7. Adding a new tool = one adapter file. Sprint 6/7 integrations ride community MCP servers instead of N hand-built ones. | 🔥 |
 | 5 | **Sprint 5 — Runtime + Data Upload** | Vercel Sandbox adapter. File upload UI per project (Vercel Blob). `run_code` + file ops as tools. Artifact storage + chart/HTML rendering in specialist tabs. | Biggest capability leap on the roadmap. "Can I analyze my data here?" → yes. First "Trellis made me something" moment. | 🔥🔥🔥 |
 | 6 | **Sprint 6 — Google Drive (Read-Only)** | Drive adapter with OAuth. Per-project folder scoping. Read-only scope. | "Does it know my stuff?" → yes. First real integration. Proves the adapter model on a well-understood service. | 🔥🔥🔥 |
 | 7 | **Sprint 7 — Write Scopes + More Integrations** | Drive write with diff preview. Notion, Slack, Gmail adapters. Project permission settings page. Scope elevation flows. | Full collaboration loop. Trellis does actual work across the user's real apps. | 🔥🔥🔥 |
@@ -31,9 +31,60 @@ Each sprint ships as one worktree + one squash commit.
 
 Kyle's sister flagged that managing per-project agents would be too cumbersome. Instead of `agents.project_id` and visible duplicate specialists, projects capture context via a lightweight interview. At dispatch time, each agent's system prompt silently gets the active project's `context_brief` injected. Casey becomes a social-media writer in the Social Media project and a blog writer in the Content Marketing project — but to the user, it's always just Casey. One team, adapting contextually.
 
-### Unified tool registry (MCP-aligned)
+### Unified tool registry (MCP as the protocol)
 
-Three adapter types behind one interface: built-in (web_search, Exa), integrations (Drive, Notion, Slack), and runtime (Vercel Sandbox). All share `listTools()`, `executeTool()`, `listScopes()`. Adding a new integration = one file in `src/lib/tools/integrations/`. No Layer 2 cross-imports.
+Three adapter types behind one interface: built-in (web_search, Exa, Anthropic `code_execution`), integrations (Drive, Notion, Slack), and runtime (Vercel Sandbox). All share `listTools()`, `executeTool()`, `listScopes()`. Adding a new integration = one file in `src/lib/tools/integrations/`. No Layer 2 cross-imports.
+
+**Wire protocol is MCP** (Model Context Protocol — open standard from Anthropic, adopted across the agent ecosystem including Cursor SDK and Claude Agent SDK). Trellis owns the *registry, dispatcher, and permission layer*; tools themselves are MCP servers (stdio / SSE / streamable HTTP / in-process) that any MCP-compliant tool can plug into.
+
+**Why MCP, not a proprietary format**: hundreds of community MCP servers already exist. Building a proprietary tool format means writing every integration manually, locking out user-contributed tools, and fighting the ecosystem standard. Sprint 6/7 integrations (Drive, Notion, Slack, Gmail) ride community MCP servers where they exist; bespoke adapters only where they don't.
+
+**Pre-Sprint-4 validation** (~30 min): audit `modelcontextprotocol.io/servers` for coverage of planned integrations (Drive, Notion, Slack, Gmail, Calendar, Postgres, Stripe). If 70%+ of targets have maintained community servers, MCP is locked in. Otherwise, ship bespoke adapters with MCP-shaped interfaces so the registry can absorb MCP later when the ecosystem catches up.
+
+### Anthropic `code_execution` as inline tool (Sprint 4 add)
+
+Anthropic ships a `code_execution` server tool alongside `web_search_20260209` and `web_fetch_20260209` — Claude calls it inline during a normal dispatch, runs Python in Anthropic's sandbox, returns the result. Same shape as the existing web_search wrapper.
+
+**Why include it in Sprint 4** (before Sprint 5's full runtime ships):
+- Near-zero effort: one wrapper file in `tools/`, joins existing tool dispatch with `allowed_callers: ["direct"]` cast for Sonnet 4.
+- Researcher and Analyst archetypes get inline calculation/validation immediately ("research market sizing AND validate the numbers").
+- Defers the bigger Vercel Sandbox build until Sprint 5 actually lands. By the time users need long-running, file-handling, custom-dependency execution, Sprint 5 is in scope. Inline `code_execution` covers the "validate this calculation" use case in the meantime.
+
+**What it does NOT cover** (Sprint 5's job): long-running tasks (>60s), custom dependencies, user-uploaded files, languages other than Python, persistent workspace state. Those are Vercel Sandbox's slot.
+
+### Vercel Sandbox over Anthropic Managed Agents (Sprint 5)
+
+Anthropic offers two sandboxed-execution paths: (1) the inline `code_execution` server tool (Sprint 4 add, above), and (2) Managed Agents — a hosted product that bundles a sandbox with Anthropic's agent loop. Sprint 5 uses **Vercel Sandbox** (Firecracker microVMs, GA since January 2026, native Vercel infrastructure) for the heavy runtime. Not Managed Agents.
+
+**Why NOT Managed Agents**:
+- Bundles sandbox with the agent loop — you can't get the sandbox without buying into Anthropic's hosted runtime. Trellis's orchestrator IS the agent loop. Two competing loops.
+- Beta product (`anthropic-beta: managed-agents-2026-04-01`); multi-agent gated behind a separate Research Preview form; one-level subagent delegation only.
+- Pricing: standard tokens **plus $0.08/session-hour** for the hosted sandbox. Wrong-shaped for short-burst executions; right-shaped for long-lived sessions Trellis doesn't have.
+- Anthropic's coordinator decides dispatch order — can't declare a wave-dispatch DAG, can't preserve `dependsOn[]` semantics.
+- File artifacts live in Anthropic's hosted event log; round-trip required to land in Trellis's `workflow_specialist_outputs`.
+- Behavior may shift between releases (verbatim from beta notes: *"Behaviors may be refined between releases to improve outputs"*) — risk profile mismatch with Trellis's stable-WDK story.
+
+**Why Vercel Sandbox**:
+- GA, native to Trellis's existing platform — no new vendor surface, no new billing layer.
+- Same Firecracker microVM primitive Cursor SDK uses internally for its cloud agents.
+- Per-millisecond billing, predictable for short-burst executions.
+- Clean Layer 2 module fit: `createRuntimeModule(db) → RuntimeModule` with `executeCode({ language, code, files, signal })` surface. Orchestrator dispatches to it like any other tool. Layer 2 isolation preserved.
+- Cancellation threading works — Vercel Sandbox supports abort, plugs into Trellis's existing `AgentConfig.signal` chain.
+- Multi-language (Node, Python, Bun, Rust); custom dependency installation; user-uploaded file handling.
+
+**The credential vault gap** (worth flagging now): Managed Agents has a built-in encrypted credential vault for sandboxed agents. Vercel Sandbox doesn't. When Sprint 6/7 integrations need user secrets *inside* sandboxed execution (user's Postgres credentials, Stripe keys, etc.), Trellis-side secret storage is the path — Supabase Vault or Vercel Edge Config + per-user encryption. NOT round-tripping secrets through Anthropic's vault; that's the wrong trust boundary.
+
+### Why NOT pivot the orchestrator to Cursor SDK or Claude Agent SDK
+
+Captured here so this doesn't get re-litigated. Both SDKs let you *configure their agent loop from code*; neither lets you *bring your own*. Specific blockers:
+- **Subagent context isolation** (Claude Agent SDK, verbatim): *"Each subagent runs in its own fresh conversation. Intermediate tool calls and results stay inside the subagent; only its final message returns to the parent."* Breaks Trellis's review step which depends on full specialist outputs in the team-lead's context.
+- **One-level subagent nesting** (both SDKs): no DAG depth. Trellis's wave dispatch cannot be expressed.
+- **No declared DAG** (both SDKs): the parent agent decides dispatch in-flight, not the user. Trellis's pre-declared `dependsOn[]` and visible wave panels would have to be reverse-engineered from event streams.
+- **No durable per-agent identity in their data model**: subagents are ephemeral config passed in per call. The "Maya earns XP, accumulates memory, levels up, has a trading card" mechanic has nowhere to live. You'd build it yourself in your DB — at which point what does the SDK save you?
+- **Auto-managed prompt caching**: no `cache_control` directive control. Loses the static-prefix/variable-suffix discipline that's a real cost lever for Trellis.
+- **Cursor SDK is coding-shaped**: codebase indexing, auto-PR, MCP tools defaulted to dev tools — features Trellis users (marketers, consultants) can't use.
+
+The borrowable patterns (MCP as protocol, Skills format for archetype packaging, sandboxed-microVM runtime) all have non-SDK paths captured above.
 
 ### Scoped trust permission model
 

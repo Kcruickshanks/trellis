@@ -1,0 +1,12 @@
+{
+  "name": "team_lead_decision",
+  "input": {
+    "route": "direct",
+    "reasoning": "Greeting — no specialist work needed.",
+    "title": "Greeting",
+    "kickoffMessage": "Hey! Good to see you. What are you working on?",
+    "missingRole": "none",
+    "briefs": []
+  },
+  "note": "Hand-authored. Pure conversation case; the parser must handle empty briefs[] cleanly and treat missingRole=none as no gap."
+}

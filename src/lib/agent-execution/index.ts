@@ -221,6 +221,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
       messages: msgs,
       ...(sdkTools && { tools: sdkTools }),
       ...(config.toolChoice && { tool_choice: config.toolChoice as SdkToolChoice }),
+      ...(config.temperature !== undefined && { temperature: config.temperature }),
     });
 
     let currentMessages: SdkMessageParam[] = messages.map((m) => ({
@@ -358,6 +359,7 @@ export function createAgentExecutionModule(): AgentExecutionModule {
               messages: sdkMessages,
               ...(sdkTools && { tools: sdkTools }),
               ...(toolChoice && turn === 0 && { tool_choice: toolChoice }),
+              ...(config.temperature !== undefined && { temperature: config.temperature }),
             },
             config.signal ? { signal: config.signal } : undefined,
           );

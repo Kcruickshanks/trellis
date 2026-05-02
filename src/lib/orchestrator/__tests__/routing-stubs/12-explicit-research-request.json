@@ -1,0 +1,21 @@
+{
+  "name": "team_lead_decision",
+  "input": {
+    "route": "dispatch",
+    "reasoning": "Explicit 'do research' on a current product lineup — Researcher dispatch.",
+    "title": "Current MacBook research",
+    "kickoffMessage": "I'll have Riley dig into the current MacBook lineup and surface what fits BI dev plus agentic team work.",
+    "missingRole": "none",
+    "briefs": [
+      {
+        "agentId": "researcher",
+        "agentName": "Riley",
+        "task": "Research the current MacBook lineup and identify which models suit heavy BI dev work and Claude-Code-style agentic team app development.",
+        "focus": "Compare current models on the dimensions that matter for the user's stated workloads — CPU, memory, thermal headroom, longevity, price-performance.",
+        "avoidance": "Do not invent specific model names, year ranges, or chip generations the user did not provide. Mirror the user's framing ('current') verbatim and let the verification pass establish what 'current' is today.",
+        "relevantContext": "User does heavy BI dev (BigQuery / dashboards) and builds agentic team apps (Claude Code style)."
+      }
+    ]
+  },
+  "note": "Hand-authored. This is the HAR1 macbook query — the misroute fixture. Stub represents the CORRECT Haiku response (dispatch researcher), so when Tier 0.1 prompt-tightening lands, this stub keeps passing. Lock for the bug."
+}

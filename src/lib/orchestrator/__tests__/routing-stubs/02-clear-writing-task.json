@@ -1,0 +1,29 @@
+{
+  "name": "team_lead_decision",
+  "input": {
+    "route": "dispatch",
+    "reasoning": "Explicit blog request; pipeline researcher then writer.",
+    "title": "Renewable energy blog",
+    "kickoffMessage": "I'll have Riley pull together what matters about renewable energy, then Morgan will draft the post.",
+    "missingRole": "none",
+    "briefs": [
+      {
+        "agentId": "researcher",
+        "agentName": "Riley",
+        "task": "Research the current state of renewable energy — adoption rates, leading technologies, recent policy shifts.",
+        "focus": "Surface 3-5 angles a writer can build a piece around. Headers + bullets.",
+        "avoidance": "Do not draft prose; leave that to the writer.",
+        "downstreamNote": "Morgan will turn your findings into a blog post."
+      },
+      {
+        "agentId": "writer",
+        "agentName": "Morgan",
+        "task": "Write a blog post about renewable energy.",
+        "focus": "Conversational tone, 600-800 words, build on Riley's research.",
+        "avoidance": "Do not redo research; use what Riley provides.",
+        "dependsOn": ["researcher"]
+      }
+    ]
+  },
+  "note": "Hand-authored. Two-brief pipeline with dependsOn — exercises the dependsOn validation path in parseTeamLeadDecision."
+}

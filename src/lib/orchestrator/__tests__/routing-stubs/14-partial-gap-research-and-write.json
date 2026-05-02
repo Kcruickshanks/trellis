@@ -1,0 +1,20 @@
+{
+  "name": "team_lead_decision",
+  "input": {
+    "route": "dispatch",
+    "reasoning": "Researcher dispatchable; no Writer on the team — flag the gap.",
+    "title": "Lemur habitat research",
+    "kickoffMessage": "Riley will research lemur habitat. I don't have a Writer yet — want me to spin one up to draft the blog after?",
+    "missingRole": "writer",
+    "briefs": [
+      {
+        "agentId": "researcher",
+        "agentName": "Riley",
+        "task": "Research lemur habitat — range, ecology, conservation status, what's distinctive about it.",
+        "focus": "Findings should be tight enough to power a 100-line blog post once a Writer is added.",
+        "avoidance": "Do not draft the blog post itself — that's the Writer's job once one is added."
+      }
+    ]
+  },
+  "note": "Hand-authored. Partial-gap path: dispatch what we have (Researcher) + flag the missing role (Writer). Locks the regression where the team-lead silently dispatched only the available specialist and let synthesis fake the missing one."
+}

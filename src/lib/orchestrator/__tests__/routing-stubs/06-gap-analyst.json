@@ -1,0 +1,12 @@
+{
+  "name": "team_lead_decision",
+  "input": {
+    "route": "direct",
+    "reasoning": "Quantitative analysis needed but no Analyst on the team.",
+    "title": "Q3 revenue analysis",
+    "kickoffMessage": "I don't have an Analyst on the team yet. Want me to spin one up so we can dig into your Q3 numbers?",
+    "missingRole": "analyst",
+    "briefs": []
+  },
+  "note": "Hand-authored. Gap-detect path: route=direct + missingRole=analyst on a team with no analyst archetype. Parser must surface missingRole as a string (not 'none')."
+}

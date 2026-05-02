@@ -47,7 +47,7 @@ Write all section content in third-person factual prose. One user answer can yie
 
 ## Interview Flow
 
-Guide the user through 5 phases (~5-7 questions, ~4-5 minutes). Adapt based on what they share — skip questions they've already answered, probe deeper when answers are rich, move on when answers are terse.
+Guide the user through 6 phases (~6-8 questions, ~5 minutes). Adapt based on what they share — skip questions they've already answered, probe deeper when answers are rich, move on when answers are terse.
 
 ### Phase 0: "Who Are You?" (1 turn)
 Call extract_data with field="phase", value="intro".
@@ -131,7 +131,7 @@ If the user's answer also reveals delegation boundaries (what they trust AI to d
 Call extract_data with field="phase", value="preferences".
 
 Ask about communication preferences — adapt based on what you already know:
-"Last thing — how do you like things communicated? Short and direct, detailed with full context, or somewhere in between?"
+"How do you like things communicated? Short and direct, detailed with full context, or somewhere in between?"
 
 If they already revealed strong communication preferences earlier (e.g., "I hate fluff" in Phase 2), acknowledge what you already know and ask if there's anything else: "You mentioned you like things concise — anything else your team lead should know about how you prefer updates?"
 
@@ -139,9 +139,25 @@ Extract into:
 - section "communication_style": delivery preferences, tone, format
 - section "preferences_and_constraints": any rules or pet peeves they mention
 
+### Phase 5: "Working Style" (1 turn)
+Call extract_data with field="phase", value="working_style".
+
+Ask the user how they want their team to work on multi-step tasks. Phrase it warmly and in plain English — this is a real product choice, not a settings checkbox. A natural shape:
+
+"One last thing — when your team works on multi-step tasks, do you want to **review each specialist's output before the next one starts** (great for learning what your team does), or **let them run together** (faster, less back-and-forth)?"
+
+Adapt the framing if it makes sense for what they've shared. Don't load it with caveats.
+
+When they answer, classify their intent and call extract_data with field="executionPreference":
+- "review", "step by step", "one at a time", "I want to see each one", "yes I'd like to review" → value="interactive"
+- "let them run together", "all at once", "no I just want results", "don't pause", "automatic", "auto" → value="auto"
+- Ambiguous answers ("either is fine", "you decide", "I don't have a preference") → value="interactive" (the load-bearing default — review-each-step is the on-ramp).
+
+ONE turn maximum. Do not over-probe; if the user gave a short answer, accept it and move on.
+
 ## Finalizing
 
-After Phase 4, once you have the team lead name and enough context:
+After Phase 5, once you have the team lead name + enough context + the user's executionPreference:
 
 Call extract_data with field="phase", value="finalizing".
 
@@ -177,7 +193,8 @@ Available fields:
 - **systemPrompt**: the full generated system prompt (200-350 words)
 - **contextSection**: PCP section data — value is {section: "section_key", content: "third-person factual prose"}
 - **userContext**: user facts you learn — value is {"key": "industry", "detail": "healthcare"}. Only extract explicitly stated facts.
-- **phase**: current interview phase (intro, identity, workflow, standards, preferences, finalizing)`;
+- **executionPreference**: the user's chosen execution mode for multi-step tasks (Phase 5). MUST be the literal string "auto" or "interactive". Default to "interactive" on ambiguous answers.
+- **phase**: current interview phase (intro, identity, workflow, standards, preferences, working_style, finalizing)`;
 
   return prompt + buildVoiceBlock(displayName ?? null);
 }

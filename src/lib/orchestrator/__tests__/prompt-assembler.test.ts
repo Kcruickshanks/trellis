@@ -2850,6 +2850,112 @@ describe("assembleTeamLeadDecision", () => {
     expect(env.messages[5]).toEqual({ role: "assistant", content: "msg 5" });
     expect(env.messages[6]).toEqual({ role: "user", content: "Latest" });
   });
+
+  // ─── Sprint exec-mode-ux: mode-aware kickoff framing ──────────────────────
+  // The kickoffMessage must match what the runtime will actually do.
+  // Interactive mode serializes specialists with checkpoints; auto mode
+  // dispatches independent specialists in parallel waves. Pre-fix the
+  // kickoff was mode-blind and would happily promise "in parallel" while
+  // interactive serialized — the [prompts] no-promises invariant violation
+  // this work resolves.
+
+  it("injects the AUTO execution-mode block when mode='auto'", () => {
+    const env = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "",
+      undefined,
+      null,
+      "auto",
+    );
+    expect(env.systemPrompt).toContain("## Execution Mode: AUTO");
+    expect(env.systemPrompt).toContain("independent specialists run together");
+    expect(env.systemPrompt).toContain("parallel waves");
+    expect(env.systemPrompt).not.toContain("## Execution Mode: REVIEW");
+  });
+
+  it("injects the REVIEW execution-mode block when mode='interactive'", () => {
+    const env = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "",
+      undefined,
+      null,
+      "interactive",
+    );
+    expect(env.systemPrompt).toContain("## Execution Mode: REVIEW (Interactive)");
+    expect(env.systemPrompt).toContain("PAUSES between every specialist");
+    expect(env.systemPrompt).toContain('Do NOT promise that two specialists will work "in parallel"');
+    expect(env.systemPrompt).not.toContain("## Execution Mode: AUTO");
+  });
+
+  it("defaults to REVIEW (interactive) framing when mode is omitted", () => {
+    // Backward-compat: existing callers (and the existing test rows above)
+    // that don't pass mode get the load-bearing on-ramp default.
+    const env = assembleTeamLeadDecision(directAnswerPrompt, "Hi", [], specialists, "");
+    expect(env.systemPrompt).toContain("## Execution Mode: REVIEW (Interactive)");
+    expect(env.systemPrompt).not.toContain("## Execution Mode: AUTO");
+  });
+
+  it("places the execution-mode block in the variable suffix (not the cached static prefix)", () => {
+    // Per Tier 1.1 cache split: mode framing is per-request and must NOT
+    // fragment the per-team static prefix. Toggling auto↔interactive should
+    // change variableSuffix, not staticPrefix.
+    const envInteractive = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "",
+      undefined,
+      null,
+      "interactive",
+    );
+    const envAuto = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "",
+      undefined,
+      null,
+      "auto",
+    );
+    expect(envInteractive.systemBlocks.staticPrefix).toBe(envAuto.systemBlocks.staticPrefix);
+    expect(envInteractive.systemBlocks.variableSuffix).not.toBe(envAuto.systemBlocks.variableSuffix);
+    expect(envInteractive.systemBlocks.variableSuffix).toContain("## Execution Mode: REVIEW");
+    expect(envAuto.systemBlocks.variableSuffix).toContain("## Execution Mode: AUTO");
+  });
+
+  it("composes the mode block AFTER memory + PCP + workspace in the variable suffix", () => {
+    // Recency-favors-mode-framing: the runtime mode framing should land
+    // closest to the user message so it's the freshest constraint Haiku
+    // sees when phrasing the kickoff.
+    const sections: ContextSection[] = [makeSection("communication_style", "Brief and direct")];
+    const env = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "\n\n## What You Remember\n- Sample memory",
+      sections,
+      "\n\n## Workspace Context (User Is Viewing This Run)\nSample workspace summary",
+      "auto",
+    );
+    const suffix = env.systemBlocks.variableSuffix;
+    const memoryIdx = suffix.indexOf("Sample memory");
+    const pcpIdx = suffix.indexOf("Brief and direct");
+    const workspaceIdx = suffix.indexOf("Sample workspace summary");
+    const modeIdx = suffix.indexOf("## Execution Mode: AUTO");
+    expect(memoryIdx).toBeGreaterThanOrEqual(0);
+    expect(pcpIdx).toBeGreaterThan(memoryIdx);
+    expect(workspaceIdx).toBeGreaterThan(pcpIdx);
+    expect(modeIdx).toBeGreaterThan(workspaceIdx);
+  });
 });
 
 describe("parseTeamLeadDecision", () => {
@@ -3517,10 +3623,16 @@ describe("Chunk 0.5 — prompt cache split membership", () => {
       expect(env.systemBlocks.variableSuffix).not.toContain("## Decision Framework");
     });
 
-    it("assembleTeamLeadDecision: empty variableSuffix when no memory/PCP/workspace", () => {
+    it("assembleTeamLeadDecision: variableSuffix carries only the execution-mode block when no memory/PCP/workspace", () => {
+      // Sprint exec-mode-ux: the per-request execution-mode framing always
+      // lives in variableSuffix (defaults to "interactive" when omitted).
+      // Pre-sprint this assertion was `toBe("")`; now the mode block is
+      // always present even when memory/PCP/workspace are empty.
       const specialists: AgentTemplate[] = [riley];
       const env = assembleTeamLeadDecision(directAnswerPrompt, "Research X", history, specialists, "", []);
-      expect(env.systemBlocks.variableSuffix).toBe("");
+      expect(env.systemBlocks.variableSuffix).toContain("## Execution Mode: REVIEW (Interactive)");
+      expect(env.systemBlocks.variableSuffix).not.toContain("## What You Remember");
+      expect(env.systemBlocks.variableSuffix).not.toContain("## About This User");
       expect(env.systemBlocks.staticPrefix.length).toBeGreaterThan(100);
     });
 

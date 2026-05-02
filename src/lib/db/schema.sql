@@ -15,6 +15,15 @@ CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   anonymous_id TEXT UNIQUE NOT NULL,
   context JSONB DEFAULT '{}'::jsonb,
+  -- Sprint 9a: Supabase Auth ID (email/password sign-in)
+  auth_id UUID UNIQUE,
+  -- Phase 9b/Display Name fix: preferred name extracted from onboarding interview
+  display_name TEXT,
+  -- Sprint exec-mode-ux (2026-05-02): user's chosen execution mode for multi-step
+  -- tasks. NULL = no preference set yet (chat route falls back to "interactive").
+  -- CHECK enforces the closed enum at the DB layer; widen via migration when
+  -- BM-Core renames to auto|brainstorm.
+  execution_preference TEXT CHECK (execution_preference IS NULL OR execution_preference IN ('auto', 'interactive')),
   created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
 );
 

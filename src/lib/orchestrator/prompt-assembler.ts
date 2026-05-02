@@ -423,6 +423,42 @@ export function buildProjectContextBlock(
 }
 
 /**
+ * Build the per-request execution-mode framing for `assembleTeamLeadDecision`.
+ *
+ * The runtime branches on `executionMode` in `workflow.ts`: in `auto` mode,
+ * multi-brief waves dispatch in parallel via `dispatchSpecialistTeamStep`;
+ * in `interactive` mode, EVERY brief runs sequentially via
+ * `dispatchSpecialistStep` with a checkpoint between each. The team lead's
+ * `kickoffMessage` describes the plan to the user — and previously did NOT
+ * know which mode the runtime would use, so it would happily promise
+ * "Alex and Jordan will work in parallel" while interactive mode serialized
+ * them. That violated the [prompts] no-promises invariant on every multi-step
+ * interactive dispatch.
+ *
+ * This block tells the team lead WHICH mode applies so the kickoffMessage
+ * matches what the runtime will actually do. Lives in the variable suffix
+ * (not the static prefix) so toggling auto↔interactive doesn't fragment the
+ * per-team prompt-cache prefix.
+ */
+function buildExecutionModeBlock(mode: "auto" | "interactive"): string {
+  if (mode === "auto") {
+    return `\n\n## Execution Mode: AUTO
+
+The user has chosen auto mode — independent specialists run together. When you write the \`kickoffMessage\`:
+- It's truthful to describe parallel waves: *"Maya researches first; Alex and Jordan will work in parallel from her findings."*
+- Describe the FULL plan including any parallel waves.
+- Do NOT promise "you'll review between each step" — there are no checkpoints.`;
+  }
+  // interactive — load-bearing default for users who chose review-each-step
+  return `\n\n## Execution Mode: REVIEW (Interactive)
+
+The user has chosen review mode — the runtime PAUSES between every specialist for the user to review and continue. When you write the \`kickoffMessage\`:
+- Describe what the FIRST specialist will do; it's fine to mention what comes after, but frame it as sequential ("once you continue, I'll hand off to Alex").
+- Do NOT promise that two specialists will work "in parallel" or "at the same time" — even when their briefs are independent, the runtime serializes them with checkpoints in this mode.
+- A line like *"I'll start with Maya's research and hand back for your review before the next step"* is the right shape.`;
+}
+
+/**
  * Build the agent identity portion of a system prompt — the per-agent prefix
  * that comes before archetype protocol + Platform Context. This is the
  * interview-derived identity ("You are Maya, a researcher specializing in
@@ -1319,6 +1355,7 @@ export function assembleTeamLeadDecision(
   memoryBlock: string,
   contextSections?: ContextSection[],
   workspaceSummary?: string | null,
+  executionMode?: "auto" | "interactive",
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: 'tool'; name: string } } {
   // Tier 1.1 — Anthropic prompt cache split.
   // `staticPrefix` is byte-stable per team: directPrompt (built from team
@@ -1565,12 +1602,17 @@ A 4-7 word label that captures the SUBSTANCE of the request, used as the workspa
       : history;
 
   // Build the per-request variable suffix after the static framework.
-  // Order: memory → PCP → workspaceSummary so the most recent context
-  // (workspaceSummary) lands closest to the user message for attention.
+  // Order: memory → PCP → workspaceSummary → execution-mode framing so the
+  // most recent context (workspace + mode framing) lands closest to the user
+  // message. Execution-mode lives in the variable suffix (not the static
+  // prefix) so toggling auto↔interactive doesn't fragment the per-team cache
+  // — the mode block is a few extra uncached bytes per request, not a new
+  // cache key.
   const variableParts: string[] = [];
   if (memoryBlock) variableParts.push(memoryBlock);
   if (contextSections && contextSections.length > 0) variableParts.push(buildPcpBlock(contextSections));
   if (workspaceSummary) variableParts.push(workspaceSummary);
+  variableParts.push(buildExecutionModeBlock(executionMode ?? "interactive"));
   const variableSuffix = variableParts.join("");
 
   return {

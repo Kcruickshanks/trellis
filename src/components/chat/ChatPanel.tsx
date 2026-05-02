@@ -14,6 +14,7 @@ import { createSseProcessor } from "./sse-processor";
 import { saveWdkCursor, restoreWdkCursor } from "./wdk-cursor-store";
 import { isTerminalRunStatus } from "./realtime-reconnect-decision";
 import { useWorkflowRunRealtimeTrigger } from "@/hooks/use-workflow-run-realtime-trigger";
+import { ExecutionModeToggle } from "@/components/workspace/ExecutionModeToggle";
 
 interface ApiMessage {
   id: string;
@@ -1257,19 +1258,26 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
   return (
     <div className="flex flex-col h-full">
       <div ref={scrollAreaRef} className="relative flex-1 overflow-y-auto px-4 py-6">
-        {/* Workspace panel toggle */}
-        <button
-          onClick={togglePanel}
-          className="absolute top-3 right-3 z-10 p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors"
-          style={{ transitionDuration: "var(--duration-micro)" }}
-          aria-label={panelOpen ? "Close workspace panel" : "Open workspace panel"}
-          title={panelOpen ? "Close workspace" : "Open workspace"}
-        >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <rect x="1" y="2" width="14" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.5" />
-            <line x1="10" y1="2" x2="10" y2="14" stroke="currentColor" strokeWidth="1.5" />
-          </svg>
-        </button>
+        {/* Sprint exec-mode-ux: chat-header controls. Execution-mode toggle
+            sits to the LEFT of the workspace toggle so the user can flip
+            modes mid-conversation without opening the workspace panel.
+            Both toggles bind to the same panel-store; the mode toggle
+            additionally hydrates from + writes to the server preference. */}
+        <div className="absolute top-3 right-3 z-10 flex items-center gap-2">
+          <ExecutionModeToggle />
+          <button
+            onClick={togglePanel}
+            className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-bg-surface transition-colors"
+            style={{ transitionDuration: "var(--duration-micro)" }}
+            aria-label={panelOpen ? "Close workspace panel" : "Open workspace panel"}
+            title={panelOpen ? "Close workspace" : "Open workspace"}
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="1" y="2" width="14" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.5" />
+              <line x1="10" y1="2" x2="10" y2="14" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+          </button>
+        </div>
         <div className="mx-auto max-w-3xl space-y-6">
           {resumeRunId && (
             <ResumeBanner

@@ -25,11 +25,11 @@ const EXTRACT_TOOL: Tool = {
         type: "string",
         enum: ["name", "archetype", "avatarEmoji", "personalitySummary", "domain",
                "systemPrompt", "agentStructure", "contextSection", "userContext", "phase",
-               "taskFamily", "userName"],
+               "taskFamily", "userName", "executionPreference"],
         description: "The type of data being extracted.",
       },
       value: {
-        description: "The extracted value. String for simple fields. Object for contextSection ({section, content}), userContext ({key, detail}), and agentStructure.",
+        description: "The extracted value. String for simple fields. Object for contextSection ({section, content}), userContext ({key, detail}), and agentStructure. For executionPreference, value MUST be the string 'auto' or 'interactive'.",
       },
     },
     required: ["field", "value"],
@@ -227,6 +227,19 @@ export function createAgentManagementModule(db: Database, agentExecution: AgentE
         } else if (field === "taskFamily") {
           updatedExtractedData.taskFamily = value;
           yield { type: "extraction", field: "taskFamily", value };
+        } else if (field === "executionPreference") {
+          // Sprint exec-mode-ux: validate against the enum at the module
+          // boundary. Sonnet's tool schema instructs auto|interactive but
+          // doesn't enforce — same pattern as archetype lowercase normalization.
+          const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+          if (raw === "auto" || raw === "interactive") {
+            updatedExtractedData.executionPreference = raw;
+            yield { type: "user_preference_update", key: "executionPreference", value: raw };
+          } else {
+            console.warn(
+              `[interview] ignored invalid executionPreference: "${String(value)}" (expected "auto" or "interactive")`,
+            );
+          }
         } else {
           updatedExtractedData[field] = value;
           cardUpdate[field] = value;

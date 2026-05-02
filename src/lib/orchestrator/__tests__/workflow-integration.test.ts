@@ -166,6 +166,7 @@ function makeContext(overrides: Partial<RunContext> = {}): RunContext {
     memoryQuery: "Test user message",
     priorWorkByAgent: [],
     priorRunOutputs: [],
+    executionMode: "auto",
     ...overrides,
   };
 }

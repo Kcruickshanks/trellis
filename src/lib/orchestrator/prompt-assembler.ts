@@ -1320,11 +1320,17 @@ export function assembleTeamLeadDecision(
   contextSections?: ContextSection[],
   workspaceSummary?: string | null,
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: 'tool'; name: string } } {
+  // Tier 1.1 — Anthropic prompt cache split.
+  // `staticPrefix` is byte-stable per team: directPrompt (built from team
+  // roster) + specialist roster with triggers + Archetype Reference +
+  // Decision Framework + Examples. Caches across every request that
+  // touches the same team. `variableSuffix` carries memory + PCP +
+  // workspaceSummary, all of which vary per request and live AFTER the
+  // static framework so recency favors them just before the user message.
+  // Splitting here cuts ~500-1000ms off warm-path decideRoute calls; the
+  // pre-Tier-1.1 behavior put everything in staticPrefix and missed the
+  // cache on every call because the bytes shifted with memory/PCP.
   let systemPrompt = directPrompt;
-
-  if (memoryBlock) systemPrompt += memoryBlock;
-  if (contextSections && contextSections.length > 0) systemPrompt += buildPcpBlock(contextSections);
-  if (workspaceSummary) systemPrompt += workspaceSummary;
 
   // Specialist roster with triggers — same format the router used at router.ts:40-49
   const agentDescriptions =
@@ -1558,8 +1564,17 @@ A 4-7 word label that captures the SUBSTANCE of the request, used as the workspa
       ? [...history.slice(0, 2), ...history.slice(-8)]
       : history;
 
+  // Build the per-request variable suffix after the static framework.
+  // Order: memory → PCP → workspaceSummary so the most recent context
+  // (workspaceSummary) lands closest to the user message for attention.
+  const variableParts: string[] = [];
+  if (memoryBlock) variableParts.push(memoryBlock);
+  if (contextSections && contextSections.length > 0) variableParts.push(buildPcpBlock(contextSections));
+  if (workspaceSummary) variableParts.push(workspaceSummary);
+  const variableSuffix = variableParts.join("");
+
   return {
-    ...makeEnvelope(systemPrompt, "", [...recentHistory, { role: 'user', content: message }]),
+    ...makeEnvelope(systemPrompt, variableSuffix, [...recentHistory, { role: 'user', content: message }]),
     tool: TEAM_LEAD_DECISION_TOOL,
     toolChoice: { type: 'tool', name: 'team_lead_decision' },
   };

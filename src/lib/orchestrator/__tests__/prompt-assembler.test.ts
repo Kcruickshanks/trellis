@@ -3481,8 +3481,43 @@ describe("Chunk 0.5 — prompt cache split membership", () => {
     });
   });
 
-  describe("Routing-decision assemblers (variableSuffix is empty for v1)", () => {
-    it("assembleTeamLeadDecision puts everything in staticPrefix, suffix is empty", () => {
+  describe("Routing-decision assemblers — cache split (Tier 1.1)", () => {
+    it("assembleTeamLeadDecision: team-stable framework in staticPrefix; memory/PCP/workspace in variableSuffix", () => {
+      const specialists: AgentTemplate[] = [riley];
+      const sectionsWithContent = [makeSection("identity", "Marketing director")];
+      const env = assembleTeamLeadDecision(
+        directAnswerPrompt,
+        "Research X",
+        history,
+        specialists,
+        "\n\n## What You Remember\n- User likes data viz",
+        sectionsWithContent,
+        "\n\n## Workspace Context\nUser is viewing run 42",
+      );
+
+      // Static prefix carries team-stable content: directPrompt + roster +
+      // Decision Framework + Examples. Caches across requests in this team.
+      expect(env.systemBlocks.staticPrefix).toContain("## Decision Framework");
+      expect(env.systemBlocks.staticPrefix).toContain("## Your Specialists");
+      expect(env.systemBlocks.staticPrefix).toContain("## Archetype Reference");
+      expect(env.systemBlocks.staticPrefix).toContain("## Examples");
+
+      // Variable suffix carries per-request context: memory + PCP + workspace.
+      expect(env.systemBlocks.variableSuffix).toContain("## What You Remember");
+      expect(env.systemBlocks.variableSuffix).toContain("## About This User");
+      expect(env.systemBlocks.variableSuffix).toContain("User is viewing run 42");
+
+      // Cross-contamination check — putting volatile content in staticPrefix
+      // would invalidate the cache on every call. ("## Workspace" alone would
+      // false-match the framework's "## Workspace Continuations" subsection,
+      // so assert on the per-request workspaceSummary content instead.)
+      expect(env.systemBlocks.staticPrefix).not.toContain("## What You Remember");
+      expect(env.systemBlocks.staticPrefix).not.toContain("## About This User");
+      expect(env.systemBlocks.staticPrefix).not.toContain("User is viewing run 42");
+      expect(env.systemBlocks.variableSuffix).not.toContain("## Decision Framework");
+    });
+
+    it("assembleTeamLeadDecision: empty variableSuffix when no memory/PCP/workspace", () => {
       const specialists: AgentTemplate[] = [riley];
       const env = assembleTeamLeadDecision(directAnswerPrompt, "Research X", history, specialists, "", []);
       expect(env.systemBlocks.variableSuffix).toBe("");

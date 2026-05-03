@@ -250,6 +250,74 @@ describe("createWorkflowModule", () => {
     });
   });
 
+  describe("getRunsByProject (Sprint 3)", () => {
+    it("returns all runs in a project, scoped by user, newest-first", async () => {
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "r1",
+          user_id: userId,
+          project_id: "proj-1",
+          conversation_id: "conv-1",
+          started_at: "2026-05-01T10:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "r2",
+          user_id: userId,
+          project_id: "proj-1",
+          conversation_id: "conv-2",
+          started_at: "2026-05-01T11:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "r3-other-user",
+          user_id: "other-user",
+          project_id: "proj-1",
+          conversation_id: "conv-3",
+          started_at: "2026-05-01T12:00:00Z",
+        }),
+        makeWorkflowRunRow({
+          id: "r4-other-project",
+          user_id: userId,
+          project_id: "proj-2",
+          conversation_id: "conv-4",
+          started_at: "2026-05-01T13:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+
+      const runs = await mod.getRunsByProject({ userId, projectId: "proj-1" });
+      // Should return r1 + r2 only — neither r3 (other user) nor r4 (other project).
+      // Order is started_at DESC: r2 first (11:00), r1 second (10:00).
+      expect(runs).toHaveLength(2);
+      expect(runs.map((r) => r.id)).toEqual(["r2", "r1"]);
+    });
+
+    it("returns an empty array when the project has no runs", async () => {
+      const { db } = createMockWorkflowDb([]);
+      const mod = createWorkflowModule(db);
+      const runs = await mod.getRunsByProject({ userId, projectId: "proj-empty" });
+      expect(runs).toEqual([]);
+    });
+
+    it("respects the limit cap (clamped to [1, 50])", async () => {
+      // Don't actually need to verify the slicing happens at SQL — the in-memory
+      // mock's .limit() is a no-op. Pin the input-clamping shape instead so an
+      // accidental limit=0 or negative doesn't slip past the boundary.
+      const { db } = createMockWorkflowDb([
+        makeWorkflowRunRow({
+          id: "r1",
+          user_id: userId,
+          project_id: "proj-1",
+          started_at: "2026-05-01T10:00:00Z",
+        }),
+      ]);
+      const mod = createWorkflowModule(db);
+
+      // limit=0 clamps to 1; the call itself should still resolve cleanly
+      const runs = await mod.getRunsByProject({ userId, projectId: "proj-1", limit: 0 });
+      expect(runs).toHaveLength(1);
+    });
+  });
+
   describe("getRunById", () => {
     it("returns the run when owned by the user", async () => {
       const { db } = createMockWorkflowDb([

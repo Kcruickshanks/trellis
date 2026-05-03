@@ -2,6 +2,28 @@ import { NextRequest, NextResponse } from "next/server";
 import { projectModule } from "@/lib/modules";
 import { getAuthenticatedUser } from "@/lib/supabase/get-user";
 
+/** GET /api/projects/[id] — fetch a single project (Sprint 3) */
+export async function GET(
+  _req: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  try {
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+    }
+    const { id: projectId } = await params;
+    const project = await projectModule.getProject(projectId);
+    if (!project || project.userId !== user.id) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
+    return NextResponse.json({ project });
+  } catch (error) {
+    console.warn("[api] route error:", error instanceof Error ? error.message : error);
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  }
+}
+
 /** PATCH /api/projects/[id] — rename or update a project */
 export async function PATCH(
   req: NextRequest,

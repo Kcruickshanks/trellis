@@ -20,6 +20,13 @@ interface WorkspaceState {
    * refresh" UX gap.
    */
   conversationListVersion: number;
+  /**
+   * Sprint 3: counter bumped when the sidebar's projects list may be stale —
+   * a new project was just created via the creation drawer, or a project was
+   * renamed/deleted. The sidebar's Projects section reads this as a useEffect
+   * dep and re-fetches `/api/projects`. Same shape as `conversationListVersion`.
+   */
+  projectListVersion: number;
   onboardingDismissed: boolean;
   setActiveProject: (id: string, name?: string) => void;
   setDefaultProjectId: (id: string) => void;
@@ -27,6 +34,7 @@ interface WorkspaceState {
   toggleSection: (section: "chats" | "team") => void;
   bumpTeamVersion: () => void;
   bumpConversationList: () => void;
+  bumpProjectList: () => void;
   dismissOnboarding: () => void;
 }
 
@@ -40,6 +48,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       sidebarSections: { chats: true, team: true },
       teamVersion: 0,
       conversationListVersion: 0,
+      projectListVersion: 0,
       onboardingDismissed: false,
 
       setActiveProject: (id, name) =>
@@ -48,6 +57,8 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       bumpTeamVersion: () => set((state) => ({ teamVersion: state.teamVersion + 1 })),
       bumpConversationList: () =>
         set((state) => ({ conversationListVersion: state.conversationListVersion + 1 })),
+      bumpProjectList: () =>
+        set((state) => ({ projectListVersion: state.projectListVersion + 1 })),
 
       toggleSidebar: () =>
         set((state) => ({ sidebarExpanded: !state.sidebarExpanded })),

@@ -44,6 +44,7 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Option C Chunk 4 — Stage 3.5 integration tests — 2026-04-30](#option-c-chunk-4--stage-35-integration-tests--2026-04-30)
 - [Chat-latency hotfix — eval framework + tool schema slim + route-misclass fix + cache split — 2026-05-02](#chat-latency-hotfix--eval-framework--tool-schema-slim--route-misclass-fix--cache-split--2026-05-02)
 - [Sprint exec-mode-ux — truthful kickoff phrasing + visible toggle + onboarding beat + persistence — 2026-05-02](#sprint-exec-mode-ux--truthful-kickoff-phrasing--visible-toggle--onboarding-beat--persistence--2026-05-02)
+- [Sprint 3 — Project-as-Homepage — 2026-05-03](#sprint-3--project-as-homepage--2026-05-03)
 
 ---
 
@@ -972,5 +973,107 @@ These two fixes establish two more invariants on the `[hitl]` ⭐ entry: (d) syn
 - **Sprint V (Verification Loop)**: specialists asking the user mid-dispatch via `ask_user` is a third mode-shaped concern. Having a clean `executionMode` threading pattern through `RoutingContext → assembleTeamLeadDecision` means Sprint V can add its own mode-affecting context (e.g., `verificationCadence`) on the same path without re-architecting.
 - **Sprint 3 (Projects)**: project-level preferences land soon. The pattern of "user-scoped + project-overridable" can ride this column's storage shape (later: add `projects.execution_preference_override` and merge at `RoutingContext` build time).
 
+---
 
+## Sprint 3 — Project-as-Homepage — 2026-05-03
 
+Reshapes Trellis's information architecture from "chat is the homepage" to "project is the workspace." Phase 9b made projects a topic-grouping primitive (sidebar dropdown filter); Sprint 3 promotes them to the visible top-level surface where ongoing work lives. Single squash commit on `feat/project-as-homepage` (PR #37 → main).
+
+### Why now (architectural sequencing)
+
+Three forces converged:
+
+1. **Silent project-context injection was already shipped.** Chunk 0.6 (2026-04-25) wired `projects.description` end-to-end through `/api/chat → wdk-runner → workflow-steps → assembleAgentHandoff → buildProjectContextBlock` — every agent's system prompt at dispatch picks up `## Project Context\nYou're working in the user's "[Name]" project. [optional brief.]`. The plumbing was live; the *capture surface* was missing. Today's modal labeled the field generically; most users skipped it. Making the project visible (homepage) and editable (click-to-edit) gives users a reason to write a brief that's worth injecting.
+
+2. **Sprints 4–7 needed a project surface to land on.** Drive folders scoped per project, runtime artifacts scoped per project, integration permission grants scoped per project. Without Sprint 3 first, every later sprint reinvents project-scoping or piles features into the chat surface.
+
+3. **Tester mental model.** Users with 3+ projects want to organize ongoing work, not chase chats around a dropdown. The "team adapts contextually" promise is invisible until the user can see where one project ends and another begins.
+
+### Locked product decisions (post-AskUserQuestion review with Kyle, 2026-05-02)
+
+| Question | Recommended | Chosen | Rationale |
+|---|---|---|---|
+| Homepage default | Editorial workspace (dashboard-style; no chat input) | ✓ | Chat input on the homepage signals "this is just chat with a label." Editorial dashboard signals "this is your workspace; chats are activity within it." Aligns with positioning shift. |
+| Project creation flow | Side-drawer conversational | ✓ | Component-shape reused for BM-Core's pre-brief clarifying questions later — single drawer pattern, two use-cases. |
+| `context_brief` schema | Reuse `description` | ✓ | Zero migration. Chunk 0.6 plumbing already injects `description` as `projectBrief`. UI relabel: "Description" → "What's this project about?" |
+| Sidebar disclosure | Active-project-only auto-expanded | ✓ | Quiet at 8+ projects; matches today's section-collapse pattern. |
+
+### What ships
+
+**`/project/[id]` editorial homepage** (`src/app/project/[id]/page.tsx` + `error.tsx`):
+- `ProjectHeader`: Fraunces 32px display project name, em-dash divider, click-to-edit brief in DM Sans body styling. Right-aligned `[Workspace ▷]` toggle docks the existing `WorkspacePanel`. No other chrome — project settings (rename/archive/delete) deferred to Sprint 3.1.
+- `EditableProjectBrief` (the click-to-edit affordance): hover reveals a 1px sage hairline + tiny italic Fraunces "Edit" word (top-right) — same visual vocabulary as `/memory`'s "let go" affordance. Click → prose becomes a textarea in identical typography (no font/size shift). Save (Cmd/Ctrl+Enter or button) PATCHes `/api/projects/[id]`, optimistic UI update, transitions back to view in 200ms. Empty-brief case: hover shows italic "Add a project brief" placeholder; click opens empty editor.
+- `EmptyState`: "fresh canvas" treatment for projects with no chats AND no runs. De-italicized headline (Fraunces medium 22px, was italic 20px) + body copy that doesn't quote the description verbatim — earlier draft tried to inline `description` mid-sentence and produced grammatically broken output ("the team know this project's about This project will hold all Q3 Marketing..."); rewritten to "{lead} has your brief. Ask anything — the team will adapt." The brief is already rendered in `ProjectHeader` directly above, so quoting it again was redundant.
+- `QuickStart`: paired CTAs ("Start a chat" / "What can my team do here?") with editorial section dividers (em-dash + label).
+- `RecentActivity`: feed of conversations + standalone runs in this project, sorted by recency. Each row clickable → `/chat?id=<conv>` (or run-pin via `panel-store.setPinnedForNextSend` for standalone runs). `formatTimeAgo` helper buckets times: just now / Nm ago / Nh ago / yesterday / Nd ago / Mon DD / Mon DD, YYYY.
+- `TeamHere`: sage-toned reinforcement card showing the team's avatars + names (specialists only; team lead is implicit) and the "Same team. Adapted to this project." copy that articulates the silent-injection invariant in plain language.
+- `WhatCanMyTeamDoModal`: per-archetype task starter list (Fraunces title + DM Sans body; per-archetype color discipline preserved). One-shot onboarding accelerator.
+
+**Sidebar reshape** (`src/components/sidebar/Sidebar.tsx`):
+- Phase 9b's `ProjectSwitcher` dropdown + flat `Chats` section retired. Component file kept as fallback (no longer mounted).
+- New Projects section: each project is a disclosure (▸/▾); active project auto-expands and renders its own `<ConversationList projectId={id} />`. `+` next to PROJECTS opens `ProjectCreationDrawer`. Switching project clears workspace panel state (Sprint 2 invariant preserved) and navigates to `/project/<id>`.
+- `ConversationList` accepts an optional `projectId` prop (defaults to `activeProjectId`) so the sidebar can render multiple lists, one per expanded project.
+- `Team` + `Memory` sections move below `Projects`. Collapsed-rail icon strip (56px) keeps the existing 💬/👥/➕/🌿/⚙ pattern.
+- Workspace store gains `projectListVersion` + `bumpProjectList()` mirroring `conversationListVersion` — drawer creates a project, bumps the counter, sidebar re-fetches.
+
+**`ProjectCreationDrawer`** (`src/components/project/ProjectCreationDrawer.tsx`):
+- Right-side drawer (Framer Motion slide-in 300ms ease, dimmed page behind). 3 prose fields: name (required), what's it about (required, `description` prefix), anything else the team should know (optional, appended).
+- `composeDescription(about, extra)` pure helper joins the two with a `\n\n` paragraph break — extracted to `utils.ts` for unit testability without `"use client"` imports. Empty extra collapses to single paragraph.
+- Submit → POST `/api/projects` → `setActiveProject(id, name)` → `bumpProjectList()` → toast → `router.push("/project/<id>")`. Cancel closes; no DB write.
+- Forward-compat: same drawer shape will host BM-Core's pre-brief clarifying questions. Single drawer pattern, two use-cases.
+
+**Backend additions:**
+- `workflowModule.getRunsByProject({ userId, projectId, limit? })` — single query against `workflow_runs.project_id` (already populated by chat route since Phase 9b). Limit clamped to [1, 50]. Hydrates specialist outputs the same way as `getRunsByConversation`.
+- `/api/projects/[id]/recent-activity` GET endpoint. Thin glue: auth → ownership check → parallel `conversationModule.listByProject` + `workflowModule.getRunsByProject` → call `composeActivityRows({ conversations, runs, limit })`. Pure-helper composition lives in sibling `compose.ts` (mirrors the `filter.ts` pattern from `/api/chat/stream`) so unit tests don't need Next.js scaffolding. Default project gets `includeUnassigned=true` to surface legacy null-`project_id` chats.
+- `/api/projects/[id]` GET added alongside existing PATCH/DELETE. (Project page fetches it on mount.)
+
+**SidebarLayout side-quest fix**:
+- Bug Kyle hit: `/settings` couldn't scroll. Root cause was *structural*, not Sprint-3-specific. `SidebarLayout`'s `<main>` had no overflow handling, so every page using the layout had to add its own `h-full overflow-y-auto` wrapper. `/memory` and `/project/[id]` did this correctly (memory even had a footgun comment about it). `/settings` tried with `flex-1 overflow-y-auto` — but `flex-1` was a no-op since `<main>` wasn't a flex container, and `overflow-y-auto` without a height constraint silently fails.
+- Fix: `<main>` becomes the canonical scroll container (`overflow-y-auto`). Pages render normal block content; if it exceeds viewport, `<main>` scrolls naturally. Eliminates the per-page footgun for any future page added under SidebarLayout.
+- Same-branch cleanups for consistency: `/settings` root → `min-h-full`; `/team` root → `h-full flex-col` (was `min-h-full`); `/memory` comment updated. `/chat` left alone (own internal scroll in ChatPanel; content is exactly `h-full` so `<main>` never overflows; no double-scroll risk).
+
+**Same-branch homepage typography polish** (per Kyle's feedback during testing):
+- `ProjectHeader` description: was Fraunces italic 16px pull-quote treatment. Punished readability on multi-sentence briefs (exactly the content type the new drawer captures). Switched to plain DM Sans 15px body styling — readable as a working brief, not a quote.
+- `EmptyState` headline ("A fresh canvas for your team."): was Fraunces italic 20px. Now Fraunces medium 22px no italic. Keeps the editorial heading moment without the readability penalty.
+- `EmptyState` body copy: rewritten to not quote the description verbatim (see EmptyState bullet above).
+- `/memory` page header (`SharedMemory.tsx:220-237`): same italic Fraunces pattern in a different component — de-italicized for parity, weight bumped 400 → 500 to compensate visually.
+
+### Architectural decisions deliberately NOT taken
+
+- **No `agents.project_id`.** Per `docs/roadmap-post-phase11.md` "No project-scoped specialists" — the team is shared across projects. Per-project adaptation rides on the silent-injection pipeline. Sprint 3 honors this. Casey is one entity who adapts contextually (writer for blog posts in Marketing Q3; writer for emails in Customer Outreach), not two separate Caseys.
+- **No `context_brief` column** separate from `description`. Reusing `description` keeps the user-visible label and the LLM-injected fragment as the same field — simpler model, zero migration, easier to reason about. If a future split becomes load-bearing (e.g., long-form description for marketing copy + short brief for prompts), add the column then.
+- **Workspace panel content stays chat-scoped** (not lifted to project-scope). The homepage's Recent Activity feed is the project-level surface in v1. Lifting `panel-store` to project-scope (panel shows all runs across all chats in the project) is meaningful UI work — defer to Sprint 3.5 if testers ask for it. Doubling the activity feed into the panel would add visual load without proportional value until users have ≥3 concurrent chats per project.
+- **URLs stay flat.** `/chat?id=X`, `/project/<id>`, `/team`, `/memory`. No nested `/project/<id>/chat?id=Y`. Active project tracked in `workspace-store` (today's pattern). Minimizes refactor risk; future sprints can change this if needed.
+- **No project settings page** (rename/archive/delete). Click-to-edit on the brief is shipped; the rest is Sprint 3.1 work.
+
+### Forward-compat notes (load-bearing for upcoming sprints)
+
+- **Sprint 4 (Tool Registry):** permission grants table can scope by `(user_id, project_id, scope)`. Project becomes the natural permission boundary.
+- **Sprint 5 (Runtime + Data Upload):** `/project/<id>` homepage extends with a Files section reusing the same shape as Recent Activity. Uploads scope to active project. Runtime artifacts attribute to project.
+- **Sprint 6 (Drive read-only):** Drive folder grants per project. Homepage section: "Files in Drive · 12 docs syncing."
+- **Sprint 7 (Write + integrations):** Notion DB grants, Slack channel scopes, Gmail label scopes — all per project. `WhatCanMyTeamDoModal` extends to show project-scoped integrations the team can use.
+- **Sprint V (Verification):** when an agent asks the user a question mid-dispatch, the question surfaces in the active project's chat. Project context is already in the agent's prompt, so the question is properly framed.
+- **Sprint BM-Core:** `ProjectCreationDrawer` becomes the reusable "your team is asking you something" drawer for pre-brief clarifying questions. The workspace panel's planned review→edit + inline editing surface lands inside the same panel that this sprint allows to mount on `/project/[id]`. Mode toggle (`auto | interactive` → `auto | brainstorm`) renames in place; mount points unchanged.
+- **Sprint BM-Graph (conditional):** if greenlit, the node-graph drawer pattern uses the same right-side drawer motion as `ProjectCreationDrawer` — one motion vocabulary across the product.
+
+### Tests + verification
+
+876 → 906 (+30 net) + 21 skipped + 10 todo (937 total).
+- 12 compose-helper tests (`compose.test.ts`): activity-row composition shape, conversation grouping, source count summing across runs, agent-name dedup, sort by recency, limit cap, fallback kickers, standalone-run row support.
+- 6 utils tests (`utils.test.ts`): `composeDescription` edge cases (whitespace, empty inputs, paragraph break) + `formatTimeAgo` time-bucket boundaries (60-min flip, day boundary, year boundary, invalid input).
+- 3 `getRunsByProject` workflow module tests (scoped-by-user, scoped-by-project, limit clamping).
+- All 876 prior tests still green. Typecheck clean. `next build` succeeds.
+
+### What stays out of scope
+
+- Project settings page (rename, edit name, archive, delete) → Sprint 3.1 (1-2 day follow-up; drawer reuse pattern).
+- Project-level workspace panel content → Sprint 3.5 (only if testers flag).
+- Project archiving / soft-delete, drag-to-reorder, cross-project search.
+- Per-project agent customization (covered architecturally by silent-injection invariant).
+- Mobile layout for project homepage (desktop-only baseline; chat is responsive elsewhere).
+- Project-scoped onboarding interview rewrite (Piece 7, conditional parallel-track).
+
+### Plan + commit references
+
+- Plan: `~/.claude/plans/sorry-continue-i-put-lazy-diffie.md`.
+- PR #37 (`feat/project-as-homepage` → `main`). Single squash commit at merge.

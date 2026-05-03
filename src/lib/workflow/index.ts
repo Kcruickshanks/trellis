@@ -347,6 +347,20 @@ export function createWorkflowModule(db: Database): WorkflowModule {
       return await Promise.all(runRows.map((r) => hydrateRun(r)));
     },
 
+    async getRunsByProject({ userId, projectId, limit }) {
+      const cap = Math.max(1, Math.min(limit ?? 20, 50));
+      const { data, error } = await db
+        .from("workflow_runs")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("project_id", projectId)
+        .order("started_at", { ascending: false })
+        .limit(cap);
+      if (error) throw new Error(`[workflow] getRunsByProject failed: ${error.message}`);
+      const runRows = (data ?? []) as WorkflowRunRow[];
+      return await Promise.all(runRows.map((r) => hydrateRun(r)));
+    },
+
     async getLatestForConversation({ userId, conversationId }) {
       const { data, error } = await db
         .from("workflow_runs")

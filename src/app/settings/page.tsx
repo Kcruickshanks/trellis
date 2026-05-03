@@ -132,7 +132,7 @@ function SettingsContent() {
         : "??";
 
   return (
-    <div className="flex-1 overflow-y-auto">
+    <div className="min-h-full">
       <div className="mx-auto max-w-2xl px-6 py-10">
         {/* Page header */}
         <h1 className="font-[family-name:var(--font-display)] text-2xl font-bold text-text-primary">

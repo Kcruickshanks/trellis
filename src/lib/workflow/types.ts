@@ -396,6 +396,16 @@ export interface WorkflowModule {
     userId: string;
     conversationId: string;
   }): Promise<WorkflowRun[]>;
+  /**
+   * Sprint 3: project-scoped run fetch for the homepage's recent-activity feed.
+   * Returns runs across all conversations within a project, newest-first.
+   * Hydrates specialist outputs the same way as getRunsByConversation.
+   */
+  getRunsByProject(input: {
+    userId: string;
+    projectId: string;
+    limit?: number;
+  }): Promise<WorkflowRun[]>;
   getLatestForConversation(input: {
     userId: string;
     conversationId: string;

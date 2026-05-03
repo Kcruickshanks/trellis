@@ -223,9 +223,8 @@ function Hero({
       <h1
         style={{
           fontFamily: "var(--font-display)",
-          fontStyle: "italic",
           fontSize: "20px",
-          fontWeight: 400,
+          fontWeight: 500,
           color: SAGE_DEEP,
           lineHeight: 1.5,
           margin: 0,

@@ -14,7 +14,17 @@ interface ConversationItem {
 
 const MAX_VISIBLE = 5;
 
-export function ConversationList() {
+interface ConversationListProps {
+  /**
+   * Sprint 3: optional override for which project's conversations to list.
+   * Defaults to the workspace store's activeProjectId so existing call sites
+   * keep their behavior. The new sidebar IA passes a fixed `projectId` per
+   * expanded project so each disclosure shows its own list.
+   */
+  projectId?: string;
+}
+
+export function ConversationList(props: ConversationListProps = {}) {
   return (
     <Suspense
       fallback={
@@ -25,14 +35,17 @@ export function ConversationList() {
         </div>
       }
     >
-      <ConversationListInner />
+      <ConversationListInner projectIdOverride={props.projectId} />
     </Suspense>
   );
 }
 
-function ConversationListInner() {
-  const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
+function ConversationListInner({ projectIdOverride }: { projectIdOverride?: string }) {
+  const storeActiveProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const defaultProjectId = useWorkspaceStore((s) => s.defaultProjectId);
+  // Per-disclosure render uses its own projectId; legacy single-list use
+  // (no prop passed) keeps reading the active project from the store.
+  const activeProjectId = projectIdOverride ?? storeActiveProjectId;
   // Bumped by the SSE processor when a new conversation is created
   // (conversation_id event) or a Haiku-generated title arrives
   // (decomposition event). Watching this means the sidebar updates live

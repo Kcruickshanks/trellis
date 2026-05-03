@@ -1,23 +1,31 @@
 "use client";
 
 import { usePanelStore } from "@/stores/panel-store";
+import { EditableProjectBrief } from "./EditableProjectBrief";
 
 /**
  * Sprint 3 — header for the project homepage.
  *
- * Fraunces 32px project name reads as a chapter title; the description below
- * is body-text styled (DM Sans, not italic) so it's actually readable as the
- * project's working brief — earlier pull-quote-italic treatment competed with
- * legibility for paragraph-length descriptions. The right-aligned [Workspace ▷]
- * button docks the existing WorkspacePanel.
+ * Fraunces 32px project name reads as a chapter title; the brief below is
+ * body-text styled (DM Sans, not italic) so it's actually readable as the
+ * project's working brief. Brief is click-to-edit with a hover-revealed sage
+ * affordance — see `EditableProjectBrief` for the inline-edit interaction.
+ * Right-aligned [Workspace ▷] button docks the existing WorkspacePanel.
  */
 
 interface ProjectHeaderProps {
+  projectId: string;
   name: string;
   description: string | null;
+  onDescriptionUpdated: (newDescription: string | null) => void;
 }
 
-export function ProjectHeader({ name, description }: ProjectHeaderProps) {
+export function ProjectHeader({
+  projectId,
+  name,
+  description,
+  onDescriptionUpdated,
+}: ProjectHeaderProps) {
   const panelOpen = usePanelStore((s) => s.panelOpen);
   const togglePanel = usePanelStore((s) => s.togglePanel);
 
@@ -31,14 +39,12 @@ export function ProjectHeader({ name, description }: ProjectHeaderProps) {
           >
             {name}
           </h1>
-          {description && (
-            <>
-              <div className="mt-3 mb-3 h-px w-8 bg-accent-soft/60" aria-hidden />
-              <p className="text-[15px] leading-relaxed text-text-secondary max-w-[64ch] whitespace-pre-line">
-                {description}
-              </p>
-            </>
-          )}
+          <div className="mt-3 mb-3 h-px w-8 bg-accent-soft/60" aria-hidden />
+          <EditableProjectBrief
+            projectId={projectId}
+            initialDescription={description}
+            onUpdated={onDescriptionUpdated}
+          />
         </div>
 
         <button

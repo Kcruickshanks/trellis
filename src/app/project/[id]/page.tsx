@@ -163,6 +163,16 @@ function ProjectContent() {
     setShowCapabilities(false);
   }, []);
 
+  // When the inline brief editor saves, update local state so the homepage's
+  // empty-state copy + header reflect the new brief without a full refetch.
+  // The PATCH itself happens inside EditableProjectBrief.
+  const handleDescriptionUpdated = useCallback(
+    (newDescription: string | null) => {
+      setProject((prev) => (prev ? { ...prev, description: newDescription } : prev));
+    },
+    [],
+  );
+
   if (loading || !project) {
     return (
       <SidebarLayout>
@@ -183,7 +193,12 @@ function ProjectContent() {
   return (
     <SidebarLayout>
       <div className="h-full flex flex-col bg-bg-primary overflow-y-auto">
-        <ProjectHeader name={project.name} description={project.description} />
+        <ProjectHeader
+          projectId={project.id}
+          name={project.name}
+          description={project.description}
+          onDescriptionUpdated={handleDescriptionUpdated}
+        />
 
         {isEmpty ? (
           <EmptyState

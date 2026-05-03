@@ -91,6 +91,22 @@ export async function POST(req: NextRequest) {
             // Still forward the event to the frontend (useful for live preview)
             const payload = JSON.stringify(event);
             controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+          } else if (event.type === "user_preference_update" && event.key === "executionPreference") {
+            // Sprint exec-mode-ux: agent-management can't import userModule
+            // (Layer 2 isolation). Adapter writes the chosen execution mode
+            // to users.execution_preference so the chat route's cascade picks
+            // it up on the next dispatch even before the client hydrates from
+            // the GET endpoint.
+            try {
+              await userModule.setExecutionPreference(user.id, event.value);
+            } catch (err) {
+              console.warn(
+                "[interview] setExecutionPreference failed (non-fatal):",
+                err instanceof Error ? err.message : err,
+              );
+            }
+            const payload = JSON.stringify(event);
+            controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
           } else {
             const payload = JSON.stringify(event);
             controller.enqueue(encoder.encode(`data: ${payload}\n\n`));

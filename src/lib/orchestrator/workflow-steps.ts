@@ -305,6 +305,14 @@ export interface RunContext {
   priorWorkByAgent: Array<{ agentId: string; agentName: string; role: string; content: string; runStartedAt: string }>;
   /** Outputs from the prior failed run when retry-from-step. */
   priorRunOutputs: SpecialistOutput[];
+  /**
+   * Execution mode for this run (Sprint exec-mode-ux). Threaded from the
+   * workflow input so `assembleTeamLeadDecision` can give Haiku a kickoff
+   * framing that matches what the runtime will actually do (auto = parallel
+   * waves; interactive = serialized with checkpoints). Same value the
+   * runtime branches on at workflow.ts:235.
+   */
+  executionMode: "auto" | "interactive";
 }
 
 // ─── Helpers (not steps) ────────────────────────────────────────────────────
@@ -655,6 +663,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
     memoryQuery: effectiveMessage,
     priorWorkByAgent,
     priorRunOutputs,
+    executionMode: input.executionMode,
   };
 
   // Set a provisional conversation title on the first message so the sidebar
@@ -751,6 +760,7 @@ export async function decideRoute(
     memoryBlock,
     context.allSections,
     context.workspaceDecompositionPreview,
+    context.executionMode,
   );
 
   const result = await agentExecution.executeAgent(

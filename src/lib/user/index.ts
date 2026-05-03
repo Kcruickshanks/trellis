@@ -1,5 +1,11 @@
 import type { Database } from "../db";
-import type { UserModule } from "./types";
+import type { ExecutionPreference, UserModule } from "./types";
+
+const EXECUTION_PREFERENCE_VALUES: readonly ExecutionPreference[] = ["auto", "interactive"];
+
+function isExecutionPreference(value: unknown): value is ExecutionPreference {
+  return typeof value === "string" && (EXECUTION_PREFERENCE_VALUES as readonly string[]).includes(value);
+}
 
 export function createUserModule(db: Database): UserModule {
   async function ensureUser(anonymousId: string): Promise<{ id: string }> {
@@ -116,5 +122,41 @@ export function createUserModule(db: Database): UserModule {
     return (data?.display_name as string) ?? null;
   }
 
-  return { ensureUser, ensureUserByAuthId, linkAuthToAnonymous, setDisplayName, getDisplayName };
+  async function setExecutionPreference(userId: string, mode: ExecutionPreference): Promise<void> {
+    if (!isExecutionPreference(mode)) {
+      throw new Error(`Invalid execution preference: ${String(mode)}`);
+    }
+    const { error } = await db
+      .from("users")
+      .update({ execution_preference: mode })
+      .eq("id", userId);
+
+    if (error) {
+      throw new Error(`Failed to set execution preference: ${error.message}`);
+    }
+  }
+
+  async function getExecutionPreference(userId: string): Promise<ExecutionPreference | null> {
+    const { data, error } = await db
+      .from("users")
+      .select("execution_preference")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to get execution preference: ${error.message}`);
+    }
+    const raw = data?.execution_preference;
+    return isExecutionPreference(raw) ? raw : null;
+  }
+
+  return {
+    ensureUser,
+    ensureUserByAuthId,
+    linkAuthToAnonymous,
+    setDisplayName,
+    getDisplayName,
+    setExecutionPreference,
+    getExecutionPreference,
+  };
 }

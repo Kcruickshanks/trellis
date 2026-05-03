@@ -49,6 +49,13 @@ export type InterviewEvent =
   | { type: "phase_change"; phase: string }
   | { type: "user_context"; key: string; value: unknown }
   | { type: "context_section_update"; section: string; content: string }
+  /**
+   * Sprint exec-mode-ux: when the team-lead onboarding interview extracts the
+   * user's chosen execution mode, the module emits this event. The API route
+   * consumes it and calls `userModule.setExecutionPreference()` so Layer 2
+   * isolation is preserved (agent-management never imports user module).
+   */
+  | { type: "user_preference_update"; key: "executionPreference"; value: "auto" | "interactive" }
   | { type: "done" }
   | { type: "finalized"; agent: Agent }
   | { type: "error"; content: string };

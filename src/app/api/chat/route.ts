@@ -34,11 +34,13 @@ const BodySchema = z.object({
   conversationId: z.string().uuid().optional(),
   projectId: z.string().uuid().optional(),
   /**
-   * How the workspace should execute specialists. "auto" dispatches immediately;
-   * "interactive" reserves room for the future countdown / hold flow (Sprint 4).
-   * Sprint 1 only wires the field — dispatch behavior is unchanged.
+   * How the workspace should execute specialists. "auto" runs independent
+   * specialists in parallel; "interactive" pauses between every specialist
+   * for user review. When omitted, the chat route falls back to the user's
+   * stored `users.execution_preference` (Sprint exec-mode-ux), then to
+   * "interactive" if neither client nor server has a value yet.
    */
-  executionMode: z.enum(["auto", "interactive"]).optional().default("interactive"),
+  executionMode: z.enum(["auto", "interactive"]).optional(),
   /**
    * The workflow run currently displayed in the workspace panel, if any.
    * Forwarded to the orchestrator so it can build a WorkspaceRunContext from
@@ -79,18 +81,19 @@ export async function POST(req: NextRequest) {
     message,
     conversationId: providedConvId,
     projectId,
-    executionMode,
+    executionMode: requestedExecutionMode,
     activeRunId,
     resumeRunId,
     retryOfRunId,
   } = parsed.data;
 
-  // Team, session, and display name are independent of each other — run in parallel.
-  // displayName feeds the voice block injected into every user-facing prompt surface.
-  // When displayName fetch fails, the voice block falls back to un-personalized
-  // phrasing — not broken, just less warm. Log so operators can spot systemic
-  // issues (e.g. DB schema drift on users.display_name).
-  const [team, activeSession, displayName] = await Promise.all([
+  // Team, session, display name, and stored execution preference are all
+  // independent — run in parallel. displayName feeds the voice block;
+  // executionPreference (Sprint exec-mode-ux) backs the body's executionMode
+  // when the client doesn't supply one (e.g. fresh chat load before the
+  // panel-store hydrates from the GET endpoint). Both DB reads degrade
+  // gracefully — null means "no stored value, use the downstream default."
+  const [team, activeSession, displayName, storedExecutionPreference] = await Promise.all([
     teamModule.ensureDefaultTeam(user.id),
     sessionModule.getOrCreateSession(user.id),
     userModule.getDisplayName(user.id).catch((err) => {
@@ -100,7 +103,20 @@ export async function POST(req: NextRequest) {
       );
       return null;
     }),
+    userModule.getExecutionPreference(user.id).catch((err) => {
+      console.warn(
+        "[chat] getExecutionPreference failed — falling back to body / default:",
+        err instanceof Error ? err.message : err,
+      );
+      return null;
+    }),
   ]);
+
+  // Cascade: request body → stored preference → load-bearing default.
+  // Interactive remains the default for users who have never expressed a
+  // preference — review-each-step is the on-ramp for users learning what
+  // their specialists produce. Don't silently flip to auto.
+  const executionMode = requestedExecutionMode ?? storedExecutionPreference ?? "interactive";
 
   let conversationId: string;
   if (providedConvId) {

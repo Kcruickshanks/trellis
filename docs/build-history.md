@@ -43,6 +43,7 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Memory Shared Surface — Per-agent Notebook → /memory page — 2026-04-29](#memory-shared-surface--per-agent-notebook--memory-page--2026-04-29)
 - [Option C Chunk 4 — Stage 3.5 integration tests — 2026-04-30](#option-c-chunk-4--stage-35-integration-tests--2026-04-30)
 - [Chat-latency hotfix — eval framework + tool schema slim + route-misclass fix + cache split — 2026-05-02](#chat-latency-hotfix--eval-framework--tool-schema-slim--route-misclass-fix--cache-split--2026-05-02)
+- [Sprint exec-mode-ux — truthful kickoff phrasing + visible toggle + onboarding beat + persistence — 2026-05-02](#sprint-exec-mode-ux--truthful-kickoff-phrasing--visible-toggle--onboarding-beat--persistence--2026-05-02)
 
 ---
 
@@ -866,4 +867,110 @@ Three-commit sprint on `perf/chat-latency-hotfix` against the chat-latency plan 
 - Preview-deploy live test (2026-05-02): macbook query routed correctly on `0c033b5` after two attempts; Maya's specialist tab populated cleanly, no fake dispatch text in chat.
 
 **What this unlocks**: every future change to the routing surface rides the stub-mode regression net (catches code regressions in seconds) and the live-mode opt-in net (catches prompt + model regressions when you flip the env flag). Tier 0.1 + 0.2 prompt edits stop being coin flips. Tier 0.3 schema slim is verifiable against the same fixtures. The cycle Kyle's `feedback_problem_class_routing.md` named — "every few sprints we do a prompt audit, fix some issues, and open others" — has its first piece of architectural backstop.
+
+---
+
+## Sprint exec-mode-ux — truthful kickoff phrasing + visible toggle + onboarding beat + persistence — 2026-05-02
+
+**Branch**: `fix/exec-mode-ux` (single squash commit). Plan: `~/.claude/plans/we-re-starting-a-new-tranquil-sedgewick.md`. Sprint estimate: 1.5-2 days; built and verified in one session post-deep-research-pre-flight.
+
+**The bug we resolved.** Surfaced 2026-05-02 during preview validation of the chat-latency hotfix's Tier 1.1 cache split (`0c033b5`). Kyle sent *"research llamas then write a 200-word post and in parallel analyze migration patterns."* The team lead's `team_lead_decision` Haiku call correctly produced a 3-agent DAG with a parallelizable wave: Maya (research, no dependencies), Alex (write, `dependsOn: [Maya]`), Jordan (analyze, `dependsOn: [Maya]`). The kickoffMessage faithfully described the DAG: *"Maya will research llamas, then Alex writes a 200-word post and Jordan analyzes their migration patterns — both working in parallel from Maya's findings."* But the chat client's default `executionMode === "interactive"` forced sequential execution (per `[workflow]` ⭐ Chunks 1 + 1.5: parallel multi-agent dispatch only fires in `auto` mode via `dispatchSpecialistTeamStep`; interactive mode serializes via per-brief `dispatchSpecialistStep` for the HITL Continue/Revise UX). Net effect: kickoff promised parallel, runtime delivered Maya → Alex → Jordan with checkpoints between each. Tripped the CLAUDE.md `[prompts]` invariant that the team lead must not describe what cannot happen, on every multi-step interactive dispatch.
+
+**Why this was the right size.** All four pieces (truthful kickoff + visible toggle + onboarding beat + persistence) are tightly coupled to the same UX promise. Shipping a partial version (toggle without truthful kickoff, kickoff without onboarding) would have left the credibility gap intact for the segments that didn't get the missing piece. Per Kyle's `feedback_exec_mode_fix_full_scope.md`: *"the three pieces work together. Do NOT silently flip the default to auto. Defaults stay interactive (review-each-step), the onboarding beat surfaces the trade-off so users choose deliberately, the toggle exposes the choice for switching later, and the truthful kickoff phrasing closes the credibility gap."*
+
+**Pre-flight architectural decisions (Kyle-stamped).**
+
+1. **Onboarding question shape**: short two-option in plain English (not binary, not 3-way with a defer-later option). Reads as a real choice; binary feels like a settings checkbox; 3-way over-engineered when the toggle and the cascade default both let users defer.
+2. **Toggle placement**: BOTH chat panel header AND workspace panel. Single source of truth in `panel-store.executionMode`; switching one updates the other instantly. Chat-only would regress workspace-only users; workspace-only doesn't fix the discoverability problem.
+3. **Persistence**: new `users.execution_preference TEXT` column with CHECK constraint. Mirrors `display_name` precedent. PCP `preferences_and_constraints` JSONB key was the alternative; rejected because (a) execution preference is a single user-scoped value, not a compound preference, (b) it needs to be readable cheaply on every chat load (column SELECT vs JSONB parse), (c) the speculative "free reflection on user prefs" upside isn't realized until a future sprint, and (d) PCP is right for things the model should *reason about* during dispatch — execution mode is a runtime flag that doesn't need to be in the prompt.
+
+**Architecture details.**
+
+**Piece 1 — Truthful kickoff phrasing.** `assembleTeamLeadDecision` (prompt-assembler.ts:1314) gains an 8th optional parameter `executionMode: "auto" | "interactive"` defaulting to `"interactive"` (backward-compat for any caller — including all the existing tests — that doesn't pass mode). New `buildExecutionModeBlock` helper (prompt-assembler.ts, sibling of `buildProjectContextBlock`) emits one of two prefab paragraphs:
+
+- **AUTO**: *"The user has chosen auto mode — independent specialists run together. When you write the kickoffMessage: It's truthful to describe parallel waves (`Maya researches first; Alex and Jordan will work in parallel from her findings.`); Describe the FULL plan including any parallel waves; Do NOT promise 'you'll review between each step' — there are no checkpoints."*
+- **INTERACTIVE**: *"The user has chosen review mode — the runtime PAUSES between every specialist for the user to review and continue. When you write the kickoffMessage: Describe what the FIRST specialist will do; it's fine to mention what comes after, but frame it as sequential ('once you continue, I'll hand off to Alex'); Do NOT promise that two specialists will work 'in parallel' or 'at the same time' — even when their briefs are independent, the runtime serializes them with checkpoints in this mode; A line like 'I'll start with Maya's research and hand back for your review before the next step' is the right shape."*
+
+The block lands in **`variableSuffix`** (NOT `staticPrefix`). Decision point: putting mode in the static prefix would make the cache key per (team, mode) pair, doubling cache entries per team and adding a one-time ~500-1000ms cost on every mode toggle; putting it in the variable suffix keeps the per-team cache prefix shared across both modes at the cost of a few extra uncached bytes per request. The variable suffix is the right home for "per-request context that affects framing" — same shape as Temporal/Project Context. Composition order in variableSuffix: `memory → PCP → workspaceSummary → execution-mode framing` so the most recent constraint (mode framing) lands closest to the user message for attention. Mode threaded through `RunContext.executionMode` (workflow-steps.ts:294, the per-run context interface) populated from `OrchestratorWorkflowInput.executionMode` in `loadRunContext` and passed at the assembler call site (workflow-steps.ts:746).
+
+**Piece 2 — Visible chat-panel header toggle.** Lifted the `ExecutionModeToggle` inline component out of `WorkspacePanel.tsx:137-180` into `src/components/workspace/ExecutionModeToggle.tsx`. Now self-contained: reads + writes `panel-store.executionMode` directly via Zustand selector + setter (no props). Mounted in BOTH:
+
+- **Workspace panel header** (existing slot, alongside the close-X button)
+- **Chat panel header** (new slot, top-right of the message scroll area, to the LEFT of the existing workspace-panel toggle button — grouped in a flex container)
+
+Both surfaces bind to the same store; flipping in one updates the other instantly. Tooltip copy refresh: *"Review: pauses between each specialist so you can review and steer."* / *"Auto: specialists work together — faster, less ceremony."* — communicates WHY rather than just what (e.g., review is the on-ramp for users learning what their specialists produce).
+
+The component additionally hydrates from `GET /api/profile/execution-preference` on first mount via a one-shot `useEffect` with abort cleanup. When the server returns `"auto"` or `"interactive"`, it overrides the Zustand-persisted local value (this is how the onboarding choice + cross-device persistence reaches the chat client). When the server returns `null` (no preference set yet), the local value is preserved. Failed fetches are warn-logged and silent (degrade gracefully to local-only). On every toggle, fires a fire-and-forget PUT to `/api/profile/execution-preference` to keep the server in sync — UI doesn't wait, transient PUT failures don't break local state.
+
+**Piece 3 — Onboarding interview beat.** Team-lead interview prompt (`buildTeamLeadInterviewPrompt` in agent-management/interview-prompt.ts) grew a Phase 5 "Working Style" beat between Phase 4 Communication and Finalizing. The phase-count copy at the top of the prompt updated from "5 phases (~5-7 questions, ~4-5 minutes)" to "6 phases (~6-8 questions, ~5 minutes)." The available-phases enum in the field listing at the bottom updated to include `working_style`. New plain-English phrasing:
+
+> *"One last thing — when your team works on multi-step tasks, do you want to **review each specialist's output before the next one starts** (great for learning what your team does), or **let them run together** (faster, less back-and-forth)?"*
+
+The Phase 5 instructions tell Sonnet how to map answers to the closed enum:
+- "review", "step by step", "one at a time", "I want to see each one", "yes I'd like to review" → `"interactive"`
+- "let them run together", "all at once", "no I just want results", "don't pause", "automatic", "auto" → `"auto"`
+- Ambiguous answers ("either is fine", "you decide", "I don't have a preference") → `"interactive"` (the load-bearing default — review-each-step is the on-ramp).
+
+The `extract_data` tool field enum (`agent-management/index.ts:18-37`) gains `"executionPreference"` with description *"For executionPreference, value MUST be the string 'auto' or 'interactive'."* The module's stream loop validates the extracted value with case-insensitive normalization (matches the existing archetype lowercase pattern); valid values get persisted into `extractedData` and emitted as a typed `user_preference_update` `InterviewEvent` (sibling of `context_section_update`). Invalid values (e.g., Sonnet ever produces "brainstorm" or some hallucinated third value) get warn-logged and dropped — the stream continues, no event emitted, no DB write, the user's choice is just lost (rare; default cascade still applies).
+
+**Layer 2 isolation preserved.** The agent-management module never imports `userModule`. Instead the API route at `src/app/api/interview/message/route.ts` consumes the `user_preference_update` event in the same dispatch loop that already handles `context_section_update` → `contextProfileModule.updateSection()`. New branch: `event.type === "user_preference_update" && event.key === "executionPreference"` → `await userModule.setExecutionPreference(user.id, event.value)`. Wrapped in try/catch with warn-log; failure doesn't break the stream.
+
+**Piece 4 — Server persistence.**
+
+- **Migration `supabase/migrations/202605020000001_users_execution_preference.sql`**: `ALTER TABLE users ADD COLUMN IF NOT EXISTS execution_preference TEXT;` + idempotent `DROP CONSTRAINT IF EXISTS` + `ADD CONSTRAINT users_execution_preference_check CHECK (execution_preference IS NULL OR execution_preference IN ('auto', 'interactive'));`. Auto-applies on merge to main via `.github/workflows/db-migrate.yml`. Updated `src/lib/db/schema.sql` documentation reference.
+- **`userModule.getExecutionPreference()` / `setExecutionPreference()`** added to types.ts and index.ts. Mirror the `getDisplayName` / `setDisplayName` precedent. The setter has a JS-side enum guard (`isExecutionPreference`) AHEAD of the DB write so a programmatic typo throws a clean error instead of falling through to a CHECK constraint failure. The getter narrows `data?.execution_preference` through the same type predicate, returning null for legacy/unexpected values (e.g., a future `"brainstorm"` value before the BM-Core enum widens) instead of leaking it to callers as an unsafe type.
+- **API route `src/app/api/profile/execution-preference/route.ts`** (GET + PUT) with Zod validation on PUT. Both endpoints enforce auth via `getAuthenticatedUser`. PUT body: `{ executionPreference: "auto" | "interactive" }`. GET returns `{ executionPreference: "auto" | "interactive" | null }`.
+- **Chat-route cascade**: `src/app/api/chat/route.ts` BodySchema dropped its hardcoded `.default("interactive")` on `executionMode` (became plain `.optional()`). After parsing, the route now applies `requestedExecutionMode ?? storedExecutionPreference ?? "interactive"` after parallel-fetching the stored preference alongside the existing `displayName`/`team`/`session` fetches. Cascade preserves the load-bearing default for users who have never expressed a preference.
+
+**Forward-compat for Sprint BM-Core (Sprint 9).** When BM-Core collapses `executionMode: auto | interactive` → `auto | brainstorm` per the post-Phase-11 roadmap:
+- The migration is a one-line `UPDATE users SET execution_preference = 'brainstorm' WHERE execution_preference = 'interactive'` plus a CHECK-constraint widen (drop old, add new) in the same migration.
+- The toggle UI is already in shared-component shape — BM-Core just changes the labels and adds a third state if needed.
+- The two `buildExecutionModeBlock` paragraphs become 3-way (auto / brainstorm-with-pre-brief-questions / legacy-interactive-pure-checkpoints, if BM-Core wants the legacy mode preserved as a fallback).
+- The `executionPreference` extract_data field validation widens its accepted enum.
+- The `panel-store.ExecutionMode` type widens.
+
+**Live invariants this sprint establishes.**
+
+1. `assembleTeamLeadDecision` MUST receive `executionMode` — kickoff phrasing must match runtime mode (parallel waves in auto, serialized in interactive). Added one-liner to CLAUDE.md "Live Invariants → Routing." When you add a new dispatch surface in a future sprint, thread the mode through it the same way.
+2. `executionMode` framing lives in `variableSuffix`, not `staticPrefix` — putting it in the cached prefix would fragment the per-team cache by mode.
+3. The default stays `"interactive"` everywhere (zod schema, `RunContext` fallback, `users.execution_preference IS NULL` cascade tail, ambiguous-onboarding-answer mapping). Don't silently flip to auto in any new path.
+
+**Same-sprint follow-up (commit `4a61037`).** Preview testing (Kyle's first round) surfaced two more mode-blind surfaces from the same UX promise — fixed before merge.
+
+- **Synthesis surface (`assembleSynthesisHandoff`)** was producing *"Kyle, your team just completed the parallel work you requested"* even when interactive mode serialized everything. Root cause: synthesis prompt had no rule against describing execution mechanics, so Haiku happily mirrored the user's "in parallel" wording back. Fix: a mode-independent rule in the "Presenting Your Team's Work" block bans execution-mechanic language entirely — "in parallel", "simultaneously", "at the same time", "sequentially". Includes an explicit override-mirroring clause: *"even if the user's original request used the word 'parallel', do NOT mirror it back here — the runtime decided how to dispatch, and that's invisible to your prose."* Mode-independent (no `executionMode` threading on this surface) because synthesis describes deliverables, not orchestration; the user already sees the coordination shape in their workspace.
+- **Interactive kickoff** was still partial — Haiku produced *"Maya's research on llamas and Jordan's analysis of migration patterns in parallel"* in interactive mode despite the new INTERACTIVE block. Root cause: the temporal-mirroring instinct (preserve user phrasing verbatim — load-bearing for words like "latest"/"current") was beating the "do not promise parallel" instruction. Fix: strengthened the INTERACTIVE block in `buildExecutionModeBlock` with: (1) an explicit *"This rule overrides any temporal/literal mirroring"* clause naming the conflict, and (2) two worked examples showing the rephrasing pattern when the user typed "in parallel" but mode is interactive — one example uses the exact preview-bug user phrasing so Haiku has a verbatim template to follow.
+
+These two fixes establish two more invariants on the `[hitl]` ⭐ entry: (d) synthesis bans execution-mechanic language (mode-independent), and (e) interactive-kickoff override-mirroring is explicit so the temporal-preservation rule doesn't win the conflict. Both invariants are guarded by tests asserting the verbatim worked-example phrasing lands in the prompt — a future prompt edit can't silently strip the override-mirroring clause.
+
+**Tests.** 854 → 876 + 21 skipped + 10 todo (907 total, +22 net):
+- `src/lib/user/__tests__/user.test.ts` (+8): set/get round-trips, enum rejection, DB error surfacing, null/legacy-value normalization.
+- `src/lib/orchestrator/__tests__/prompt-assembler.test.ts` (+5, 1 updated): AUTO mode framing, INTERACTIVE mode framing, default-when-omitted, cache-split membership (mode is in variableSuffix, NOT staticPrefix), suffix composition order. The Chunk-0.5 cache-split test `assembleTeamLeadDecision: empty variableSuffix when no memory/PCP/workspace` updated to assert the variable suffix now contains the always-on execution-mode block (renamed accordingly).
+- `src/lib/agent-management/__tests__/interview.test.ts` (+7, 2 updated/replaced): prompt content covers the 6-phase flow + Working Style label + executionPreference enum description + plain-English phrasing + ambiguous→interactive default rule. Stream-event tests cover `user_preference_update` emission for `"auto"`, for `"interactive"`, with whitespace/uppercase normalization, and validation rejection for invalid values without breaking the stream. The stale "describes 3 phases" test (which only checked Phase 1 + Phase 2) updated to assert all 6 phases.
+- `src/lib/orchestrator/__tests__/workflow-integration.test.ts`: `makeContext` helper updated for the new required `executionMode: "auto"` field on `RunContext`. No new tests; existing 10-scenario coverage preserved.
+
+**Verification path** (manual, on Vercel preview):
+
+1. Fresh user → onboarding → Phase 5 → choose "review each step" → confirm `users.execution_preference='interactive'` written.
+2. Send the original preview-bug message: *"research llamas then write a 200-word post and in parallel analyze migration patterns."*
+3. Confirm kickoff describes per-step flow (no "in parallel" promise; mentions "I'll start with Maya's research and hand back for your review").
+4. Confirm checkpoints appear between Maya, Alex, and Jordan.
+5. Toggle to Auto via the new chat-panel header toggle → confirm `users.execution_preference='auto'` written via PUT.
+6. Send a similar multi-step ask → confirm next dispatch's kickoff describes parallel waves truthfully → confirm Alex + Jordan stream concurrently with no checkpoints between them.
+7. Toggle parity: change Auto → Review in workspace panel → confirm chat panel header reflects it instantly. Reverse direction: change in chat panel header → workspace panel reflects it.
+8. Console grep on Vercel logs: confirm `CACHE r= w= i= o=` lines still emit (cache split survived the mode threading), no `[orchestrator]` warns about missing `executionMode` parameter.
+
+**What stays out of scope.**
+
+- **Per-conversation override** (e.g., "interactive for this one conversation only"). The user can toggle mid-conversation via the chat-panel header, but the toggle saves to user-prefs, not per-conversation. If per-conversation persistence becomes a real ask, add a `conversations.execution_mode_override` column later.
+- **PCP reflection on mode-switching habits** ("you've switched to auto often, want to make that default?"). Speculative until we have telemetry showing users actually switch often.
+- **Mode display on workspace run history rows.** The run already stores `execution_mode` per row — surfacing it in the run history strip is a polish item, not load-bearing.
+- **Mid-stream mode-switch behavior.** If a user toggles to auto mid-dispatch during interactive mode, the current run finishes in interactive mode (it's already dispatched). New behavior takes effect on the next message. Not adding a toast for this — the panel/chat headers updating to "Auto" is signal enough; users who care will figure it out by sending the next message and seeing the new behavior.
+
+**What this unlocks for future sprints.**
+
+- **BM-Core (Sprint 9)**: the persistence column survives the auto|interactive → auto|brainstorm rename via a CHECK widen + UPDATE; the onboarding beat survives a rephrase; the toggle UI is already in shared-component shape.
+- **Sprint V (Verification Loop)**: specialists asking the user mid-dispatch via `ask_user` is a third mode-shaped concern. Having a clean `executionMode` threading pattern through `RoutingContext → assembleTeamLeadDecision` means Sprint V can add its own mode-affecting context (e.g., `verificationCadence`) on the same path without re-architecting.
+- **Sprint 3 (Projects)**: project-level preferences land soon. The pattern of "user-scoped + project-overridable" can ride this column's storage shape (later: add `projects.execution_preference_override` and merge at `RoutingContext` build time).
+
+
 

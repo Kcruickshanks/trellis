@@ -380,20 +380,52 @@ describe("buildTeamLeadInterviewPrompt", () => {
     // (only specialist interview does)
   });
 
-  it("describes 3 phases", async () => {
+  it("describes the 6-phase flow including the new Working Style beat", async () => {
     const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
     const prompt = buildTeamLeadInterviewPrompt();
 
     expect(prompt).toContain("Phase 1");
     expect(prompt).toContain("Phase 2");
+    expect(prompt).toContain("Phase 3");
+    expect(prompt).toContain("Phase 4");
+    // Sprint exec-mode-ux: Phase 5 captures the user's execution mode preference.
+    expect(prompt).toContain("Phase 5");
+    expect(prompt).toContain("Working Style");
   });
 
-  it("instructs auto-finalize after phase 3", async () => {
+  it("instructs auto-finalize at the end", async () => {
     const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
     const prompt = buildTeamLeadInterviewPrompt();
 
     expect(prompt).toContain("finalizing");
     expect(prompt).toContain("systemPrompt");
+  });
+
+  // Sprint exec-mode-ux: the team-lead interview asks the user to choose
+  // between review-each-step (interactive) and let-them-run-together (auto).
+  // The prompt must surface the question + map ambiguous answers to the
+  // load-bearing default so silent flips to auto can't happen.
+  it("includes the executionPreference extraction field with auto/interactive enum", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+    expect(prompt).toContain("executionPreference");
+    expect(prompt).toContain('"auto"');
+    expect(prompt).toContain('"interactive"');
+  });
+
+  it("phrases the working-style question in plain English (review vs run-together)", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+    expect(prompt).toContain("review each specialist");
+    expect(prompt).toContain("let them run together");
+  });
+
+  it("instructs ambiguous answers to default to interactive (don't silently flip to auto)", async () => {
+    const { buildTeamLeadInterviewPrompt } = await import("../interview-prompt");
+    const prompt = buildTeamLeadInterviewPrompt();
+    // Combined assertion: both halves of the rule must be present in close
+    // proximity so the model gets the full instruction in context.
+    expect(prompt).toMatch(/Ambiguous answers[\s\S]*"interactive"[\s\S]*load-bearing default/);
   });
 });
 
@@ -694,5 +726,138 @@ describe("sendInterviewMessage — team_lead session uses buildTeamLeadInterview
     const nameEvent = events.find((e) => e.type === "extraction" && e.field === "name");
     expect(nameEvent).toBeDefined();
     expect(nameEvent?.value).toBe("Alex");
+  });
+
+  // Sprint exec-mode-ux: when the team-lead interview extracts the user's
+  // chosen execution mode, the module emits a typed user_preference_update
+  // event so the API route can persist via userModule (Layer 2 isolation).
+  it("emits a user_preference_update event for executionPreference='auto'", async () => {
+    const session = {
+      id: "session-tl-em-1",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: { sessionType: "team_lead" },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = buildSessionDb(session);
+    const agentExec = createToolCallMockExecution([
+      { field: "executionPreference", value: "auto" },
+    ]);
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db, agentExec);
+
+    const events: Array<Record<string, unknown>> = [];
+    for await (const event of module.sendInterviewMessage("session-tl-em-1", "Let them run together")) {
+      events.push(event as Record<string, unknown>);
+    }
+
+    const prefEvent = events.find((e) => e.type === "user_preference_update");
+    expect(prefEvent).toBeDefined();
+    expect(prefEvent?.key).toBe("executionPreference");
+    expect(prefEvent?.value).toBe("auto");
+  });
+
+  it("emits user_preference_update for executionPreference='interactive'", async () => {
+    const session = {
+      id: "session-tl-em-2",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: { sessionType: "team_lead" },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = buildSessionDb(session);
+    const agentExec = createToolCallMockExecution([
+      { field: "executionPreference", value: "interactive" },
+    ]);
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db, agentExec);
+
+    const events: Array<Record<string, unknown>> = [];
+    for await (const event of module.sendInterviewMessage("session-tl-em-2", "I'll review each step")) {
+      events.push(event as Record<string, unknown>);
+    }
+
+    const prefEvent = events.find((e) => e.type === "user_preference_update");
+    expect(prefEvent).toBeDefined();
+    expect(prefEvent?.value).toBe("interactive");
+  });
+
+  it("normalizes uppercase / whitespace executionPreference values", async () => {
+    const session = {
+      id: "session-tl-em-3",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: { sessionType: "team_lead" },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = buildSessionDb(session);
+    const agentExec = createToolCallMockExecution([
+      { field: "executionPreference", value: "  AUTO  " },
+    ]);
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db, agentExec);
+
+    const events: Array<Record<string, unknown>> = [];
+    for await (const event of module.sendInterviewMessage("session-tl-em-3", "auto")) {
+      events.push(event as Record<string, unknown>);
+    }
+
+    const prefEvent = events.find((e) => e.type === "user_preference_update");
+    expect(prefEvent?.value).toBe("auto");
+  });
+
+  it("drops invalid executionPreference values without crashing the stream", async () => {
+    const session = {
+      id: "session-tl-em-4",
+      user_id: "user-1",
+      team_id: "team-1",
+      status: "active",
+      conversation_history: [],
+      extracted_data: { sessionType: "team_lead" },
+      resulting_agent_id: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const db = buildSessionDb(session);
+    const agentExec = createToolCallMockExecution([
+      { field: "executionPreference", value: "brainstorm" },
+      { field: "name", value: "Alex" },
+    ]);
+
+    const { createAgentManagementModule } = await import("../index");
+    const module = createAgentManagementModule(db, agentExec);
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const events: Array<Record<string, unknown>> = [];
+    try {
+      for await (const event of module.sendInterviewMessage("session-tl-em-4", "test")) {
+        events.push(event as Record<string, unknown>);
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // No preference event for the bad value — but stream still emits other extractions.
+    expect(events.find((e) => e.type === "user_preference_update")).toBeUndefined();
+    expect(events.find((e) => e.type === "extraction" && e.field === "name")?.value).toBe("Alex");
   });
 });

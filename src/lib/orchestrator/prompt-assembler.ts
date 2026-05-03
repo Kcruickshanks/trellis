@@ -423,6 +423,46 @@ export function buildProjectContextBlock(
 }
 
 /**
+ * Build the per-request execution-mode framing for `assembleTeamLeadDecision`.
+ *
+ * The runtime branches on `executionMode` in `workflow.ts`: in `auto` mode,
+ * multi-brief waves dispatch in parallel via `dispatchSpecialistTeamStep`;
+ * in `interactive` mode, EVERY brief runs sequentially via
+ * `dispatchSpecialistStep` with a checkpoint between each. The team lead's
+ * `kickoffMessage` describes the plan to the user — and previously did NOT
+ * know which mode the runtime would use, so it would happily promise
+ * "Alex and Jordan will work in parallel" while interactive mode serialized
+ * them. That violated the [prompts] no-promises invariant on every multi-step
+ * interactive dispatch.
+ *
+ * This block tells the team lead WHICH mode applies so the kickoffMessage
+ * matches what the runtime will actually do. Lives in the variable suffix
+ * (not the static prefix) so toggling auto↔interactive doesn't fragment the
+ * per-team prompt-cache prefix.
+ */
+function buildExecutionModeBlock(mode: "auto" | "interactive"): string {
+  if (mode === "auto") {
+    return `\n\n## Execution Mode: AUTO
+
+The user has chosen auto mode — independent specialists run together. When you write the \`kickoffMessage\`:
+- It's truthful to describe parallel waves: *"Maya researches first; Alex and Jordan will work in parallel from her findings."*
+- Describe the FULL plan including any parallel waves.
+- Do NOT promise "you'll review between each step" — there are no checkpoints.`;
+  }
+  // interactive — load-bearing default for users who chose review-each-step
+  return `\n\n## Execution Mode: REVIEW (Interactive)
+
+The user has chosen review mode — the runtime PAUSES between every specialist for the user to review and continue. When you write the \`kickoffMessage\`:
+- Describe what the FIRST specialist will do; it's fine to mention what comes after, but frame it as sequential ("once you continue, I'll hand off to Alex").
+- **Never use "in parallel", "at the same time", "simultaneously", or any phrasing that implies two specialists run together** — even when their briefs are independent, the runtime serializes them with checkpoints in this mode. This rule overrides any temporal/literal mirroring of the user's words: if the user said *"in parallel analyze X"*, you still describe sequential execution. The user picked review mode; you honor it in your phrasing.
+- A line like *"I'll start with Maya's research and hand back for your review before the next step"* is the right shape.
+
+Examples (shows the rephrasing when the user requests parallel but mode is interactive):
+- User: *"research llamas then write a 200-word post and in parallel analyze migration patterns"* → kickoff: *"I'll start with Maya's research on llamas. Once you continue, Jordan analyzes migration patterns, then Alex writes the post from Maya's findings."* — NOT *"Maya and Jordan in parallel."*
+- User: *"have Casey draft the announcement while Quinn pulls Q3 numbers"* → kickoff: *"I'll start with Casey on the draft. Once you continue, Quinn pulls Q3 numbers."* — NOT *"Casey and Quinn at the same time."*`;
+}
+
+/**
  * Build the agent identity portion of a system prompt — the per-agent prefix
  * that comes before archetype protocol + Platform Context. This is the
  * interview-derived identity ("You are Maya, a researcher specializing in
@@ -1319,6 +1359,7 @@ export function assembleTeamLeadDecision(
   memoryBlock: string,
   contextSections?: ContextSection[],
   workspaceSummary?: string | null,
+  executionMode?: "auto" | "interactive",
 ): HandoffEnvelope & { tool: Tool; toolChoice: { type: 'tool'; name: string } } {
   // Tier 1.1 — Anthropic prompt cache split.
   // `staticPrefix` is byte-stable per team: directPrompt (built from team
@@ -1565,12 +1606,17 @@ A 4-7 word label that captures the SUBSTANCE of the request, used as the workspa
       : history;
 
   // Build the per-request variable suffix after the static framework.
-  // Order: memory → PCP → workspaceSummary so the most recent context
-  // (workspaceSummary) lands closest to the user message for attention.
+  // Order: memory → PCP → workspaceSummary → execution-mode framing so the
+  // most recent context (workspace + mode framing) lands closest to the user
+  // message. Execution-mode lives in the variable suffix (not the static
+  // prefix) so toggling auto↔interactive doesn't fragment the per-team cache
+  // — the mode block is a few extra uncached bytes per request, not a new
+  // cache key.
   const variableParts: string[] = [];
   if (memoryBlock) variableParts.push(memoryBlock);
   if (contextSections && contextSections.length > 0) variableParts.push(buildPcpBlock(contextSections));
   if (workspaceSummary) variableParts.push(workspaceSummary);
+  variableParts.push(buildExecutionModeBlock(executionMode ?? "interactive"));
   const variableSuffix = variableParts.join("");
 
   return {
@@ -2360,6 +2406,7 @@ You are speaking DIRECTLY to the user. The specialist's full output is visible i
 - Offer 1-3 specific observations about what to focus on — strengths ("the comparison table is thorough"), gaps ("the emerald data came from a single source"), or context the specialists missed.
 - Never re-summarize, re-present, or re-write the specialist's content; the workspace has the full deliverable.
 - Never narrate the process ("First Maya researched, then Alex wrote...").
+- **Never describe execution mechanics** — no "in parallel", "simultaneously", "at the same time", "sequentially", "one after another", "we ran them together". The user already saw how the work landed in their workspace; describing the coordination shape is mode-runtime-dependent and will be wrong about half the time. Talk about the deliverables, not the orchestration. Even if the user's original request used the word "parallel", do NOT mirror it back here — the runtime decided how to dispatch, and that's invisible to your prose.
 - Never say "I don't see any specialist work" or "this looks like the start of our conversation" — the specialist output below IS the work your team just completed. Reference it directly.
 - Never write delegation text ("DELEGATE TO...") or address specialists. You talk to the user.
 

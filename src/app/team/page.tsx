@@ -16,7 +16,7 @@ export default function TeamPage() {
     <Suspense
       fallback={
         <SidebarLayout>
-          <div className="min-h-full bg-bg-primary">
+          <div className="h-full flex flex-col bg-bg-primary">
             <div className="border-b border-border-subtle px-6 py-4">
               <h1 className="font-[family-name:var(--font-display)] text-xl font-bold text-text-primary">
                 Your Team
@@ -87,7 +87,7 @@ function TeamContent() {
 
   return (
     <SidebarLayout>
-      <div className="flex min-h-full flex-col bg-bg-primary">
+      <div className="flex h-full flex-col bg-bg-primary">
         {/* Top bar */}
         <div className="flex items-center justify-between border-b border-border-subtle px-6 py-4">
           <div>

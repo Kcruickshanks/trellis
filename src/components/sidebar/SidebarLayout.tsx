@@ -14,7 +14,14 @@ export function SidebarLayout({ children }: SidebarLayoutProps) {
   const expanded = useWorkspaceStore((s) => s.sidebarExpanded);
   const pathname = usePathname();
 
-  const isChat = pathname === "/chat";
+  // Sprint 3: workspace panel mounts on /chat AND on /project/[id] so the
+  // panel can dock open from the editorial homepage. Panel content stays
+  // chat-scoped in v1 — when no chat is active, TaskPanel's existing
+  // EmptyState ("Task briefs will appear here when your team starts working")
+  // covers the empty case naturally. Project-scoped panel content is a
+  // Sprint 3.5 follow-up.
+  const showWorkspacePanel =
+    pathname === "/chat" || pathname.startsWith("/project/");
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -36,7 +43,7 @@ export function SidebarLayout({ children }: SidebarLayoutProps) {
       >
         {children}
       </main>
-      {isChat && <WorkspacePanel />}
+      {showWorkspacePanel && <WorkspacePanel />}
     </div>
   );
 }

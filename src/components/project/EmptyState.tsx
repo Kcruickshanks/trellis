@@ -1,0 +1,84 @@
+"use client";
+
+import { useRouter } from "next/navigation";
+
+/**
+ * Sprint 3 — empty-state treatment for fresh projects with no chats and no runs.
+ *
+ * The "Canva Illusion" moment — show the user that the team already knows the
+ * context (because Chunk 0.6's silent-injection pipeline picks up `description`
+ * verbatim into every system prompt). Sets the expectation that subsequent
+ * chats will inherit project framing automatically — the user never has to
+ * re-brief.
+ *
+ * Aesthetic: centered, generous vertical breathing room, a single sage tendril
+ * above the copy (echoes the 🌿 logo motif). Two CTAs as plain text-link buttons
+ * — no card chrome, no decorative panels.
+ */
+
+interface EmptyStateProps {
+  teamLeadName: string | null;
+  description: string | null;
+  onShowTeamCapabilities: () => void;
+}
+
+export function EmptyState({
+  teamLeadName,
+  description,
+  onShowTeamCapabilities,
+}: EmptyStateProps) {
+  const router = useRouter();
+  const lead = teamLeadName ?? "Your team";
+
+  // Strip "the user's '...' project" shape if a description ends up here that
+  // way — the EmptyState reads conversationally, not third-person factual.
+  const trimmed = description?.trim() ?? "";
+  const teaser = trimmed.length > 0 ? trimmed : null;
+
+  return (
+    <div className="flex min-h-[480px] flex-col items-center justify-center px-8 py-16 text-center">
+      <div
+        className="mb-8 h-px w-12 bg-accent-soft/70"
+        aria-hidden
+        style={{ transitionDuration: "var(--duration-element)" }}
+      />
+
+      <p className="font-[family-name:var(--font-display)] text-[20px] italic text-text-secondary mb-5">
+        A fresh canvas for your team.
+      </p>
+
+      <p className="max-w-[44ch] text-[15px] leading-relaxed text-text-secondary mb-10">
+        {teaser ? (
+          <>
+            {lead} and the team know this project&apos;s about{" "}
+            <span className="text-text-primary">{teaser}</span> Just ask &mdash;
+            they&apos;ll adapt.
+          </>
+        ) : (
+          <>
+            {lead} and the team are ready. Ask anything &mdash; they&apos;ll
+            adapt to whatever this project is about.
+          </>
+        )}
+      </p>
+
+      <div className="flex items-center gap-6">
+        <button
+          onClick={() => router.push("/chat")}
+          className="inline-flex items-center gap-2 rounded-md bg-accent-primary px-5 py-2.5 text-sm font-medium text-white transition-opacity hover:opacity-90"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+        >
+          Start a chat
+        </button>
+
+        <button
+          onClick={onShowTeamCapabilities}
+          className="text-sm text-text-secondary underline-offset-4 hover:text-text-primary hover:underline transition-colors"
+          style={{ transitionDuration: "var(--duration-micro)" }}
+        >
+          What can my team do here?
+        </button>
+      </div>
+    </div>
+  );
+}

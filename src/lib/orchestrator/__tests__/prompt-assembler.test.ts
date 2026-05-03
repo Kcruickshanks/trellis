@@ -1795,6 +1795,22 @@ describe("assembleSynthesisHandoff", () => {
     expect(envelope.messages[0]).toEqual({ role: "user", content: "Earlier question" });
     expect(envelope.messages[1]).toEqual({ role: "assistant", content: "Earlier answer" });
   });
+
+  // Sprint exec-mode-ux follow-up: the synthesis surface was mode-blind too —
+  // even with the kickoff fix, the closing summary was happily saying "the
+  // parallel work you requested" because it mirrored the user's wording.
+  // Synthesis describes OUTPUTS, not the orchestration shape (the user can
+  // see what landed in the workspace), so the cleanest fix is a mode-
+  // independent rule: never describe execution mechanics here.
+  it("instructs synthesis to never describe execution mechanics (parallel/sequential/etc.)", () => {
+    const envelope = assembleSynthesisHandoff(directAnswerPrompt, "Help me", history, sampleOutputs);
+    expect(envelope.systemPrompt).toContain("Never describe execution mechanics");
+    expect(envelope.systemPrompt).toContain('"in parallel"');
+    expect(envelope.systemPrompt).toContain('"simultaneously"');
+    // The override-mirroring clause is the load-bearing half — without it
+    // Haiku will keep parroting "parallel" back when the user said it.
+    expect(envelope.systemPrompt).toMatch(/even if the user's original request used the word "parallel"/i);
+  });
 });
 
 // ─── buildMemoryBlock ──────────────────────────────────────────────────────
@@ -2889,8 +2905,30 @@ describe("assembleTeamLeadDecision", () => {
     );
     expect(env.systemPrompt).toContain("## Execution Mode: REVIEW (Interactive)");
     expect(env.systemPrompt).toContain("PAUSES between every specialist");
-    expect(env.systemPrompt).toContain('Do NOT promise that two specialists will work "in parallel"');
+    expect(env.systemPrompt).toContain('Never use "in parallel"');
     expect(env.systemPrompt).not.toContain("## Execution Mode: AUTO");
+  });
+
+  // Sprint exec-mode-ux follow-up: the first preview run had Haiku mirroring
+  // the user's "in parallel" wording into a "Maya and Jordan in parallel"
+  // kickoff even with the interactive block injected. Strengthened block now
+  // has an explicit override-mirroring clause + worked examples.
+  it("instructs the kickoff to override mirroring when user says 'in parallel' but mode is interactive", () => {
+    const env = assembleTeamLeadDecision(
+      directAnswerPrompt,
+      "Hi",
+      [],
+      specialists,
+      "",
+      undefined,
+      null,
+      "interactive",
+    );
+    expect(env.systemPrompt).toMatch(/This rule overrides any temporal\/literal mirroring/);
+    expect(env.systemPrompt).toMatch(/if the user said.*in parallel.*you still describe sequential/i);
+    // Worked example with the exact preview-bug user phrasing — proves the
+    // rephrasing pattern lands in the prompt verbatim.
+    expect(env.systemPrompt).toContain("research llamas then write a 200-word post and in parallel analyze migration patterns");
   });
 
   it("defaults to REVIEW (interactive) framing when mode is omitted", () => {

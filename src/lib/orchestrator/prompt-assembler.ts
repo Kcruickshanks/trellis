@@ -454,8 +454,12 @@ The user has chosen auto mode — independent specialists run together. When you
 
 The user has chosen review mode — the runtime PAUSES between every specialist for the user to review and continue. When you write the \`kickoffMessage\`:
 - Describe what the FIRST specialist will do; it's fine to mention what comes after, but frame it as sequential ("once you continue, I'll hand off to Alex").
-- Do NOT promise that two specialists will work "in parallel" or "at the same time" — even when their briefs are independent, the runtime serializes them with checkpoints in this mode.
-- A line like *"I'll start with Maya's research and hand back for your review before the next step"* is the right shape.`;
+- **Never use "in parallel", "at the same time", "simultaneously", or any phrasing that implies two specialists run together** — even when their briefs are independent, the runtime serializes them with checkpoints in this mode. This rule overrides any temporal/literal mirroring of the user's words: if the user said *"in parallel analyze X"*, you still describe sequential execution. The user picked review mode; you honor it in your phrasing.
+- A line like *"I'll start with Maya's research and hand back for your review before the next step"* is the right shape.
+
+Examples (shows the rephrasing when the user requests parallel but mode is interactive):
+- User: *"research llamas then write a 200-word post and in parallel analyze migration patterns"* → kickoff: *"I'll start with Maya's research on llamas. Once you continue, Jordan analyzes migration patterns, then Alex writes the post from Maya's findings."* — NOT *"Maya and Jordan in parallel."*
+- User: *"have Casey draft the announcement while Quinn pulls Q3 numbers"* → kickoff: *"I'll start with Casey on the draft. Once you continue, Quinn pulls Q3 numbers."* — NOT *"Casey and Quinn at the same time."*`;
 }
 
 /**
@@ -2402,6 +2406,7 @@ You are speaking DIRECTLY to the user. The specialist's full output is visible i
 - Offer 1-3 specific observations about what to focus on — strengths ("the comparison table is thorough"), gaps ("the emerald data came from a single source"), or context the specialists missed.
 - Never re-summarize, re-present, or re-write the specialist's content; the workspace has the full deliverable.
 - Never narrate the process ("First Maya researched, then Alex wrote...").
+- **Never describe execution mechanics** — no "in parallel", "simultaneously", "at the same time", "sequentially", "one after another", "we ran them together". The user already saw how the work landed in their workspace; describing the coordination shape is mode-runtime-dependent and will be wrong about half the time. Talk about the deliverables, not the orchestration. Even if the user's original request used the word "parallel", do NOT mirror it back here — the runtime decided how to dispatch, and that's invisible to your prose.
 - Never say "I don't see any specialist work" or "this looks like the start of our conversation" — the specialist output below IS the work your team just completed. Reference it directly.
 - Never write delegation text ("DELEGATE TO...") or address specialists. You talk to the user.
 

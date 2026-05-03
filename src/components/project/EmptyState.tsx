@@ -29,11 +29,7 @@ export function EmptyState({
 }: EmptyStateProps) {
   const router = useRouter();
   const lead = teamLeadName ?? "Your team";
-
-  // Strip "the user's '...' project" shape if a description ends up here that
-  // way — the EmptyState reads conversationally, not third-person factual.
-  const trimmed = description?.trim() ?? "";
-  const teaser = trimmed.length > 0 ? trimmed : null;
+  const hasBrief = (description?.trim().length ?? 0) > 0;
 
   return (
     <div className="flex min-h-[480px] flex-col items-center justify-center px-8 py-16 text-center">
@@ -43,22 +39,27 @@ export function EmptyState({
         style={{ transitionDuration: "var(--duration-element)" }}
       />
 
-      <p className="font-[family-name:var(--font-display)] text-[20px] italic text-text-secondary mb-5">
+      {/* Headline — Fraunces stays for the editorial moment but italic was
+          fighting legibility. Sentence-cased for a calmer rhythm. */}
+      <h2 className="font-[family-name:var(--font-display)] text-[22px] font-medium text-text-primary mb-4">
         A fresh canvas for your team.
-      </p>
+      </h2>
 
+      {/*
+        Body: don't quote the project description verbatim — it's already
+        rendered in ProjectHeader directly above this. Just signal that the
+        team has the brief (which is true: Chunk 0.6 silent injection picks up
+        `description` into every system prompt at dispatch). When there's no
+        brief yet, drop the briefed-team framing and just invite a chat.
+      */}
       <p className="max-w-[44ch] text-[15px] leading-relaxed text-text-secondary mb-10">
-        {teaser ? (
+        {hasBrief ? (
           <>
-            {lead} and the team know this project&apos;s about{" "}
-            <span className="text-text-primary">{teaser}</span> Just ask &mdash;
-            they&apos;ll adapt.
+            {lead} has your brief. Ask anything &mdash; the team will adapt to
+            whatever you need here.
           </>
         ) : (
-          <>
-            {lead} and the team are ready. Ask anything &mdash; they&apos;ll
-            adapt to whatever this project is about.
-          </>
+          <>{lead} and the team are ready. Just ask.</>
         )}
       </p>
 

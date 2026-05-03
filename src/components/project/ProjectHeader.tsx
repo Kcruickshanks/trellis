@@ -3,14 +3,13 @@
 import { usePanelStore } from "@/stores/panel-store";
 
 /**
- * Sprint 3 — editorial-style header for the project homepage.
+ * Sprint 3 — header for the project homepage.
  *
  * Fraunces 32px project name reads as a chapter title; the description below
- * sits as a pull-quote (italic, sage). The right-aligned [Workspace ▷] button
- * docks the existing WorkspacePanel — same component the SidebarLayout already
- * mounts on /project/[id] (after Step 7's mount-condition change). This is the
- * only chrome on the page; project settings (rename, edit brief, archive,
- * delete) is deferred to Sprint 3.1.
+ * is body-text styled (DM Sans, not italic) so it's actually readable as the
+ * project's working brief — earlier pull-quote-italic treatment competed with
+ * legibility for paragraph-length descriptions. The right-aligned [Workspace ▷]
+ * button docks the existing WorkspacePanel.
  */
 
 interface ProjectHeaderProps {
@@ -35,10 +34,7 @@ export function ProjectHeader({ name, description }: ProjectHeaderProps) {
           {description && (
             <>
               <div className="mt-3 mb-3 h-px w-8 bg-accent-soft/60" aria-hidden />
-              <p
-                className="font-[family-name:var(--font-display)] text-[16px] italic leading-relaxed text-text-secondary max-w-[64ch] whitespace-pre-line"
-                style={{ letterSpacing: "0.005em" }}
-              >
+              <p className="text-[15px] leading-relaxed text-text-secondary max-w-[64ch] whitespace-pre-line">
                 {description}
               </p>
             </>

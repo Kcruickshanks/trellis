@@ -1,12 +1,1 @@
-{
-  "crons": [
-    {
-      "path": "/api/cron/session-cleanup",
-      "schedule": "0 4 * * *"
-    },
-    {
-      "path": "/api/cron/memory-reflection",
-      "schedule": "0 0 * * *"
-    }
-  ]
-}
+{}

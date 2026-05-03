@@ -111,6 +111,89 @@ function computeFinalScore(
 }
 
 /**
+ * 2026-05-03 auto-eval: rough token-count approximation for memory content.
+ * Used to populate `total_memory_tokens` on retrieval events so the eval
+ * summary can track whether the per-dispatch token budget is drifting.
+ *
+ * Approximation only — Anthropic's tokenizer would be exact but requires a
+ * round-trip. ~4 chars/token is the standard rule-of-thumb that lands within
+ * 10% for English prose, which is the precision this metric needs.
+ */
+function approxTokenCount(memories: ScoredMemory[]): number {
+  let chars = 0;
+  for (const m of memories) {
+    chars += m.content.length;
+    if (m.contextDescription) chars += m.contextDescription.length;
+  }
+  return Math.ceil(chars / 4);
+}
+
+/**
+ * 2026-05-03 auto-eval: fire-and-forget capture of a retrieval event into
+ * `memory_retrieval_events`. 10% of events are flagged `sampled_for_judgment`
+ * so the daily memory-judge cron rates only a bounded subset (cost-bounded).
+ *
+ * Same `.then(onFulfilled, onRejected)` pattern as `fireMemoryCostTelemetry` —
+ * Supabase builder surfaces errors on the fulfilled path; `.catch()` alone
+ * misses constraint / signature failures.
+ *
+ * Skipped when `workflowRunId` is omitted — reconciler-gate searches don't
+ * carry one and shouldn't pollute the eval signal.
+ */
+function captureRetrievalEvent(
+  db: Database,
+  args: {
+    userId: string;
+    workflowRunId: string;
+    agentId?: string;
+    projectId?: string;
+    queryText: string;
+    queryEmbedding: number[];
+    memories: ScoredMemory[];
+    retrievalLatencyMs: number;
+    embeddingLatencyMs: number;
+  },
+): void {
+  const sampledForJudgment = Math.random() < 0.1;
+  const totalTokens = approxTokenCount(args.memories);
+
+  db.from("memory_retrieval_events")
+    .insert({
+      user_id: args.userId,
+      agent_id: args.agentId ?? null,
+      project_id: args.projectId ?? null,
+      workflow_run_id: args.workflowRunId,
+      query_text: args.queryText,
+      // Only store the embedding for sampled rows. Saves ~4KB per non-sampled
+      // write (1024 floats serialized as JSON).
+      query_embedding: sampledForJudgment ? JSON.stringify(args.queryEmbedding) : null,
+      returned_memory_ids: args.memories.map((m) => m.id),
+      returned_rrf_scores: args.memories.map((m) => m.rrfScore),
+      top_k_returned: args.memories.length,
+      retrieval_latency_ms: args.retrievalLatencyMs,
+      embedding_latency_ms: args.embeddingLatencyMs,
+      total_memory_tokens: totalTokens,
+      sampled_for_judgment: sampledForJudgment,
+    })
+    .then(
+      (result) => {
+        const err = (result as { error?: { message?: string } } | null | undefined)?.error;
+        if (err) {
+          console.warn(
+            "[memory] captureRetrievalEvent failed:",
+            err.message ?? err,
+          );
+        }
+      },
+      (err: unknown) =>
+        console.warn(
+          "[memory] captureRetrievalEvent failed:",
+          err instanceof Error ? err.message : err,
+        ),
+    );
+}
+
+/**
  * Fire-and-forget cost telemetry. Per CLAUDE.md `Database & Workflow`
  * invariant on Supabase RPC error logging: use `.then(onFulfilled, onRejected)`,
  * NOT `.catch()`. The RPC builder is not a Promise and surfaces errors via
@@ -515,6 +598,7 @@ export function createMemoryModule(
     const preferTier = opts.preferTier === undefined ? 'consolidated' : opts.preferTier;
     const projectScope = opts.projectScope === undefined ? 'boost' : opts.projectScope;
 
+    const searchStartedAt = Date.now();
     const { data, error } = await db.rpc('hybrid_memory_search', {
       p_user_id: userId,
       p_query_embedding: JSON.stringify(queryVector),
@@ -526,6 +610,7 @@ export function createMemoryModule(
       p_prefer_tier: preferTier,
       p_project_scope: projectScope,
     });
+    const retrievalLatencyMs = Date.now() - searchStartedAt;
 
     if (error) {
       console.warn("Memory search error:", error.message);
@@ -587,6 +672,24 @@ export function createMemoryModule(
               err instanceof Error ? err.message : err,
             ),
         );
+    }
+
+    // 2026-05-03 auto-eval: capture retrieval event for the daily judge cron.
+    // Only fires when the caller threaded `workflowRunId` (dispatch retrievals
+    // do; reconciler-gate searches don't). Fire-and-forget — never blocks the
+    // returned results.
+    if (opts.workflowRunId) {
+      captureRetrievalEvent(db, {
+        userId,
+        workflowRunId: opts.workflowRunId,
+        agentId,
+        projectId,
+        queryText,
+        queryEmbedding: queryVector,
+        memories: scored,
+        retrievalLatencyMs,
+        embeddingLatencyMs: opts.embeddingLatencyMs ?? 0,
+      });
     }
 
     return scored;
@@ -679,8 +782,8 @@ export function createMemoryModule(
   ): Promise<RawMemoryStats> {
     // Use listMemories under the hood (in-process aggregation). A direct
     // SQL aggregate would be cheaper but adding a new SQL function for one
-    // count is overkill. The 50-row cap on raw memories per agent (per the
-    // consolidation prompt's MAX_RAW_FOR_PROMPT) keeps this fast in practice.
+    // count is overkill. The 200-row cap on raw memories per agent matches
+    // the consolidator's input cap; both surfaces stay aligned.
     const rows = await listMemories(userId, {
       tier: 'raw',
       agentId,
@@ -758,12 +861,18 @@ export function createMemoryModule(
       }
     }
 
-    // 2. Raw fetch — last 30 days, cap 50, raw tier only.
+    // 2. Raw fetch — last 30 days, cap 200, raw tier only.
+    //
+    // Pre-2026-05-03: cap was 50, which stranded older raw memories on heavy
+    // users (e.g., Maya at 123 raw → top-50 means 73 never reach Sonnet).
+    // Raised to 200 — Sonnet input cost scales linearly; 200 still fits a
+    // single tool call (~50K tokens worst case for 200 long memories).
+    // Beyond 200 we'd need pre-clustering before Sonnet (out of scope).
     const allRaw = await listMemories(userId, {
       tier: 'raw',
       agentId,
       status: 'confirmed',
-      limit: 50,
+      limit: 200,
     });
     const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
     const rawMemories = allRaw.filter((m) => m.createdAt.getTime() >= cutoff);
@@ -780,9 +889,22 @@ export function createMemoryModule(
       return { outcome: 'quality-gate', consolidationsCreated: 0, consolidationDetails: [] };
     }
 
+    // 2026-05-03 duplicate-prevention: fetch existing consolidated memories
+    // for this agent so the consolidator can choose SUPERSEDE (refine an
+    // existing rule) over ADD (always create new). Without this, repeated
+    // consolidation passes covering the same theme produce near-duplicate
+    // rules — exactly the noise we're trying to prevent.
+    const existingConsolidated = await listMemories(userId, {
+      tier: 'consolidated',
+      agentId,
+      status: 'confirmed',
+      limit: 100,
+    });
+
     // 4. Sonnet
     const output = await consolidator.consolidate({
       rawMemories,
+      existingConsolidated,
       signal: opts.signal,
     });
     if (!output) {
@@ -793,10 +915,46 @@ export function createMemoryModule(
     }
 
     // 5. INSERT consolidations as pre-enriched memories.
+    //
+    // 2026-05-03 supersede branch: when Sonnet flagged a consolidation as
+    // refining an existing rule (`supersedesConsolidatedId`), we:
+    //   (a) union parent_memory_ids — old's + new's — so raw parents remain
+    //       excluded from retrieval (parent-exclusion subquery joins on
+    //       tier='consolidated' regardless of status, but losing parents
+    //       would re-expose raw rows);
+    //   (b) dismiss the old row FIRST (status='dismissed', invisible to
+    //       retrieval — read path filters status IN ('confirmed','pending'));
+    //   (c) saveMemory the new row with the merged parents.
+    //
+    // Window between (b) and (c): both old AND new are "missing" from
+    // retrieval (~50-200ms). Better than the inverse (both visible → noise),
+    // since parent-exclusion still works during the window via the dismissed
+    // row's tier='consolidated' marker.
+    const existingById = new Map(existingConsolidated.map((m) => [m.id, m] as const));
     let saved = 0;
     const consolidationDetails: ConsolidationAttemptResult["consolidationDetails"] = [];
     for (const consolidation of output.consolidations) {
       try {
+        let mergedParents = consolidation.parentMemoryIds;
+        const supersedeId = consolidation.supersedesConsolidatedId;
+        if (supersedeId) {
+          const old = existingById.get(supersedeId);
+          if (old) {
+            const union = new Set<string>(old.parentMemoryIds ?? []);
+            for (const id of mergedParents) union.add(id);
+            mergedParents = Array.from(union);
+            // Dismiss old first so the retrieval surface flips cleanly.
+            await dismissMemory(userId, old.id);
+          } else {
+            // Defensive: validSupersedeIds should have caught this, but if
+            // the existing set drifted between consolidator + saveMemory
+            // (impossible today; future-proofing), fall through to ADD.
+            console.warn(
+              `[memory.consolidateAgent] supersedesConsolidatedId=${supersedeId} not in existing set; treating as ADD`,
+            );
+          }
+        }
+
         const insertedMemory = await saveMemory(
           {
             userId,
@@ -812,19 +970,21 @@ export function createMemoryModule(
             keywords: consolidation.keywords,
             contextDescription: consolidation.contextDescription,
             tier: 'consolidated',
-            parentMemoryIds: consolidation.parentMemoryIds,
+            parentMemoryIds: mergedParents,
           },
           { signal: opts.signal },
         );
         saved++;
         // Piece 6: capture detail so the caller can fire memory_consolidated
         // SSE events. The id is the just-INSERTed row's; parents come from
-        // the Sonnet-supplied list (same set the row's parent_memory_ids
-        // column carries, since saveMemory passes it through).
+        // the merged list (so SSE consumers see the full provenance after a
+        // supersede, not just the new raw evidence).
         consolidationDetails.push({
           consolidatedMemoryId: insertedMemory.id,
-          parentMemoryIds: consolidation.parentMemoryIds,
-          reasoning: consolidation.reasoning,
+          parentMemoryIds: mergedParents,
+          reasoning: supersedeId
+            ? `[supersede ${supersedeId}] ${consolidation.reasoning}`
+            : consolidation.reasoning,
         });
       } catch (err) {
         console.warn(

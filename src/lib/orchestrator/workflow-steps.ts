@@ -363,8 +363,10 @@ async function buildAgentMemoryBlock(
   query: string,
   archetype: string,
   signal?: AbortSignal,
+  /** 2026-05-03 auto-eval: forwarded so the captured event row links to the dispatch. */
+  workflowRunId?: string,
 ): Promise<string> {
-  return (await buildAgentMemoryContext(userId, projectId, query, archetype, signal)).block;
+  return (await buildAgentMemoryContext(userId, projectId, query, archetype, signal, workflowRunId)).block;
 }
 
 /**
@@ -384,9 +386,17 @@ async function buildAgentMemoryContext(
   query: string,
   archetype: string,
   signal?: AbortSignal,
+  /**
+   * 2026-05-03 auto-eval: when present, threaded into `selectMemoriesForAgent`
+   * → `memory.searchWithVector` so the retrieval emits a `memory_retrieval_events`
+   * row. Every dispatch retrieval should pass it; ad-hoc utility callers may omit.
+   */
+  workflowRunId?: string,
 ): Promise<{ block: string; memories: ScoredMemory[] }> {
   try {
+    const embedStartedAt = Date.now();
     const queryVector = await memoryModule.embedQuery(query, signal);
+    const embeddingLatencyMs = Date.now() - embedStartedAt;
     const memories = await selectMemoriesForAgent(
       memoryModule,
       userId,
@@ -395,6 +405,8 @@ async function buildAgentMemoryContext(
       archetype,
       undefined,
       projectId ?? undefined,
+      workflowRunId,
+      embeddingLatencyMs,
     );
     return {
       block: buildMemoryBlock(memories, MEMORY_TOKEN_BUDGET),
@@ -750,6 +762,7 @@ export async function decideRoute(
     context.memoryQuery,
     "team_lead",
     signal,
+    input.trellisRunId,
   );
 
   const handoff = assembleTeamLeadDecision(
@@ -993,6 +1006,7 @@ export async function streamDirectAnswerStep(
     context.memoryQuery,
     "team_lead",
     signal,
+    input.trellisRunId,
   );
 
   const handoff = assembleDirectHandoff(
@@ -1127,6 +1141,7 @@ export async function dispatchSpecialistStep(
     context.memoryQuery,
     agent.archetype ?? "custom",
     signal,
+    input.trellisRunId,
   );
   const memoryBlock = memCtx.block;
 
@@ -1644,6 +1659,7 @@ export async function dispatchSpecialistTeamStep(
               context.memoryQuery,
               agent.archetype ?? "custom",
               signal,
+              input.trellisRunId,
             );
             const memoryBlock = memCtx.block;
 
@@ -2316,6 +2332,7 @@ export async function reviewOutputsStep(
     context.memoryQuery,
     "team_lead",
     signal,
+    input.trellisRunId,
   );
 
   const handoff = assembleReviewHandoff(
@@ -2596,6 +2613,7 @@ export async function synthesizeStep(
     context.memoryQuery,
     "team_lead",
     signal,
+    input.trellisRunId,
   );
 
   const agentOutputs = toAgentOutputs(outputs);

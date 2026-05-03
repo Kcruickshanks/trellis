@@ -108,6 +108,19 @@ export interface RetrievalOptions {
    * of riding the 15s timeout backstop. See MEM-F1 in modular-audit-findings.md.
    */
   signal?: AbortSignal;
+  /**
+   * 2026-05-03 auto-eval: when present, the retrieval emits a fire-and-forget
+   * row to `memory_retrieval_events` so the daily judge cron can sample it.
+   * Reconciler-gate searches and ad-hoc utility searches don't pass this —
+   * only dispatch retrievals that drive a specialist's memory block.
+   */
+  workflowRunId?: string;
+  /**
+   * 2026-05-03 auto-eval: timing signal threaded from the embedding step so the
+   * captured event row reflects total embed-then-search latency, not just SQL
+   * search time. Optional; falls back to 0 in the event row when omitted.
+   */
+  embeddingLatencyMs?: number;
 }
 
 export interface ListOptions {

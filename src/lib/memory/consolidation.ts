@@ -47,6 +47,15 @@ export interface ConsolidatedMemory {
   category: MemoryCategory;
   contextDescription: string;
   reasoning: string;
+  /**
+   * 2026-05-03 duplicate-prevention: when set, this consolidation
+   * SUPERSEDES an existing consolidated memory (id from the supplied
+   * `existingConsolidated` set). Caller dismisses the old row + saves the
+   * new one with a UNIONED parent_memory_ids set so raw parents remain
+   * excluded from retrieval. Use this when the new pattern is a refinement
+   * of an existing rule, not a brand-new pattern.
+   */
+  supersedesConsolidatedId?: string | null;
 }
 
 export interface ConsolidationOutput {
@@ -59,10 +68,19 @@ export interface ConsolidatorInput {
   /**
    * The raw memories to generalize. Caller pre-fetches via the memory
    * module's `listMemories` (or a dedicated raw-fetch helper) — usually
-   * the last 30 days, capped at 50, scoped to (userId, agentId,
+   * the last 30 days, capped at 200, scoped to (userId, agentId,
    * tier='raw').
    */
   rawMemories: Memory[];
+  /**
+   * 2026-05-03 duplicate-prevention: existing tier='consolidated' memories
+   * for this (userId, agentId). Sonnet sees these so it can choose between
+   * SUPERSEDE (refining an existing rule) and ADD (genuinely new pattern)
+   * instead of always creating new — which over time produces near-duplicate
+   * consolidations covering the same theme. Empty array = no existing
+   * consolidations for this agent yet (first consolidation pass).
+   */
+  existingConsolidated?: Memory[];
   signal?: AbortSignal;
 }
 
@@ -238,6 +256,11 @@ export const SUBMIT_CONSOLIDATIONS_TOOL: CustomTool = {
               description:
                 "One sentence explaining why these specific raw memories cluster into one rule. Audit trail for retrospective review.",
             },
+            supersedesConsolidatedId: {
+              type: "string",
+              description:
+                "Optional. When this consolidation REFINES an existing consolidated rule (same theme, new evidence sharpens or extends it), set this to the existing rule's id from the supplied 'Existing consolidated rules' list. Leave unset for genuinely new patterns. The caller will dismiss the old rule and save the new one with merged provenance. Do NOT supersede when the new rule is just adjacent or related — only when it's a stronger version of the SAME pattern.",
+            },
           },
           required: [
             "content",
@@ -273,12 +296,25 @@ For each coherent cluster of raw memories that share a theme:
 
 Memories that don't fit any pattern (one-offs, outliers) — leave as raw. Don't force consolidation.
 
+# Existing consolidated rules — DO NOT DUPLICATE
+
+You will be shown the existing consolidated rules for this agent (under "# Existing consolidated rules"). For each new pattern you identify in the raw memories, decide:
+
+- **SUPERSEDE** — when the new raw evidence REFINES an existing rule (same theme, sharper wording, additional examples that strengthen the pattern). Set \`supersedesConsolidatedId\` to the existing rule's id. Examples that count as superseding:
+    - Existing: "Casey writes casual, not corporate." New raw evidence: 4 corrections to drop em-dash chaining and AI-ish parallel structure. → New rule "Casey writes casual — drop em-dash chaining, AI-ish parallel structure" SUPERSEDES the existing.
+    - Existing: "Maya prefers per-quarter data." New raw evidence: 3 mentions of "exclude exec summary" alongside per-quarter requests. → New rule "Maya prefers per-quarter data with the exec summary skipped" SUPERSEDES the existing.
+
+- **ADD (do not set supersedesConsolidatedId)** — when the new pattern is GENUINELY DIFFERENT from anything in the existing list. Adjacent or related is NOT enough — only set ADD when no existing rule covers the same underlying theme.
+
+When in doubt, prefer SUPERSEDE over ADD. Two rules covering the same theme is the failure mode we're trying to prevent — duplicates produce noise on retrieval. One sharpened rule beats two near-duplicates.
+
 # Hard guardrails
 
 - Don't invent rules the parents don't actually support. If 4 raw memories say "casual" and 1 says "actually formal for legal docs", DO NOT consolidate the formal one into a "casual" rule. Either keep them as separate consolidations or leave the formal as raw.
 - The consolidated content should be more SPECIFIC than the raw memories combined, not less. Bad: "user has writing preferences." Good: the worked example above.
 - Use the user's actual terminology when present. Don't synonymize their words.
 - Don't add disclaimers like "based on these observations..." or "it appears that..." — just write the rule directly.
+- Never SUPERSEDE a consolidated rule unless the underlying theme is the SAME. Two adjacent rules ("voice/style" and "format/length") should stay as two separate consolidations.
 
 # Output
 
@@ -288,10 +324,16 @@ Use the submit_consolidations tool. May produce multiple consolidations from the
  * Validate a single consolidation tool result. Returns the parsed
  * `ConsolidatedMemory` when valid, or null when malformed (caller drops
  * with warn-log).
+ *
+ * `validSupersedeIds` is the set of existing-consolidated memory ids the
+ * tool is allowed to supersede. When Sonnet returns a `supersedesConsolidatedId`
+ * outside this set, we drop the field (treat as ADD) rather than rejecting
+ * the whole consolidation — the rule itself may still be useful.
  */
 function parseConsolidationItem(
   input: Record<string, unknown>,
   validParentIds: Set<string>,
+  validSupersedeIds: Set<string>,
 ): ConsolidatedMemory | null {
   const content = input.content;
   if (typeof content !== "string" || content.trim().length === 0) return null;
@@ -331,6 +373,21 @@ function parseConsolidationItem(
   const reasoning = input.reasoning;
   if (typeof reasoning !== "string" || reasoning.length === 0) return null;
 
+  // Optional supersedesConsolidatedId. Drop it silently if Sonnet returns an
+  // id outside the valid existing-consolidated set — treat as ADD. Don't
+  // reject the whole consolidation; the content is still useful.
+  let supersedesConsolidatedId: string | null = null;
+  const rawSupersede = input.supersedesConsolidatedId;
+  if (typeof rawSupersede === "string" && rawSupersede.length > 0) {
+    if (validSupersedeIds.has(rawSupersede)) {
+      supersedesConsolidatedId = rawSupersede;
+    } else {
+      console.warn(
+        `[memory.consolidator] supersedesConsolidatedId="${rawSupersede}" not in existingConsolidated set; treating as ADD`,
+      );
+    }
+  }
+
   return {
     content: content.trim(),
     type: type as MemoryType,
@@ -339,6 +396,7 @@ function parseConsolidationItem(
     category: category as MemoryCategory,
     contextDescription,
     reasoning,
+    supersedesConsolidatedId,
   };
 }
 
@@ -354,6 +412,30 @@ function formatRawMemoriesForPrompt(rawMemories: Memory[]): string {
     .join("\n\n");
 }
 
+/**
+ * 2026-05-03 duplicate-prevention: format existing consolidations Sonnet may
+ * choose to supersede. Includes id (so Sonnet can reference in the
+ * supersedesConsolidatedId field), category, content, parent count, and a
+ * relative-age cue. parent_memory_ids are summarized as a count rather than
+ * dumped verbatim — Sonnet doesn't need the ids, just the signal that this
+ * rule has accumulated evidence.
+ */
+function formatExistingConsolidatedForPrompt(existing: Memory[]): string {
+  if (existing.length === 0) {
+    return "(none — this is the first consolidation pass for this agent.)";
+  }
+  return existing
+    .map((m) => {
+      const ageDays = Math.floor(
+        (Date.now() - m.createdAt.getTime()) / (1000 * 60 * 60 * 24),
+      );
+      const cat = m.category ? ` category=${m.category}` : "";
+      const parentCount = m.parentMemoryIds?.length ?? 0;
+      return `id=${m.id} type=${m.type}${cat} parents=${parentCount} age=${ageDays}d\n  "${m.content}"`;
+    })
+    .join("\n\n");
+}
+
 export function createConsolidator(deps: ConsolidatorDeps): Consolidator {
   const { agentExecution } = deps;
   const model =
@@ -364,14 +446,15 @@ export function createConsolidator(deps: ConsolidatorDeps): Consolidator {
   async function consolidate(
     input: ConsolidatorInput,
   ): Promise<ConsolidationOutput | null> {
-    const { rawMemories, signal } = input;
+    const { rawMemories, existingConsolidated = [], signal } = input;
     if (rawMemories.length < MIN_RAW_FOR_CONSOLIDATION) {
       return null;
     }
 
     try {
       const validParentIds = new Set(rawMemories.map((m) => m.id));
-      const userMessage = `# Agent's accumulated raw memories\n\n${formatRawMemoriesForPrompt(rawMemories)}\n\nUse the submit_consolidations tool to generalize coherent patterns into consolidated rules.`;
+      const validSupersedeIds = new Set(existingConsolidated.map((m) => m.id));
+      const userMessage = `# Agent's accumulated raw memories\n\n${formatRawMemoriesForPrompt(rawMemories)}\n\n# Existing consolidated rules\n\n${formatExistingConsolidatedForPrompt(existingConsolidated)}\n\nUse the submit_consolidations tool. For each new pattern, decide SUPERSEDE (refining an existing rule — set supersedesConsolidatedId) vs ADD (genuinely new pattern — leave supersedesConsolidatedId unset). Prefer SUPERSEDE when in doubt; duplicates are the failure mode we're preventing.`;
 
       const result = await agentExecution.executeAgent(
         {
@@ -404,19 +487,35 @@ export function createConsolidator(deps: ConsolidatorDeps): Consolidator {
       }
 
       const consolidations: ConsolidatedMemory[] = [];
+      const seenSupersedes = new Set<string>();
       for (const item of rawConsolidations) {
         if (typeof item !== "object" || item === null) continue;
         const parsed = parseConsolidationItem(
           item as Record<string, unknown>,
           validParentIds,
+          validSupersedeIds,
         );
-        if (parsed) {
-          consolidations.push(parsed);
-        } else {
+        if (!parsed) {
           console.warn(
             "[memory.consolidator] dropping malformed consolidation item",
           );
+          continue;
         }
+        // Defensive dedupe: Sonnet should not propose superseding the SAME
+        // existing memory in two separate consolidations within one batch
+        // (would race the dismiss-then-save flow). When it happens, drop the
+        // duplicate field on subsequent entries (treat as ADD).
+        if (parsed.supersedesConsolidatedId) {
+          if (seenSupersedes.has(parsed.supersedesConsolidatedId)) {
+            console.warn(
+              `[memory.consolidator] duplicate supersedesConsolidatedId=${parsed.supersedesConsolidatedId} in batch; treating as ADD`,
+            );
+            parsed.supersedesConsolidatedId = null;
+          } else {
+            seenSupersedes.add(parsed.supersedesConsolidatedId);
+          }
+        }
+        consolidations.push(parsed);
       }
 
       // Sonnet may legitimately decide no patterns warrant consolidation;

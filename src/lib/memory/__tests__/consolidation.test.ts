@@ -243,6 +243,25 @@ describe("SUBMIT_CONSOLIDATIONS_TOOL schema", () => {
       schema.properties.consolidations.items.properties.category.enum,
     ).toEqual([...MEMORY_CATEGORIES]);
   });
+
+  it("supersedesConsolidatedId is an optional string (NOT in required list)", () => {
+    const schema = SUBMIT_CONSOLIDATIONS_TOOL.input_schema as {
+      properties: {
+        consolidations: {
+          items: {
+            required: string[];
+            properties: { supersedesConsolidatedId: { type: string } };
+          };
+        };
+      };
+    };
+    expect(
+      schema.properties.consolidations.items.required,
+    ).not.toContain("supersedesConsolidatedId");
+    expect(
+      schema.properties.consolidations.items.properties.supersedesConsolidatedId.type,
+    ).toBe("string");
+  });
 });
 
 describe("createConsolidator.consolidate — success path", () => {
@@ -341,6 +360,171 @@ describe("createConsolidator.consolidate — success path", () => {
     expect(out!.consolidations).toHaveLength(0);
     // Token usage still tracked for cost telemetry.
     expect(out!.inputTokens).toBe(100);
+  });
+});
+
+describe("createConsolidator.consolidate — supersede branch (2026-05-03 dup prevention)", () => {
+  it("includes existing consolidations in the user message so Sonnet can choose SUPERSEDE vs ADD", async () => {
+    const mockExec = makeMockAgentExecution(async () => ({
+      content: "",
+      inputTokens: 0,
+      outputTokens: 0,
+      toolCalls: [{ name: "submit_consolidations", input: { consolidations: [] } }],
+    }));
+    const consolidator = createConsolidator({ agentExecution: mockExec });
+    const existing = [
+      makeMemory({ id: "consol-1", tier: "consolidated", content: "Casey writes casual" }),
+      makeMemory({ id: "consol-2", tier: "consolidated", content: "Maya prefers per-quarter" }),
+    ];
+    await consolidator.consolidate({
+      rawMemories: [makeMemory({ id: "r1" }), makeMemory({ id: "r2" }), makeMemory({ id: "r3" })],
+      existingConsolidated: existing,
+    });
+
+    const userMessageContent = mockExec.calls[0].messages[0].content;
+    expect(typeof userMessageContent).toBe("string");
+    const userMessage = userMessageContent as string;
+    expect(userMessage).toContain("Existing consolidated rules");
+    expect(userMessage).toContain("consol-1");
+    expect(userMessage).toContain("consol-2");
+    expect(userMessage).toContain("Casey writes casual");
+  });
+
+  it("emits the empty marker when no existing consolidations exist (first-pass agent)", async () => {
+    const mockExec = makeMockAgentExecution(async () => ({
+      content: "",
+      inputTokens: 0,
+      outputTokens: 0,
+      toolCalls: [{ name: "submit_consolidations", input: { consolidations: [] } }],
+    }));
+    const consolidator = createConsolidator({ agentExecution: mockExec });
+    await consolidator.consolidate({
+      rawMemories: [makeMemory({ id: "r1" }), makeMemory({ id: "r2" }), makeMemory({ id: "r3" })],
+      existingConsolidated: [],
+    });
+    const userMessage = mockExec.calls[0].messages[0].content as string;
+    expect(userMessage).toContain("(none — this is the first consolidation pass for this agent.)");
+  });
+
+  it("preserves valid supersedesConsolidatedId on parsed output", async () => {
+    const existing = [makeMemory({ id: "consol-A", tier: "consolidated" })];
+    const mockExec = makeMockAgentExecution(async () => ({
+      content: "",
+      inputTokens: 0,
+      outputTokens: 0,
+      toolCalls: [{
+        name: "submit_consolidations",
+        input: {
+          consolidations: [{
+            content: "Refined Casey rule",
+            type: "lesson",
+            parentMemoryIds: ["r1", "r2"],
+            keywords: ["a", "b", "c"],
+            category: "voice_and_style",
+            contextDescription: "refined",
+            reasoning: "stronger evidence",
+            supersedesConsolidatedId: "consol-A",
+          }],
+        },
+      }],
+    }));
+    const consolidator = createConsolidator({ agentExecution: mockExec });
+    const out = await consolidator.consolidate({
+      rawMemories: [makeMemory({ id: "r1" }), makeMemory({ id: "r2" }), makeMemory({ id: "r3" })],
+      existingConsolidated: existing,
+    });
+
+    expect(out).not.toBeNull();
+    expect(out!.consolidations).toHaveLength(1);
+    expect(out!.consolidations[0].supersedesConsolidatedId).toBe("consol-A");
+  });
+
+  it("drops supersedesConsolidatedId when it is NOT in the existing set (treats as ADD, keeps the consolidation)", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const existing = [makeMemory({ id: "consol-A", tier: "consolidated" })];
+    const mockExec = makeMockAgentExecution(async () => ({
+      content: "",
+      inputTokens: 0,
+      outputTokens: 0,
+      toolCalls: [{
+        name: "submit_consolidations",
+        input: {
+          consolidations: [{
+            content: "New rule",
+            type: "lesson",
+            parentMemoryIds: ["r1", "r2"],
+            keywords: ["a", "b", "c"],
+            category: "voice_and_style",
+            contextDescription: "new",
+            reasoning: "new",
+            supersedesConsolidatedId: "consol-FAKE",
+          }],
+        },
+      }],
+    }));
+    const consolidator = createConsolidator({ agentExecution: mockExec });
+    const out = await consolidator.consolidate({
+      rawMemories: [makeMemory({ id: "r1" }), makeMemory({ id: "r2" }), makeMemory({ id: "r3" })],
+      existingConsolidated: existing,
+    });
+
+    expect(out).not.toBeNull();
+    expect(out!.consolidations).toHaveLength(1);
+    expect(out!.consolidations[0].supersedesConsolidatedId).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("not in existingConsolidated set"),
+    );
+    warnSpy.mockRestore();
+  });
+
+  it("drops duplicate supersedesConsolidatedId in same batch (second occurrence becomes ADD)", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const existing = [makeMemory({ id: "consol-A", tier: "consolidated" })];
+    const mockExec = makeMockAgentExecution(async () => ({
+      content: "",
+      inputTokens: 0,
+      outputTokens: 0,
+      toolCalls: [{
+        name: "submit_consolidations",
+        input: {
+          consolidations: [
+            {
+              content: "First refinement",
+              type: "lesson",
+              parentMemoryIds: ["r1", "r2"],
+              keywords: ["a", "b", "c"],
+              category: "voice_and_style",
+              contextDescription: "first",
+              reasoning: "first",
+              supersedesConsolidatedId: "consol-A",
+            },
+            {
+              content: "Second refinement",
+              type: "lesson",
+              parentMemoryIds: ["r2", "r3"],
+              keywords: ["d", "e", "f"],
+              category: "voice_and_style",
+              contextDescription: "second",
+              reasoning: "second",
+              supersedesConsolidatedId: "consol-A",
+            },
+          ],
+        },
+      }],
+    }));
+    const consolidator = createConsolidator({ agentExecution: mockExec });
+    const out = await consolidator.consolidate({
+      rawMemories: [makeMemory({ id: "r1" }), makeMemory({ id: "r2" }), makeMemory({ id: "r3" })],
+      existingConsolidated: existing,
+    });
+
+    expect(out!.consolidations).toHaveLength(2);
+    expect(out!.consolidations[0].supersedesConsolidatedId).toBe("consol-A");
+    expect(out!.consolidations[1].supersedesConsolidatedId).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("duplicate supersedesConsolidatedId"),
+    );
+    warnSpy.mockRestore();
   });
 });
 

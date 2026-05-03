@@ -5,6 +5,7 @@ import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
 import { MemoryProse } from "./MemoryProse";
 import { MemoryAgentFilter } from "./MemoryAgentFilter";
 import { MemorySearch } from "./MemorySearch";
+import { AgentLensStack } from "./AgentLensStack";
 import type { ProvenanceProps } from "./MemoryProvenance";
 import type { AgentTemplate, TeamTemplate } from "@/lib/shared-types/team";
 
@@ -142,6 +143,11 @@ export function SharedMemory() {
         className="relative mx-auto px-6 pb-24 pt-12"
         style={{ maxWidth: "720px" }}
       >
+        {/* 2026-05-03 agent lens — sits at the top of the page above the
+            existing team-wide library. Self-fetches from /api/memories/by-agent
+            and renders nothing in 0-agent / 0-consolidated sparse states. */}
+        <AgentLensStack />
+
         <Hero
           total={total}
           addedThisWeek={countAddedThisWeek(memories)}

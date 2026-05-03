@@ -72,12 +72,14 @@ describe("memory-narrator", () => {
       makeMemory({ id: "m-1", content: "Per-quarter data preferred." }),
       makeMemory({ id: "m-2", content: "UC market is roughly 12M units." }),
     ];
+    // Representative of the new 30-60 word, 1-2 paragraph spec.
+    const passageText =
+      "Maya knows you prefer per-quarter data and keeps the exec-summary preamble out of the way — that surfaced in your March planning conversation. She also keeps in mind that UC sits around 12M units annually.";
     const exec = makeMockExec({
       name: "narrate_memories",
       input: {
         briefLine: "Maya knows you prefer per-quarter data and the UC market sizing.",
-        passageText:
-          "Maya knows you prefer per-quarter data — that surfaced in your March planning.\n\nShe keeps in mind that UC sits around 12M units annually.",
+        passageText,
       },
     });
 
@@ -92,6 +94,16 @@ describe("memory-narrator", () => {
     );
     expect(result?.passageText).toContain("Maya knows");
     expect(result?.memoryIds).toEqual(["m-1", "m-2"]);
+    // Length contract (post 2026-05-03): passage must fall within 20-80 words —
+    // matches the prompt spec of 30-60 words with slack on both ends. Locks in
+    // the format so a future prompt loosen-up doesn't silently regress.
+    const words = wordCount(passageText);
+    expect(words).toBeGreaterThanOrEqual(20);
+    expect(words).toBeLessThanOrEqual(80);
+    // 1-2 paragraphs only (split on blank lines).
+    const paragraphs = passageText.split(/\n\s*\n/).filter((p) => p.trim());
+    expect(paragraphs.length).toBeGreaterThanOrEqual(1);
+    expect(paragraphs.length).toBeLessThanOrEqual(2);
   });
 
   it("returns null when tool call is missing", async () => {

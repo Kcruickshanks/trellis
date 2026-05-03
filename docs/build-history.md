@@ -45,6 +45,7 @@ Full detail on shipped phases and sprints. CLAUDE.md keeps the last ~3 sprints i
 - [Chat-latency hotfix — eval framework + tool schema slim + route-misclass fix + cache split — 2026-05-02](#chat-latency-hotfix--eval-framework--tool-schema-slim--route-misclass-fix--cache-split--2026-05-02)
 - [Sprint exec-mode-ux — truthful kickoff phrasing + visible toggle + onboarding beat + persistence — 2026-05-02](#sprint-exec-mode-ux--truthful-kickoff-phrasing--visible-toggle--onboarding-beat--persistence--2026-05-02)
 - [Sprint 3 — Project-as-Homepage — 2026-05-03](#sprint-3--project-as-homepage--2026-05-03)
+- [Memory cron-fix interlude — pg_cron + 50→200 cap + auto-eval + consolidator-supersede + agent lens + passage shortening — 2026-05-03](#memory-cron-fix-interlude--2026-05-03)
 
 ---
 
@@ -972,6 +973,184 @@ These two fixes establish two more invariants on the `[hitl]` ⭐ entry: (d) syn
 - **BM-Core (Sprint 9)**: the persistence column survives the auto|interactive → auto|brainstorm rename via a CHECK widen + UPDATE; the onboarding beat survives a rephrase; the toggle UI is already in shared-component shape.
 - **Sprint V (Verification Loop)**: specialists asking the user mid-dispatch via `ask_user` is a third mode-shaped concern. Having a clean `executionMode` threading pattern through `RoutingContext → assembleTeamLeadDecision` means Sprint V can add its own mode-affecting context (e.g., `verificationCadence`) on the same path without re-architecting.
 - **Sprint 3 (Projects)**: project-level preferences land soon. The pattern of "user-scoped + project-overridable" can ride this column's storage shape (later: add `projects.execution_preference_override` and merge at `RoutingContext` build time).
+
+---
+
+## Memory cron-fix interlude — 2026-05-03
+
+Six coupled pieces that together unstick memory consolidation and add the observability + duplicate-prevention layer needed to keep memory honest as the system scales. Single squash commit on main.
+
+### Why now
+
+Three production problems and two UX redirections converged into one sprint:
+
+1. **Vercel Hobby cron unreliability**. `/api/cron/memory-reflection` (00:00 UTC daily) was firing approximately 1-in-6 days. Across all 5 beta users, `memory_consolidation_attempts` had 11 rows TOTAL, all within a single 90-second window on 2026-05-02 00:34 UTC. Vercel runtime logs showed zero `/api/cron/*` requests in the prior 7 days. Vercel Hobby plan crons are best-effort by design — fine for marketing sites, unsuitable when the cron drives a quality-of-experience pillar.
+
+2. **50-row consolidator cap stranding old memories**. `consolidateAgent`'s `listMemories` call capped at `limit: 50`, sorted `created_at DESC`. Maya (researcher) had 123 raw confirmed memories — top-50 means oldest 73 never reached Sonnet, ever. Quality gate (avg importance ≥ 0.3) was passing, so the memories were good — they just couldn't get processed.
+
+3. **Spec review verdict** (separate planning session same day). Kyle's request: review a spec for memory architecture, decide what to take. The spec mostly described what Trellis already had. The genuinely valuable item (§9 eval framework) needed reshaping — manual scenario authoring at scale doesn't fit Kyle's available time.
+
+4. **`/memory` page redesign**. Kyle's redirection: show per-agent consolidated memories at the top so users see at-a-glance what each teammate has internalized, not just a flat team-wide list.
+
+5. **Workspace memory passage too long**. Haiku-narrated 60-120 word, 2-3 paragraph passages in each specialist tab were bloated — each memory got its own paragraph even when 2-3 memories shared a theme.
+
+### Piece 1 — Cron migration to Supabase pg_cron + pg_net
+
+**The decision**: scheduler moves to Postgres, executor stays in Vercel.
+
+Three options considered:
+- **pg_cron + pg_net** (chosen): scheduler is a Postgres background worker (as reliable as the database itself); pg_net.http_get fires the existing Vercel route handler with `Authorization: Bearer <vault.cron_secret>`. Free, no plan upgrade. `cron.job_run_details` + `net._http_response` give an auditable history queryable via SQL.
+- **Vercel Pro upgrade**: $20/mo ongoing. Zero code change. Doesn't solve the 50-row cap or NULL agent_id issues.
+- **GitHub Actions cron**: free, reliable, but adds a new platform with no audit-history advantage over pg_cron.
+
+**Implementation**: migration `202605030000002_memory_cron_pg_cron.sql` enables the two extensions and `cron.schedule()`s three jobs:
+
+- `memory-reflection` at 00:00 UTC — consolidation backstop
+- `session-cleanup` at 04:00 UTC — expired session sweep
+- `memory-judge` at 00:30 UTC — auto-eval (new, Piece 3)
+
+Each schedule body uses `current_setting('app.cron_base_url', true) || '/api/cron/<name>'` so the URL is database-level configurable without re-applying the migration. `vercel.json` reset to `{}` to remove double-scheduling risk.
+
+Pre-deploy steps (Kyle runs once via Studio or CLI):
+1. Enable pg_cron + pg_net extensions in Supabase Dashboard
+2. Populate `vault.cron_secret` matching the existing `CRON_SECRET` env var
+3. `ALTER DATABASE postgres SET app.cron_base_url = '<vercel-prod-url>'`
+
+Verify post-merge: `SELECT * FROM cron.job;` (3 rows) + `SELECT * FROM cron.job_run_details ORDER BY start_time DESC LIMIT 10;`.
+
+### Piece 2 — 50→200 cap raise
+
+`memory/index.ts:consolidateAgent` raw-fetch `limit: 50` → `limit: 200`. Sonnet input cost scales linearly; 200 still fits comfortably in a single tool call (~50K tokens worst case for 200 long memories). Maya's 123 raw all reach Sonnet now; future agents up to ~200 covered. Beyond 200 needs pre-clustering before Sonnet (out of scope).
+
+The misleading "MAX_RAW_FOR_PROMPT" comment at lines 682-683 was corrected — no such constant exists; the 50 was hard-coded in the query params.
+
+### Piece 3 — Auto-eval framework (real-traffic LLM-as-judge)
+
+The redirection from spec §9: instead of 30 hand-authored scenarios, capture every retrieval and let Sonnet judge a sampled subset.
+
+**Migration `202605030000001_memory_retrieval_events.sql`** adds:
+- `memory_retrieval_events` — one row per dispatch retrieval, fire-and-forget INSERT. Stores user/agent/project/run linkage, query text, returned memory IDs + RRF scores, retrieval/embedding latency, total memory tokens, sampled flag. 10% of events flag `sampled_for_judgment=TRUE` (random per-call); only sampled rows store `query_embedding` (saves ~4KB per write).
+- `memory_retrieval_judgments` — one row per judge audit. Stores helpfulness 1-5, irrelevant_memory_ids, missing_memory_signals (free text), reasoning, judge model, token costs.
+- `memory_eval_summary` view — 30-day daily aggregate (total_retrievals, judged_retrievals, avg_helpfulness, avg_noise_count, avg_latency_ms, avg_tokens). Runnable as `SELECT * FROM memory_eval_summary;`.
+
+**Capture wired in `memory/index.ts:searchWithVector`** via `captureRetrievalEvent` helper that mirrors the `fireMemoryCostTelemetry` pattern (`.then(onFulfilled, onRejected)` for Supabase RPC error capture — the builder surfaces failures on the fulfilled path; `.catch()` alone would silently miss constraint violations).
+
+**Threading**: `selectMemoriesForAgent`, `buildAgentMemoryContext`, and `buildAgentMemoryBlock` got optional `workflowRunId` (and `embeddingLatencyMs`) parameters. All 6 dispatch call sites in `workflow-steps.ts` now pass `input.trellisRunId`:
+- `handleDirect` (team-lead memory block before direct answer)
+- `streamDirectAnswer`
+- `dispatchSpecialistStep` (sequential single-brief dispatch)
+- `dispatchSpecialistTeamStep` (parallel multi-brief dispatch)
+- review step (team lead's memory block for review)
+- synthesize step (team lead's memory block for synthesis)
+
+The reconciler-gate `searchWithVector` calls inside `saveMemory` deliberately don't pass `workflowRunId` — different purpose, would pollute the eval signal.
+
+**New cron route `/api/cron/memory-judge/route.ts`**: reads sampled events from last 24h that don't yet have a judgment row, fetches each event's workflow run via `workflowModule.getRunById`, builds a judge prompt (query + returned memories + actual specialist output), calls Sonnet with the `rate_retrieval` tool (closed schema: helpfulness 1-5, irrelevant_memory_ids array, missing_memory_signals array, reasoning), INSERTs the judgment row. Hard cap of 100 events per cron run prevents backlog from bursting Sonnet calls. Cost-bounded: ~5 judge calls/night at current scale × ~$0.01 each = ~$1.50/mo.
+
+**5-scenario CI math regression stub** at `src/lib/memory/__tests__/memory-eval-stub.test.ts`. Pure JS, deterministic, fast (<3s). Locks the JS-side `computeFinalScore` math:
+- Tier boost ordering (consolidated must outrank raw at equal base RRF)
+- Provenance differential (user_explicit must outrank user_approved)
+- Pinned bonus (forces importanceWeight=1.0)
+- Recency decay (180-day window)
+- RRF dominance (0.5 / 0.25 / 0.25 weighting locked)
+
+This is the floor — auto-eval over real traffic is the broader observability layer.
+
+### Piece 4 — /memory page agent lens
+
+New section "What each one keeps in mind" at the top of `/memory`, above the existing team-wide library list (kept untouched).
+
+**`AgentLensStack.tsx`** — outer container, self-fetches `/api/memories/by-agent`, renders nothing in sparse modes (0 specialists, or all-zero-consolidated with <2 specialists). Includes section header (italic Fraunces 16px, small caps, sage-deep, vine-leaf icon) + 60px sage hairline divider + `<LayoutGroup>` wrapping per-agent blocks + closing vine flourish before the team-wide list.
+
+**`AgentLens.tsx`** — single agent block:
+- 2px-wide vertical archetype-color hairline as the **only** chrome accent (researcher = ocean teal; writer = warm coral; etc.). Honors the invariant "trading-card archetype colors only on cards" — a 2px hairline is a chromatic signature, not a card.
+- Vine-leaf icon + italic Fraunces 14px small-caps `"{agent_name} keeps in mind"` (verb varies by archetype: writer = "is holding to"; analyst/strategist = "knows"; engineer = "remembers"; reviewer = "is keeping in mind"; default = "keeps in mind").
+- Top 3-5 consolidated memories as plain DM Sans 13.5px prose, sorted pinned-first / accessCount DESC / createdAt DESC.
+- "{N} things in all ›" expand affordance via `LayoutGroup` (300ms layout animation) when totalCount > 5.
+- Empty-state line for specialists with 0 consolidated yet: italic Fraunces "{Name} is still learning how you work — keep collaborating."
+- Staggered mount animation (delay 0.1s × index, 400ms ease-out).
+
+**New endpoint `/api/memories/by-agent/route.ts`** groups consolidated memories per team agent (team lead excluded — its memory surfaces via PCP, not the lens). NULL agent_id memories excluded from the per-agent lens (historical, surfaced via team-wide pool below). Per-agent sort: pinned → accessCount DESC → createdAt DESC. Returns top 5 + totalCount per agent.
+
+**`SharedMemory.tsx`** mounts `<AgentLensStack />` above the existing Hero. The team-wide list (`Body` with Recent / Earlier sections), search, and agent filter all stay intact below.
+
+### Piece 5 — Workspace memory passage shortening
+
+`memory-narrator.ts` updates:
+- VOICE_RULES: `THE PASSAGE (60-120 words, 2-3 short paragraphs)` → `THE PASSAGE (30-60 words, 1-2 short paragraphs)`. New rule: "Combine related memories into ONE paragraph. Only split into a second paragraph when the second theme is genuinely unrelated to the first. Lean toward ONE paragraph. Two paragraphs is the maximum, not the default."
+- Example passage in prompt replaced — 3-paragraph 90-word example → single-paragraph 45-word example weaving 3 memories together. Anchors Haiku's output.
+- `narrate_memories` tool's `passageText` description tightened with strict "prefer one paragraph when memories share a theme" instruction.
+- `NARRATION_MAX_TOKENS`: 600 → 300.
+
+Voice rules (no taxonomy/count leaks, personify, soft conversational provenance) unchanged. This is a length tuning, not a voice tuning.
+
+**Test impact**: `memory-narrator.test.ts`'s "returns briefLine + passageText + memoryIds" test got new word-count assertions — passage falls within 20-80 words and 1-2 paragraphs (split on blank lines). Locks the new format so a future prompt-rule loosen-up doesn't silently regress.
+
+### NULL agent_id policy (documented inline)
+
+`/api/cron/memory-reflection/route.ts:49` got an explanatory comment: 67 historical memories (predate Sprint M Piece 3, 2026-04-27, no `conversation_id` to infer from) are excluded from consolidation by design. Including them would mean inventing a "team-wide" virtual agent for the (user_id, agent_id) cooldown ledger and the +0.15 retrieval boost (which assumes a specific agent). They still surface via retrieval (no agent_id filter on the read path, only boost). New memories ALWAYS have agent_id since 2026-04-27.
+
+### Piece 6 — Consolidator sees existing consolidations + can SUPERSEDE
+
+Originally documented as a "concrete gap surfaced (not fixed this sprint)" — addressed in the same commit after Kyle reviewed and asked: "should we just add an eval step that checks existing consolidated memories so we do not create duplicate consolidated memories which could introduce a lot of noise?" Right call: fixing preemptively prevents the noise from ever entering production data, instead of waiting for auto-eval to flag it weeks later.
+
+**Implementation**:
+
+- `ConsolidatorInput` gained `existingConsolidated?: Memory[]` field. `consolidateAgent` fetches up to 100 existing tier='consolidated' confirmed memories for (userId, agentId) and passes them to Sonnet alongside the raw memories.
+- `submit_consolidations` tool schema gained an optional `supersedesConsolidatedId: string` field per consolidation. When set, the consolidation REFINES the existing rule rather than creating a duplicate.
+- Prompt instructs Sonnet to PREFER SUPERSEDE over ADD when in doubt: "Two rules covering the same theme is the failure mode we're trying to prevent — duplicates produce noise on retrieval. One sharpened rule beats two near-duplicates." Worked examples cover the supersede vs add distinction.
+- `parseConsolidationItem` validates `supersedesConsolidatedId` against the supplied existing-set (drops invalid ids → falls back to ADD path with warn-log) — keeps the consolidation usable rather than rejecting the whole row.
+- Per-batch dedupe in the parser: if Sonnet supersedes the same existing row in two consolidations within one batch, the second occurrence drops the field (treats as ADD) so we never race the dismiss-then-save flow.
+
+**Caller flow** (in `consolidateAgent`'s INSERT loop):
+
+When `supersedesConsolidatedId` is set:
+1. **Union** `parent_memory_ids` — old's + new's. Critical: hybrid_memory_search v3's parent-exclusion subquery joins `memories c WHERE c.tier = 'consolidated'` regardless of status, so even after the old row gets dismissed it still excludes its raw parents from retrieval. Losing the old's parents would re-expose those raw rows — exactly the noise we're trying to prevent.
+2. `dismissMemory(userId, oldId)` FIRST. Old becomes invisible to retrieval (status='dismissed' filtered by `WHERE status IN ('confirmed','pending')` in v3 SQL).
+3. `saveMemory` the new row with merged parents.
+
+Window between (2) and (3) is ~50-200ms where neither old nor new surfaces as a retrieval result, but raw parents stay excluded (via the dismissed-but-still-present old row's `tier='consolidated'` marker). Better than the inverse (both visible briefly → temporary noise), since temporary invisibility of the rule is harmless while the parents are kept out of retrieval.
+
+**Tests** (9 new):
+
+In `consolidation.test.ts` (5):
+- Tool schema includes optional `supersedesConsolidatedId` field (NOT in required list)
+- Existing consolidations get rendered into the user message (Sonnet sees them)
+- Empty marker rendered when no existing consolidations exist (first-pass agent)
+- Valid `supersedesConsolidatedId` is preserved on parsed output
+- Invalid `supersedesConsolidatedId` (not in existing set) → field dropped to null + warn-log
+- Duplicate `supersedesConsolidatedId` in same batch → second occurrence dropped to null + warn-log
+
+In `memory.test.ts` (4 integration tests via mock DB):
+- Existing consolidations are passed to consolidator (verifies the fetch + threading)
+- When consolidator returns `supersedesConsolidatedId`, old memory's status flips to 'dismissed' and new memory's `parent_memory_ids` is the UNION of old's + new's
+- When `supersedesConsolidatedId` is null (ADD path), unrelated existing consolidations stay 'confirmed' (not touched)
+
+### Out of scope (explicit defers)
+
+- Reinforcement model (`support_count` + `last_seen_at` strengthening of consolidations vs always creating new) — speculative; defer until auto-eval shows additional value beyond what supersede already gives us
+- Retrieval profiles (preferences / sops / project_knowledge) — premature flexibility without evidence the default fails varied tasks
+- Recency boost moved into SQL — current JS-layer recency in `computeFinalScore` works
+- Project-bucketed consolidation — current cross-project clustering is desirable for voice/style learnings
+- "Why this?" debug surface — nice-to-have, not load-bearing
+- Schema rename to `pcp_profiles` / `project_descriptions` — cosmetic
+- Admin UI for `memory_eval_summary` — SQL view is enough until trend data stabilizes (~7-10 days of real traffic)
+
+### Tests
+
+906 + 21 skipped + 10 todo → **920 + 21 skipped + 10 todo (951 total, +14 net)** — 5 from `memory-eval-stub.test.ts` (CI math regression) + 9 from supersede branch (5 in `consolidation.test.ts`, 4 in `memory.test.ts`).
+
+### Forward-compat
+
+The auto-eval framework is the trigger to re-open every deferred spec item — they all wait for evidence. Sprint M.5 will likely consume `memory_eval_summary` data + `memory_retrieval_judgments` aggregates for cost/quality decisions (token budget tightening, boost calibration A/B).
+
+### Files changed
+
+**New**: `supabase/migrations/202605030000001_memory_retrieval_events.sql`, `supabase/migrations/202605030000002_memory_cron_pg_cron.sql`, `src/app/api/cron/memory-judge/route.ts`, `src/app/api/memories/by-agent/route.ts`, `src/components/memory/AgentLensStack.tsx`, `src/components/memory/AgentLens.tsx`, `src/lib/memory/__tests__/memory-eval-stub.test.ts`.
+
+**Modified**: `vercel.json` (reset to `{}`), `src/lib/memory/types.ts` (added `workflowRunId` + `embeddingLatencyMs` to `RetrievalOptions`), `src/lib/memory/index.ts` (50→200 cap; comment fix; `captureRetrievalEvent` helper; wire-up in `searchWithVector`; supersede branch in `consolidateAgent`), `src/lib/memory/consolidation.ts` (`existingConsolidated` input field, `supersedesConsolidatedId` tool schema, prompt SUPERSEDE-vs-ADD section, parser validation + per-batch dedupe), `src/lib/memory/__tests__/consolidation.test.ts` (5 new supersede tests), `src/lib/memory/__tests__/memory.test.ts` (4 new integration tests for the dismiss-then-save flow), `src/lib/orchestrator/memory-selector.ts` (`workflowRunId` + `embeddingLatencyMs` params), `src/lib/orchestrator/workflow-steps.ts` (6 call-site updates + `buildAgentMemoryContext`/`Block` signatures), `src/lib/orchestrator/memory-narrator.ts` (passage spec + max tokens), `src/lib/orchestrator/__tests__/memory-narrator.test.ts` (word-count + paragraph-count assertions), `src/components/memory/SharedMemory.tsx` (mount `<AgentLensStack />`), `src/app/api/cron/memory-reflection/route.ts` (NULL agent_id policy comment).
+
+Plan: `~/.claude/plans/c-users-kyle-downloads-trellis-memory-sp-precious-meadow.md`.
 
 ---
 

@@ -40,6 +40,15 @@ export async function GET(req: NextRequest) {
   // consolidateAgent will skip pairs whose last attempt is still hot.
   // Bound the lookback to 30 days — same window the consolidation prompt
   // uses for raw-memory selection.
+  //
+  // The `.not("agent_id", "is", null)` filter is intentional and STAYS:
+  // ~67 historical memories (predating Sprint M Piece 3, 2026-04-27) lack
+  // agent_id and have no conversation_id to infer from. They remain
+  // queryable via retrieval (no agent_id filter on the read path, only a
+  // boost) but are excluded from consolidation by design — including them
+  // would mean inventing a "team-wide" virtual agent for the (user_id,
+  // agent_id) cooldown ledger. New memories ALWAYS have agent_id since
+  // Sprint M Piece 3, so this filter only excludes the historical pool.
   const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
   const { data, error } = await db
     .from("memories")

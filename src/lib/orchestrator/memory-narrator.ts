@@ -27,7 +27,7 @@ import type { ScoredMemory } from "../memory/types";
 const NARRATION_MODEL =
   process.env.TRELLIS_MEMORY_NARRATOR_MODEL ?? "claude-haiku-4-5-20251001";
 
-const NARRATION_MAX_TOKENS = 600;
+const NARRATION_MAX_TOKENS = 300;
 
 const VOICE_RULES = `You are writing in the warm, restrained voice of a teammate showing the user that they've been paying attention. The user is non-technical. They want to FEEL that the AI remembers them — not see a system audit log.
 
@@ -50,18 +50,15 @@ Examples:
   "Casey remembers your deadline is Q4 — she's prioritizing actionable wins."
   "Riley keeps your tone in mind: short paragraphs, no fluff, plain English."
 
-THE PASSAGE (60-120 words, 2-3 short paragraphs separated by blank lines):
+THE PASSAGE (30-60 words, 1-2 short paragraphs separated by blank lines):
 - Same voice as the brief line, slightly expanded.
-- One memory per paragraph (or one paragraph for closely related memories).
-- Conversational provenance is allowed and welcomed when natural.
-- End on a quiet, confident note — never a callback to "summary" or "in conclusion".
+- Combine related memories into ONE paragraph. Only split into a second paragraph when the second theme is genuinely unrelated to the first.
+- Lean toward ONE paragraph. Two paragraphs is the maximum, not the default.
+- Conversational provenance is allowed when it adds context — but cut it if it pushes the passage over 60 words.
+- End on a quiet, confident note — never "summary" or "in conclusion".
 
-Example passage:
-  "Maya knows you prefer per-quarter data — that surfaced in your March planning conversation, and she's noticed it across a few back-and-forths since.
-
-  She's also keeping in mind that the UC market is around 12 million units annually, since you mentioned this while scoping the project last month.
-
-  And she's holding to your decision to focus on biologics rather than biosimilars for now."
+Example passage (one paragraph, three memories woven together):
+  "Maya knows you prefer per-quarter data and keeps the exec-summary preamble out of the way — that surfaced in your March planning conversation. She's also holding to your decision to focus on biologics rather than biosimilars for now."
 
 Output via the narrate_memories tool. Both fields are required.`;
 
@@ -81,7 +78,7 @@ const NARRATE_TOOL: Tool = {
       passageText: {
         type: "string",
         description:
-          "2-3 short paragraphs separated by blank lines, 60-120 words total. Same warm voice. One memory per paragraph.",
+          "1-2 short paragraphs separated by blank lines, 30-60 words total. Same warm voice. Combine related memories into ONE paragraph; split only when themes are genuinely unrelated. Prefer one paragraph.",
       },
     },
   },

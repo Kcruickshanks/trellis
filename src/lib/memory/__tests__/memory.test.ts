@@ -964,6 +964,135 @@ describe("createMemoryModule", () => {
       const result = await mod.consolidateAgent("user-1", "agent-1");
       expect(result.outcome).toBe("no-raw");
     });
+
+    // ─── 2026-05-03 supersede branch (duplicate-prevention) ──────────────
+
+    it("supersede branch: existing consolidations are passed to consolidator", async () => {
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({
+          id: "consol-existing",
+          agent_id: "agent-1",
+          tier: "consolidated",
+          parent_memory_ids: ["older-r1", "older-r2"],
+          content: "Old Casey rule",
+        }),
+      ]);
+      let receivedExisting: unknown = null;
+      const consolidator: Consolidator & { calls: number } = {
+        get calls() { return 0; },
+        model: "claude-sonnet-4-mock",
+        consolidate: async (input) => {
+          receivedExisting = input.existingConsolidated;
+          return { consolidations: [], inputTokens: 0, outputTokens: 0 };
+        },
+      };
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      await mod.consolidateAgent("user-1", "agent-1");
+
+      expect(Array.isArray(receivedExisting)).toBe(true);
+      const received = receivedExisting as Array<{ id: string; tier: string }>;
+      expect(received).toHaveLength(1);
+      expect(received[0].id).toBe("consol-existing");
+      expect(received[0].tier).toBe("consolidated");
+    });
+
+    it("supersede branch: when consolidator returns supersedesConsolidatedId, old memory is dismissed", async () => {
+      const { db, memories } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({
+          id: "consol-old",
+          agent_id: "agent-1",
+          tier: "consolidated",
+          parent_memory_ids: ["older-r1", "older-r2"],
+          content: "Old Casey rule",
+          status: "confirmed",
+        }),
+      ]);
+      const consolidator: Consolidator & { calls: number } = {
+        get calls() { return 0; },
+        model: "claude-sonnet-4-mock",
+        consolidate: async () => ({
+          consolidations: [{
+            content: "Refined Casey rule",
+            type: "lesson",
+            parentMemoryIds: ["r1", "r2", "r3"],
+            keywords: ["tone", "casual", "voice"],
+            category: "voice_and_style",
+            contextDescription: "Refined.",
+            reasoning: "Stronger evidence.",
+            supersedesConsolidatedId: "consol-old",
+          }],
+          inputTokens: 800,
+          outputTokens: 200,
+        }),
+      };
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("success");
+      expect(result.consolidationsCreated).toBe(1);
+
+      // Old memory dismissed.
+      const oldMemory = memories.find((m) => m.id === "consol-old");
+      expect(oldMemory?.status).toBe("dismissed");
+
+      // New memory exists with UNIONED parent_memory_ids (old's + new's).
+      const newMemory = memories.find(
+        (m) => m.tier === "consolidated" && m.id !== "consol-old",
+      );
+      expect(newMemory).toBeDefined();
+      expect(newMemory?.content).toBe("Refined Casey rule");
+      const parents = new Set(newMemory?.parent_memory_ids ?? []);
+      expect(parents).toEqual(new Set(["older-r1", "older-r2", "r1", "r2", "r3"]));
+    });
+
+    it("supersede branch: when supersedesConsolidatedId is null, old memories are NOT touched (ADD path)", async () => {
+      const { db, memories } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({
+          id: "consol-other",
+          agent_id: "agent-1",
+          tier: "consolidated",
+          content: "Different theme",
+          status: "confirmed",
+        }),
+      ]);
+      const consolidator: Consolidator & { calls: number } = {
+        get calls() { return 0; },
+        model: "claude-sonnet-4-mock",
+        consolidate: async () => ({
+          consolidations: [{
+            content: "Brand-new pattern",
+            type: "lesson",
+            parentMemoryIds: ["r1", "r2", "r3"],
+            keywords: ["new", "pattern", "rule"],
+            category: "process",
+            contextDescription: "Different theme entirely.",
+            reasoning: "Genuinely new pattern.",
+            // No supersedesConsolidatedId — ADD path.
+          }],
+          inputTokens: 800,
+          outputTokens: 200,
+        }),
+      };
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("success");
+
+      // The unrelated existing consolidation stays confirmed (not dismissed).
+      const otherMemory = memories.find((m) => m.id === "consol-other");
+      expect(otherMemory?.status).toBe("confirmed");
+
+      // Two consolidated memories exist now: the old one + the new one.
+      const consolidatedRows = memories.filter((m) => m.tier === "consolidated");
+      expect(consolidatedRows).toHaveLength(2);
+    });
   });
 
   describe("Piece 4: getRawMemoryStats", () => {

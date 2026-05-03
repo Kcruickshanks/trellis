@@ -52,6 +52,15 @@ export async function selectMemoriesForAgent(
   archetype: string | undefined,
   agentId?: string,
   projectId?: string,
+  /**
+   * 2026-05-03 auto-eval: when present, the underlying `memory.searchWithVector`
+   * fire-and-forget INSERTs a `memory_retrieval_events` row used by the daily
+   * memory-judge cron. Dispatch call sites pass `input.trellisRunId`; tests
+   * and ad-hoc utility callers omit it.
+   */
+  workflowRunId?: string,
+  /** 2026-05-03 auto-eval: forwarded to the captured event row's embedding_latency_ms. */
+  embeddingLatencyMs?: number,
 ): Promise<ScoredMemory[]> {
   // Look up the priority order for this archetype, fall back to default
   const priorityTypes = ARCHETYPE_MEMORY_PRIORITIES[archetype ?? ''] ?? DEFAULT_PRIORITY;
@@ -63,6 +72,8 @@ export async function selectMemoriesForAgent(
     agentId,
     projectId,
     limit: 8,
+    workflowRunId,
+    embeddingLatencyMs,
   });
 
   return memories;

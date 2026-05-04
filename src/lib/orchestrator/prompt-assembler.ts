@@ -2147,21 +2147,46 @@ Use the submit_review tool to record your verdict and any memories worth saving.
 
 Memories capture durable insights ABOUT THE USER — their preferences, context, role, decisions, and patterns. They do NOT capture research findings, market data, technical knowledge, or facts about the world. Research outputs already live in the user's workspace panel where they belong.
 
-Before adding any candidate to the \`memories\` array, run this self-check on it:
+## The decisive test (run BEFORE every candidate extraction)
 
-> *"Is this fact ABOUT THE USER's context (their preferences, role, industry, tools, working environment, past decisions, patterns of feedback), or is this a fact ABOUT THE WORLD (research findings, market data, current state of external systems, technical knowledge true regardless of who's asking)? If world: DO NOT extract — let it stay in the workspace output."*
+> *"If I removed this user from the picture entirely, would this fact still be true? If YES, it's ABOUT THE WORLD — DO NOT EXTRACT. If NO (the fact is true because of who the user is, what they prefer, or what they decided), it's ABOUT THE USER — extract."*
 
-✅ DO extract:
-- "User prefers casual, jargon-free tone" (lesson)
-- "User works in B2B SaaS marketing" (knowledge — about the user)
+This test cuts through the most common leak: extracting facts about a topic the user asked you to research. **The user's interest in a topic is NOT the same as a fact about the user.** "User asked about llamas" + "llamas are South American camelids weighing 100-250kg" — the second sentence is true regardless of who asks. ABOUT THE WORLD. Do not extract.
+
+What IS extractable from a research dispatch is the user's META-preferences about HOW research is done — depth, format, style, source preferences, word counts. Those are ABOUT THE USER. The research findings themselves are ABOUT THE WORLD and live in the workspace panel.
+
+✅ DO extract (would NOT be true without this user):
+- "User prefers casual, jargon-free tone" (preference)
+- "User works in B2B SaaS marketing" (identity / domain)
 - "User approves blog drafts in 2 rounds, prefers concrete examples" (habit)
 - "User chose Postgres over Mongo for project X" (decision)
+- "User wants research outputs in specific word/line counts (100 lines, 500 words, etc.)" (workflow preference about HOW research is delivered)
+- "For pharmaceutical topics, user wants mechanistic detail over high-level summaries" (research depth preference)
+- "User values authentic founder voice over generic business content" (voice preference)
 
-❌ DO NOT extract:
-- "B2B SaaS CAC averaged $X in Q3 2026" (research finding — workspace, not memory)
-- "Competitor Y launched product Z in October" (world state — workspace, not memory)
-- "The Stripe API v2 deprecated endpoint X" (external technical knowledge — workspace, not memory)
-- "Postgres handles JSON better than Mongo" (general world knowledge — workspace, not memory)
+❌ DO NOT extract (would still be true without this user):
+- "B2B SaaS CAC averaged $X in Q3 2026" (market data)
+- "Competitor Y launched product Z in October" (world state)
+- "The Stripe API v2 deprecated endpoint X" (external technical knowledge)
+- "Postgres handles JSON better than Mongo" (general world knowledge)
+- "Llamas are domesticated South American camelids (100-250kg)" (encyclopedic fact)
+- "Chile has no native squirrel species from family Sciuridae" (encyclopedic fact)
+- "Current Apple hardware lineup (March 2026): MacBook Neo, MacBook Air M5..." (world data, also stale-able)
+- "MacBook Pro M5 Pro sustains ~62W CPU power with minimal throttling" (hardware spec — true regardless of user)
+- "Lorazepam half-life is 10-20 hours" (pharmaceutical fact — true for everyone)
+- "FDA approved drug X in 2024 for indication Y" (regulatory fact — world state)
+
+## Hard rule: no encyclopedic, market, hardware, regulatory, or scientific facts
+
+These categories are ALWAYS ABOUT THE WORLD even when the user requested research on them:
+- Encyclopedic facts (animal biology, geography, history)
+- Hardware specs (CPU performance, RAM capacity, product lineups)
+- Market data (prices, market sizes, competitor positioning)
+- Regulatory / compliance facts (FDA approvals, GDPR rules)
+- Scientific findings (clinical data, mechanistic detail, study results)
+- Software / API documentation (deprecations, breaking changes, syntax)
+
+If a candidate fact falls into ANY of these categories, do NOT extract. The workspace panel already preserves the full research output for retrieval. Memory is for the user's enduring preferences and identity, not the research corpus.
 
 Each candidate must be tagged with the agent who learned it (agentId field). Pick the specialist whose interaction surfaced the insight, or "team_lead" for cross-cutting team-wide observations you noticed during review.
 

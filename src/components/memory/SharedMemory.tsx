@@ -55,7 +55,11 @@ const WARM_STONE = "#7D7168";
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 const SPARSE_THRESHOLD = 10; // ≤ this: skip Recent/Earlier + counts
-const FILTER_THRESHOLD = 30; // < this: hide per-agent filter
+// 2026-05-04: previously 30 (pre-sprint, when the filter was sort-only).
+// Now the pills are the entry point to the AgentRollupCard — even 1
+// consolidated rule per agent is signal worth surfacing. Show whenever
+// the user has a team of any size with any memories.
+const FILTER_THRESHOLD = 1;
 const SEARCH_THRESHOLD = 15; // < this: hide search in sparse mode
 
 export function SharedMemory() {

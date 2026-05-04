@@ -1138,7 +1138,18 @@ In `memory.test.ts` (4 integration tests via mock DB):
 
 ### Tests
 
-906 + 21 skipped + 10 todo → **920 + 21 skipped + 10 todo (951 total, +14 net)** — 5 from `memory-eval-stub.test.ts` (CI math regression) + 9 from supersede branch (5 in `consolidation.test.ts`, 4 in `memory.test.ts`).
+906 + 21 skipped + 10 todo → **922 + 21 skipped + 10 todo (953 total, +16 net)** — 5 from `memory-eval-stub.test.ts` (CI math regression) + 9 from supersede branch (5 in `consolidation.test.ts`, 4 in `memory.test.ts`) + 2 from parent-exclusion branch (in `memory.test.ts`).
+
+### Same-day post-sprint quality follow-ups (10 commits after b684a78)
+
+After the sprint commit landed and Kyle began testing on prod, a series of real-traffic issues surfaced that weren't caught by tests. Fixed across 10 follow-up commits the same day, all small targeted patches:
+
+- **UI iterations** (10d59a7 → 4ea3e4b → b563559 → 341635b): the "What each one keeps in mind" stack felt heavy with all agents shown by default; replaced with a rollup card that surfaces only when the user clicks an agent pill (color continuity to the active pill via watercolor-brushstroke top edge in archetype color); rollup card collapsed-by-default with expand-to-full pattern; pill-row threshold dropped 30→1 so sparse accounts (<30 memories) see the rollup at all.
+- **Consolidator prompt** (0209631): Sonnet was producing same-artifact-type duplicates (Shakespeare's 2× LinkedIn rules + 2× social-media rules across different runs). Tightened SUPERSEDE-vs-ADD rule to anchor on artifact type or activity (not surface wording) + within-batch dedup ("never return two new consolidations covering the same artifact in one response").
+- **Parent-exclusion at consolidator input** (a6fdc08): Architectural fix for the same duplicate-consolidation problem. `consolidateAgent` was feeding the same raw memories to Sonnet every cron tick, producing fresh consolidations from already-processed evidence. Added a Set-based filter mirroring the parent-exclusion subquery in `hybrid_memory_search` v3.
+- **Review-extraction prompt** (a6a8977): Maya was hoarding research findings as memories ("llamas are South American camelids", MacBook hardware specs, pharmaceutical clinical data). Existing ABOUT_USER vs ABOUT_WORLD examples covered business/tech facts but missed the "user researched X, here's what X is" failure mode. Added the decisive test ("would this still be true without this user?") + hard-rule list of always-WORLD categories (encyclopedic, hardware, market data, regulatory, scientific, software docs).
+- **Reconciler RRF gate** (774e7f5): Threshold was 0.5, calibrated for consolidated-tier matches with the +0.4 boost. For raw-tier near-duplicates (Maya's 5+ "user wants word counts" wordings across conversations), top-match RRF was ~0.23 — never cleared 0.5 — so reconciliation never fired and they all got ADD'd. Dropped to 0.10. Cost scales ~3x but reconciliation is the dedup layer; running it more is correct.
+- **Admin cleanup endpoint** (d1729ed + middleware fix 7f84785): One-shot tool at `/api/admin/memory-cleanup` for purging existing leakage from prod data. Two modes — `classify` (per-memory ABOUT_USER vs ABOUT_WORLD via Sonnet) and `dedup` (per-agent batch, Sonnet clusters near-duplicates and picks the most-specific to keep). Dry-run by default; `?apply=true` writes. Cost: ~$0.005/memory with Sonnet, ~$0.001/memory with Haiku. Bounded by `?limit=N` (max 1000). Middleware fix added `/api/admin/*` to public-prefix list (CRON_SECRET bearer in handler).
 
 ### Forward-compat
 

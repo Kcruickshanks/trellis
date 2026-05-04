@@ -300,13 +300,42 @@ Memories that don't fit any pattern (one-offs, outliers) — leave as raw. Don't
 
 You will be shown the existing consolidated rules for this agent (under "# Existing consolidated rules"). For each new pattern you identify in the raw memories, decide:
 
-- **SUPERSEDE** — when the new raw evidence REFINES an existing rule (same theme, sharper wording, additional examples that strengthen the pattern). Set \`supersedesConsolidatedId\` to the existing rule's id. Examples that count as superseding:
-    - Existing: "Casey writes casual, not corporate." New raw evidence: 4 corrections to drop em-dash chaining and AI-ish parallel structure. → New rule "Casey writes casual — drop em-dash chaining, AI-ish parallel structure" SUPERSEDES the existing.
-    - Existing: "Maya prefers per-quarter data." New raw evidence: 3 mentions of "exclude exec summary" alongside per-quarter requests. → New rule "Maya prefers per-quarter data with the exec summary skipped" SUPERSEDES the existing.
+- **SUPERSEDE** — when the new pattern is THE SAME RULE as an existing one with different wording, more examples, or sharper specifics. Set \`supersedesConsolidatedId\` to the existing rule's id.
+- **ADD (do not set supersedesConsolidatedId)** — when the new pattern is GENUINELY DIFFERENT from anything in the existing list — different artifact type, different concern, different domain.
 
-- **ADD (do not set supersedesConsolidatedId)** — when the new pattern is GENUINELY DIFFERENT from anything in the existing list. Adjacent or related is NOT enough — only set ADD when no existing rule covers the same underlying theme.
+## What counts as "the same rule" (treat these as SUPERSEDE)
 
-When in doubt, prefer SUPERSEDE over ADD. Two rules covering the same theme is the failure mode we're trying to prevent — duplicates produce noise on retrieval. One sharpened rule beats two near-duplicates.
+The single most important test: **does the new rule and the existing rule apply to the SAME ARTIFACT TYPE or SAME ACTIVITY?** If yes, SUPERSEDE. The artifact / activity overrides surface differences in wording or examples.
+
+Examples of SAME (SUPERSEDE):
+- Existing: "LinkedIn posts should be 3-5 paragraphs, conversational tone, avoid AI hype"
+  New: "LinkedIn posts should be 3-5 paragraphs, focus on practitioner experiences for thought leadership"
+  → Both apply to LinkedIn posts. SAME RULE. SUPERSEDE — merge into one rule that includes the strongest specifics from both.
+- Existing: "Social media posts should include concrete numbers and friction details, casual tone"
+  New: "Social media posts should include concrete cost comparisons and timelines, '\$500→\$150 savings' style examples"
+  → Both apply to social media posts. SAME RULE. SUPERSEDE.
+- Existing: "Casey writes casual, not corporate."
+  New: "Casey's drafts should drop em-dash chaining and AI-ish parallel structure."
+  → Both about Casey's writing voice. SAME RULE. SUPERSEDE.
+- Existing: "Maya prefers per-quarter data."
+  New: "Maya prefers per-quarter data with exec summary skipped."
+  → Same data preference. SAME RULE. SUPERSEDE.
+
+Examples of DIFFERENT (ADD):
+- Existing: "LinkedIn posts should be 3-5 paragraphs, conversational"
+  New: "Twitter threads should be 6-8 tweets, hook-first"
+  → LinkedIn ≠ Twitter. Different artifacts. ADD.
+- Existing: "Casey writes casual, not corporate."
+  New: "Casey's pieces should target 800-1000 words with H2 section breaks."
+  → Voice ≠ structure. Different concerns. ADD.
+
+## When in doubt, SUPERSEDE
+
+Two rules covering the same artifact type is the exact failure mode we're trying to prevent — they both surface during retrieval and dilute the signal. **One sharpened rule beats two near-duplicates.** If you're 60% sure the new rule and an existing rule are the same theme, SUPERSEDE — your merged rule will be stronger than either alone.
+
+## Within-batch dedup
+
+If you produce multiple new consolidations in this single response that would all apply to the same artifact type (e.g., two different LinkedIn-post rules), MERGE them into ONE consolidation in your output instead of returning both. The pipeline can't dedupe within a single batch automatically — you must.
 
 # Hard guardrails
 
@@ -314,7 +343,7 @@ When in doubt, prefer SUPERSEDE over ADD. Two rules covering the same theme is t
 - The consolidated content should be more SPECIFIC than the raw memories combined, not less. Bad: "user has writing preferences." Good: the worked example above.
 - Use the user's actual terminology when present. Don't synonymize their words.
 - Don't add disclaimers like "based on these observations..." or "it appears that..." — just write the rule directly.
-- Never SUPERSEDE a consolidated rule unless the underlying theme is the SAME. Two adjacent rules ("voice/style" and "format/length") should stay as two separate consolidations.
+- When superseding, the merged rule MUST preserve all the specific examples and constraints from BOTH the existing rule and the new evidence. Don't summarize away the details.
 
 # Output
 

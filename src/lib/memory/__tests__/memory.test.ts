@@ -1050,6 +1050,79 @@ describe("createMemoryModule", () => {
       expect(parents).toEqual(new Set(["older-r1", "older-r2", "r1", "r2", "r3"]));
     });
 
+    it("parent-exclusion: raw memories already cited as parents in existing consolidated rows are NOT fed to consolidator", async () => {
+      // 2026-05-04 fix — without this filter, the same raw memories keep
+      // recycling into new consolidations every cron run, producing
+      // near-duplicates across runs (Shakespeare hit this: 6 consolidated
+      // rules across 3 runs covering only 2 themes).
+      const { db } = createMockMemoryDb([
+        // 3 raw memories that have ALREADY been consolidated (parents of consol-old).
+        makeMemoryRow({ id: "r1-old", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2-old", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3-old", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        // 3 raw memories that have NOT been consolidated yet — these should
+        // be the only ones reaching Sonnet.
+        makeMemoryRow({ id: "r4-new", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r5-new", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r6-new", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        // Existing consolidation citing the 3 "old" raw memories as parents.
+        makeMemoryRow({
+          id: "consol-old",
+          agent_id: "agent-1",
+          tier: "consolidated",
+          parent_memory_ids: ["r1-old", "r2-old", "r3-old"],
+          status: "confirmed",
+        }),
+      ]);
+
+      let receivedRawIds: string[] = [];
+      const consolidator: Consolidator & { calls: number } = {
+        get calls() { return 0; },
+        model: "claude-sonnet-4-mock",
+        consolidate: async (input) => {
+          receivedRawIds = input.rawMemories.map((m) => m.id);
+          return { consolidations: [], inputTokens: 0, outputTokens: 0 };
+        },
+      };
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      await mod.consolidateAgent("user-1", "agent-1");
+
+      // Only the new raw memories reached the consolidator — the parents of
+      // consol-old are excluded.
+      expect(new Set(receivedRawIds)).toEqual(new Set(["r4-new", "r5-new", "r6-new"]));
+      expect(receivedRawIds).not.toContain("r1-old");
+      expect(receivedRawIds).not.toContain("r2-old");
+      expect(receivedRawIds).not.toContain("r3-old");
+    });
+
+    it("parent-exclusion: returns 'no-raw' when ALL recent raw is already parented", async () => {
+      // Edge case: every raw memory in the window is already a parent. No
+      // new evidence → no consolidation possible. Cooldown still ticks.
+      const { db } = createMockMemoryDb([
+        makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r2", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({ id: "r3", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),
+        makeMemoryRow({
+          id: "consol-old",
+          agent_id: "agent-1",
+          tier: "consolidated",
+          parent_memory_ids: ["r1", "r2", "r3"],
+          status: "confirmed",
+        }),
+      ]);
+      const consolidator: Consolidator & { calls: number } = {
+        get calls() { return 0; },
+        model: "claude-sonnet-4-mock",
+        consolidate: async () => {
+          throw new Error("consolidator should not be called when all raw is parented");
+        },
+      };
+      const mod = createMemoryModule(db, createMockEmbedding(), undefined, undefined, consolidator);
+      const result = await mod.consolidateAgent("user-1", "agent-1");
+      expect(result.outcome).toBe("no-raw");
+      expect(result.consolidationsCreated).toBe(0);
+    });
+
     it("supersede branch: when supersedesConsolidatedId is null, old memories are NOT touched (ADD path)", async () => {
       const { db, memories } = createMockMemoryDb([
         makeMemoryRow({ id: "r1", agent_id: "agent-1", tier: "raw", source: "user_explicit" }),

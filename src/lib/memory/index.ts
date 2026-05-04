@@ -861,21 +861,46 @@ export function createMemoryModule(
       }
     }
 
-    // 2. Raw fetch — last 30 days, cap 200, raw tier only.
+    // 2. Parallel fetch — raw + existing consolidated. Existing-consolidated
+    // is needed BEFORE the raw filter so we can exclude already-parented raw
+    // memories from the consolidator input (see step 3).
+    const [allRaw, existingConsolidated] = await Promise.all([
+      listMemories(userId, {
+        tier: 'raw',
+        agentId,
+        status: 'confirmed',
+        limit: 200, // Pre-2026-05-03 cap was 50; 200 fits Sonnet input comfortably.
+      }),
+      listMemories(userId, {
+        tier: 'consolidated',
+        agentId,
+        status: 'confirmed',
+        limit: 100,
+      }),
+    ]);
+
+    // 3. Filter raw — last 30 days AND not already cited as a parent in any
+    // existing consolidated row.
     //
-    // Pre-2026-05-03: cap was 50, which stranded older raw memories on heavy
-    // users (e.g., Maya at 123 raw → top-50 means 73 never reach Sonnet).
-    // Raised to 200 — Sonnet input cost scales linearly; 200 still fits a
-    // single tool call (~50K tokens worst case for 200 long memories).
-    // Beyond 200 we'd need pre-clustering before Sonnet (out of scope).
-    const allRaw = await listMemories(userId, {
-      tier: 'raw',
-      agentId,
-      status: 'confirmed',
-      limit: 200,
-    });
+    // Why parent-exclusion: Sonnet pulls patterns from raw memories. Once a
+    // pattern has been consolidated, its raw parents are kept in the DB for
+    // provenance but should NOT be re-fed to Sonnet — doing so produces
+    // near-duplicate consolidations every run (Kyle's 2026-05-04 diagnostic:
+    // Shakespeare had 6 consolidated rules across 3 runs covering only 2
+    // themes, because the same raw memories kept being recycled into new
+    // consolidations every cron tick).
+    //
+    // The parent-exclusion mirrors the parent-exclusion subquery in
+    // hybrid_memory_search v3 (src/.../202604260000004_hybrid_memory_search_v3.sql)
+    // — same invariant, applied at consolidation input as well as retrieval.
     const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    const rawMemories = allRaw.filter((m) => m.createdAt.getTime() >= cutoff);
+    const parentSet = new Set<string>();
+    for (const ec of existingConsolidated) {
+      for (const pid of ec.parentMemoryIds ?? []) parentSet.add(pid);
+    }
+    const rawMemories = allRaw.filter(
+      (m) => m.createdAt.getTime() >= cutoff && !parentSet.has(m.id),
+    );
 
     if (rawMemories.length < MIN_RAW_FOR_CONSOLIDATION) {
       // Nothing to consolidate. Mark the attempt so the cooldown ticks.
@@ -883,23 +908,11 @@ export function createMemoryModule(
       return { outcome: 'no-raw', consolidationsCreated: 0, consolidationDetails: [] };
     }
 
-    // 3. Quality gate
+    // 4. Quality gate
     if (!passesQualityGate(rawMemories)) {
       await markConsolidationAttempt(userId, agentId, 0);
       return { outcome: 'quality-gate', consolidationsCreated: 0, consolidationDetails: [] };
     }
-
-    // 2026-05-03 duplicate-prevention: fetch existing consolidated memories
-    // for this agent so the consolidator can choose SUPERSEDE (refine an
-    // existing rule) over ADD (always create new). Without this, repeated
-    // consolidation passes covering the same theme produce near-duplicate
-    // rules — exactly the noise we're trying to prevent.
-    const existingConsolidated = await listMemories(userId, {
-      tier: 'consolidated',
-      agentId,
-      status: 'confirmed',
-      limit: 100,
-    });
 
     // 4. Sonnet
     const output = await consolidator.consolidate({

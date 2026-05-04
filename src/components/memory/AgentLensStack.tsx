@@ -64,7 +64,7 @@ export function AgentLensStack() {
   if (totalConsolidated === 0 && bundles.length < 2) return null;
 
   return (
-    <section className="mb-14">
+    <section className="mb-10">
       {/* Section header */}
       <header className="mb-6 flex items-center gap-2.5">
         <VineLeaf size={13} color={SAGE_DEEP} />
@@ -85,23 +85,38 @@ export function AgentLensStack() {
       </header>
       <Hairline />
 
-      {/* Agent lens stack */}
+      {/* Agent lens stack — herbarium catalog. Tight rows separated by a
+          sage hairline @ 8% opacity (using a CSS divide; no element between
+          rows so LayoutGroup can animate row reordering smoothly). */}
       <LayoutGroup>
-        <div className="space-y-7 pt-6">
+        <div
+          className="pt-4"
+          style={{
+            // CSS-side divider between adjacent AgentLens rows. Subtler than
+            // a rendered <hr/> and avoids layout-animation jank.
+            ["--lens-divider" as string]: "rgba(163,177,138,0.08)",
+          }}
+        >
           {bundles.map((bundle, i) => (
-            <AgentLens
+            <div
               key={bundle.agent.id}
-              agent={bundle.agent}
-              memories={bundle.memories}
-              totalCount={bundle.totalCount}
-              index={i}
-            />
+              style={{
+                borderTop: i === 0 ? "none" : "1px solid var(--lens-divider)",
+              }}
+            >
+              <AgentLens
+                agent={bundle.agent}
+                memories={bundle.memories}
+                totalCount={bundle.totalCount}
+                index={i}
+              />
+            </div>
           ))}
         </div>
       </LayoutGroup>
 
       {/* Divider before the team-wide library section */}
-      <div className="mt-12 flex justify-center">
+      <div className="mt-10 flex justify-center">
         <VineFlourish color={SAGE} />
       </div>
     </section>

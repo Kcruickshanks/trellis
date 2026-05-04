@@ -3,7 +3,9 @@ import { updateSession } from "@/lib/supabase/middleware";
 
 /** Routes that do not require authentication. */
 const PUBLIC_PATHS = ["/", "/login", "/auth/callback", "/pricing", "/blog", "/help", "/about"];
-const PUBLIC_PREFIXES = ["/api/cron"];
+// /api/cron — pg_cron + manual fires; auth via CRON_SECRET bearer in handler.
+// /api/admin — operator tools (e.g., memory-cleanup); same CRON_SECRET pattern.
+const PUBLIC_PREFIXES = ["/api/cron", "/api/admin"];
 
 function isPublicRoute(pathname: string): boolean {
   if (PUBLIC_PATHS.includes(pathname)) return true;

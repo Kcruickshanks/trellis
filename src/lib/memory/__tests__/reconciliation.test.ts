@@ -156,8 +156,8 @@ describe("shouldRunReconciler (heuristic gating)", () => {
     ).toBe(true);
   });
 
-  it("RECONCILER_RRF_GATE_THRESHOLD is 0.5 (master plan §6.2 starting point)", () => {
-    expect(RECONCILER_RRF_GATE_THRESHOLD).toBe(0.5);
+  it("RECONCILER_RRF_GATE_THRESHOLD is 0.1 (2026-05-04 — lowered from 0.5 to catch raw-tier near-duplicates)", () => {
+    expect(RECONCILER_RRF_GATE_THRESHOLD).toBe(0.1);
   });
 });
 

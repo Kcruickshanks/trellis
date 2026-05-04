@@ -358,10 +358,23 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
  * threshold. If the candidate is genuinely new (no semantic / keyword
  * overlap with anything in memory), there's nothing to merge — just ADD.
  *
- * The threshold (0.5 RRF) is a starting point; Sprint M.5 may tune based
- * on observed false-positive rates.
+ * Threshold history:
+ *   - 0.5 (Sprint M Piece 2 launch): calibrated for consolidated-tier
+ *     matches where the +0.4 consolidated boost in hybrid_memory_search
+ *     v3 puts top matches at ~0.6+. **Bug**: for RAW-tier matches (no
+ *     consolidated boost), top match math is base ~0.033 + agent 0.15 +
+ *     provenance 0.05 = ~0.23 — never clears 0.5. Reconciliation almost
+ *     never fired for raw-tier near-duplicates, so they all got ADD'd.
+ *     Kyle's 2026-05-04 diagnostic: Maya had 5+ near-identical raw
+ *     memories about word-count preferences across conversations.
+ *   - 0.10 (2026-05-04 fix): catches raw-tier matches with at least
+ *     agent attribution + any provenance boost. Reconciliation cost
+ *     scales ~3x but reconciliation IS the dedup layer — running it
+ *     more is the correct behavior for non-system_detected sources.
+ *     If cost becomes load-bearing, set TRELLIS_MEMORY_RECONCILER_MODEL
+ *     to a Haiku variant.
  */
-export const RECONCILER_RRF_GATE_THRESHOLD = 0.5;
+export const RECONCILER_RRF_GATE_THRESHOLD = 0.1;
 
 export function shouldRunReconciler({
   source,

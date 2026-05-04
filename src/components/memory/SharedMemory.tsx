@@ -5,9 +5,20 @@ import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
 import { MemoryProse } from "./MemoryProse";
 import { MemoryAgentFilter } from "./MemoryAgentFilter";
 import { MemorySearch } from "./MemorySearch";
-import { AgentLensStack } from "./AgentLensStack";
+import { AgentRollupCard, type RollupMemory } from "./AgentRollupCard";
 import type { ProvenanceProps } from "./MemoryProvenance";
 import type { AgentTemplate, TeamTemplate } from "@/lib/shared-types/team";
+
+interface AgentBundle {
+  agent: {
+    id: string;
+    name: string;
+    role: string;
+    archetype: string | null;
+  };
+  memories: RollupMemory[];
+  totalCount: number;
+}
 
 /**
  * /memory — the shared team memory surface.
@@ -53,6 +64,7 @@ export function SharedMemory() {
   const [agentFilter, setAgentFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [agentBundles, setAgentBundles] = useState<AgentBundle[]>([]);
   const hasInitiallyAnimated = useRef(false);
 
   // Fetch agents once on mount.
@@ -65,6 +77,25 @@ export function SharedMemory() {
       })
       .catch(() => {
         if (!cancelled) setAgents([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Fetch per-agent consolidated rollups once on mount. Used to render the
+  // AgentRollupCard above the team-wide list when an agent pill is selected.
+  // Tiny payload (5-10 agents × top 5 consolidated each); cheaper to cache
+  // client-side than re-fetch on every pill click.
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/memories/by-agent")
+      .then((r) => (r.ok ? r.json() : { agents: [] }))
+      .then((data: { agents: AgentBundle[] }) => {
+        if (!cancelled) setAgentBundles(data.agents ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setAgentBundles([]);
       });
     return () => {
       cancelled = true;
@@ -143,11 +174,6 @@ export function SharedMemory() {
         className="relative mx-auto px-6 pb-24 pt-12"
         style={{ maxWidth: "720px" }}
       >
-        {/* 2026-05-03 agent lens — sits at the top of the page above the
-            existing team-wide library. Self-fetches from /api/memories/by-agent
-            and renders nothing in 0-agent / 0-consolidated sparse states. */}
-        <AgentLensStack />
-
         <Hero
           total={total}
           addedThisWeek={countAddedThisWeek(memories)}
@@ -158,7 +184,7 @@ export function SharedMemory() {
 
         {!isEmpty && (showFilter || showSearch) && (
           <div
-            className="mb-10 mt-8 flex flex-wrap items-center gap-x-5 gap-y-3"
+            className="mb-6 mt-8 flex flex-wrap items-center gap-x-5 gap-y-3"
             role="region"
             aria-label="Lens and search"
           >
@@ -172,6 +198,45 @@ export function SharedMemory() {
             {showSearch && <MemorySearch onChange={setSearchQuery} />}
           </div>
         )}
+
+        {/* 2026-05-04 agent rollup — only when a pill is selected. Tucks
+            under the active pill via shared archetype color (top edge
+            brushstroke matches the pill's color sliver). */}
+        <AnimatePresence mode="wait">
+          {agentFilter &&
+            (() => {
+              const bundle = agentBundles.find((b) => b.agent.id === agentFilter);
+              if (bundle) {
+                return (
+                  <AgentRollupCard
+                    key={bundle.agent.id}
+                    agent={bundle.agent}
+                    memories={bundle.memories}
+                    totalCount={bundle.totalCount}
+                  />
+                );
+              }
+              // Selected agent not in bundles (e.g., 0 consolidated). Render
+              // the empty-state line via a lightweight inline bundle.
+              const agentMeta = agents.find((a) => a.id === agentFilter);
+              if (agentMeta) {
+                return (
+                  <AgentRollupCard
+                    key={`${agentMeta.id}-fallback`}
+                    agent={{
+                      id: agentMeta.id,
+                      name: agentMeta.name,
+                      role: agentMeta.role,
+                      archetype: agentMeta.archetype ?? null,
+                    }}
+                    memories={[]}
+                    totalCount={0}
+                  />
+                );
+              }
+              return null;
+            })()}
+        </AnimatePresence>
 
         {isEmpty ? (
           <EmptyState />

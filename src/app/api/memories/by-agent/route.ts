@@ -59,11 +59,12 @@ export async function GET(_req: NextRequest) {
       byAgent.set(agentId, list);
     }
 
-    // Build per-agent payload in team-roster order. Excludes the team lead
-    // because /memory's lens is about specialist mindshare; the team lead's
-    // memory is exposed via its own surfaces (PCP, team-wide list).
+    // Build per-agent payload in team-roster order. Includes the team lead —
+    // they accumulate consolidated rules too (e.g., user's preferred routing
+    // style, dispatch verbosity preferences). The /memory page's pill row
+    // already surfaces team lead in its filter strip; include them here so
+    // selecting their pill renders a rollup card.
     const agents = team.agents
-      .filter((a) => !a.isTeamLead)
       .map((agent) => {
         const memories = byAgent.get(agent.id) ?? [];
         return {

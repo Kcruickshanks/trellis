@@ -1233,7 +1233,6 @@ export function parseDecompositionToolCall(
   const rawTitle = typeof input.title === 'string' ? input.title.trim() : '';
   const title = rawTitle.length > 0 && rawTitle.length <= 120 ? rawTitle : undefined;
 
-  console.log('[decompose] Success:', briefs.length, 'briefs for agents:', briefs.map(b => b.agentName).join(', '), title ? `title="${title}"` : 'no title');
   return { kickoffMessage, briefs, title };
 }
 
@@ -1768,14 +1767,6 @@ export function parseTeamLeadDecision(
     console.warn('[team_lead_decision] route=dispatch but no valid briefs');
     return null;
   }
-
-  console.log(
-    '[team_lead_decision] Success:',
-    `route=${route}`,
-    `briefs=${dedupedBriefs.length}`,
-    `missingRole=${missingRole ?? 'none'}`,
-    title ? `title="${title}"` : 'no title',
-  );
 
   return { route, reasoning, briefs: dedupedBriefs, kickoffMessage, title, missingRole };
 }

@@ -301,6 +301,15 @@ export interface RunContext {
   workspaceDecompositionPreview: string | null;
   /** Query used for memory retrieval (usually the effective user message). */
   memoryQuery: string;
+  /**
+   * A1 (embed-once): `memoryQuery` embedded once in `loadRunContext`. The same
+   * text feeds all six retrieval call sites (route/direct/dispatch/team/
+   * review/synthesize), so embedding once and threading the vector turns 6
+   * Voyage calls per multi-wave run into 1. `null` when the embed failed —
+   * call sites then re-embed on demand (graceful-degrade preserved). The
+   * ~10-13 KB vector rides RunContext across step boundaries (fine).
+   */
+  memoryQueryVector: number[] | null;
   /** Snapshot of prior agent work for this conversation (follow-up routing). */
   priorWorkByAgent: Array<{ agentId: string; agentName: string; role: string; content: string; runStartedAt: string }>;
   /** Outputs from the prior failed run when retry-from-step. */
@@ -348,6 +357,25 @@ function toPriorWorkMap(
 }
 
 /**
+ * A1 (embed-once): decide whether a precomputed query vector is usable and
+ * should be reused instead of re-embedding. An empty array is truthy in JS
+ * but would search with a zero-dim embedding, so it must fall back to embed.
+ *
+ * Extracted as a PURE, import-free helper on purpose: it lets the embed-once
+ * reuse decision be unit-tested WITHOUT exporting `buildAgentMemoryContext`.
+ * That function references `memoryModule` (the `modules.ts` composition root,
+ * which transitively imports exa-js → node-fetch → `node:stream`); exporting
+ * it drags that whole graph into the WDK's `node:vm` workflow bundle, which
+ * has no `require` → "ReferenceError: require is not defined" at workflow init,
+ * failing EVERY run. Pure helpers carry no such imports, so they're safe to
+ * export. (Diagnostic: a non-zero `grep -c exa-js` in the built
+ * `.well-known/workflow/v1/flow/route.js` means something re-introduced this.)
+ */
+export function shouldReuseQueryVector(v: number[] | null | undefined): v is number[] {
+  return Array.isArray(v) && v.length > 0;
+}
+
+/**
  * Per-archetype memory block for a specialist dispatch. Uses
  * `selectMemoriesForAgent` under the hood with a pre-computed embedding so
  * archetype-specific type priorities apply. Projects scope via
@@ -365,8 +393,13 @@ async function buildAgentMemoryBlock(
   signal?: AbortSignal,
   /** 2026-05-03 auto-eval: forwarded so the captured event row links to the dispatch. */
   workflowRunId?: string,
+  /**
+   * A1 (embed-once): the query vector embedded once in `loadRunContext`. When
+   * present it's reused instead of re-embedding — see buildAgentMemoryContext.
+   */
+  precomputedVector?: number[] | null,
 ): Promise<string> {
-  return (await buildAgentMemoryContext(userId, projectId, query, archetype, signal, workflowRunId)).block;
+  return (await buildAgentMemoryContext(userId, projectId, query, archetype, signal, workflowRunId, precomputedVector)).block;
 }
 
 /**
@@ -392,11 +425,28 @@ async function buildAgentMemoryContext(
    * row. Every dispatch retrieval should pass it; ad-hoc utility callers may omit.
    */
   workflowRunId?: string,
+  /**
+   * A1 (embed-once): the query vector embedded once in `loadRunContext`'s
+   * parallel load. The same `memoryQuery` text feeds all six retrieval call
+   * sites, so embedding it once and reusing the vector turns 6 Voyage calls
+   * per multi-wave run into 1. When provided, `embedQuery` is skipped. When
+   * `null` (embed failed, or an ad-hoc caller didn't precompute), we fall
+   * back to embedding here — the graceful-degrade contract is preserved.
+   * `embedding_latency_ms` is 0 on reuse (auto-eval reads this).
+   */
+  precomputedVector?: number[] | null,
 ): Promise<{ block: string; memories: ScoredMemory[] }> {
   try {
-    const embedStartedAt = Date.now();
-    const queryVector = await memoryModule.embedQuery(query, signal);
-    const embeddingLatencyMs = Date.now() - embedStartedAt;
+    let queryVector: number[];
+    let embeddingLatencyMs: number;
+    if (shouldReuseQueryVector(precomputedVector)) {
+      queryVector = precomputedVector;
+      embeddingLatencyMs = 0;
+    } else {
+      const embedStartedAt = Date.now();
+      queryVector = await memoryModule.embedQuery(query, signal);
+      embeddingLatencyMs = Date.now() - embedStartedAt;
+    }
     const memories = await selectMemoriesForAgent(
       memoryModule,
       userId,
@@ -578,12 +628,30 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
           .catch(() => null)
       : Promise.resolve(null);
 
+  // A1 (embed-once): embed the memory query a single time here, riding the
+  // same parallel load as the DB reads (so it's off the routing critical
+  // path). `effectiveMessage` is already finalized above (the resume branch
+  // runs before this). `withStepAbort` gives the Voyage fetch a cancellation
+  // signal that aborts on scope exit; on any failure we null the vector and
+  // the six retrieval call sites fall back to embedding on demand — the same
+  // graceful-degrade contract buildAgentMemoryContext already honored.
+  const memoryQueryVectorPromise: Promise<number[] | null> = withStepAbort((signal) =>
+    memoryModule.embedQuery(effectiveMessage, signal),
+  ).catch((err) => {
+    console.warn(
+      "[wdk.loadRunContext] memory query embed failed — retrieval will re-embed per call site:",
+      err instanceof Error ? err.message : err,
+    );
+    return null;
+  });
+
   const [
     allSections,
     explicitActiveRun,
     storedMessages,
     resumeContinuityRun,
     naturalFollowupRun,
+    memoryQueryVector,
   ] = await Promise.all([
     contextProfileModule.getAllSections(input.userId),
     input.activeRunId
@@ -596,6 +664,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
       .catch(() => [] as Array<{ id: string; role: string; content: string; agentId: string | null; createdAt: Date }>),
     resumeContinuityPromise,
     naturalFollowupPromise,
+    memoryQueryVectorPromise,
   ]);
 
   // Precedence: explicit user pin > resume continuity > natural follow-up.
@@ -673,6 +742,7 @@ export async function loadRunContext(input: OrchestratorWorkflowInput): Promise<
     workspaceHandoffBlock,
     workspaceDecompositionPreview,
     memoryQuery: effectiveMessage,
+    memoryQueryVector,
     priorWorkByAgent,
     priorRunOutputs,
     executionMode: input.executionMode,
@@ -763,6 +833,7 @@ export async function decideRoute(
     "team_lead",
     signal,
     input.trellisRunId,
+    context.memoryQueryVector,
   );
 
   const handoff = assembleTeamLeadDecision(
@@ -1007,6 +1078,7 @@ export async function streamDirectAnswerStep(
     "team_lead",
     signal,
     input.trellisRunId,
+    context.memoryQueryVector,
   );
 
   const handoff = assembleDirectHandoff(
@@ -1142,6 +1214,7 @@ export async function dispatchSpecialistStep(
     agent.archetype ?? "custom",
     signal,
     input.trellisRunId,
+    context.memoryQueryVector,
   );
   const memoryBlock = memCtx.block;
 
@@ -1660,6 +1733,7 @@ export async function dispatchSpecialistTeamStep(
               agent.archetype ?? "custom",
               signal,
               input.trellisRunId,
+              context.memoryQueryVector,
             );
             const memoryBlock = memCtx.block;
 
@@ -2333,6 +2407,7 @@ export async function reviewOutputsStep(
     "team_lead",
     signal,
     input.trellisRunId,
+    context.memoryQueryVector,
   );
 
   const handoff = assembleReviewHandoff(
@@ -2614,6 +2689,7 @@ export async function synthesizeStep(
     "team_lead",
     signal,
     input.trellisRunId,
+    context.memoryQueryVector,
   );
 
   const agentOutputs = toAgentOutputs(outputs);

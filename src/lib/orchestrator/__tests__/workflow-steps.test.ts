@@ -31,6 +31,7 @@ import {
   buildToolUsageSummary,
   buildFailureBlurbs,
   sanitizeFailureReason,
+  shouldReuseQueryVector,
 } from "../workflow-steps";
 import type { SpecialistDispatchResult } from "../workflow-steps";
 import type { TaskBrief } from "../types";
@@ -452,5 +453,30 @@ describe("workflow.ts — workspace_open ordering (Kyle 2026-04-26 task-cards-bl
     expect(persistBriefsIdx).toBeGreaterThan(0);
     // Order assertion — this is the regression guard.
     expect(workspaceOpenIdx).toBeLessThan(persistBriefsIdx);
+  });
+});
+
+// A1 (embed-once): loadRunContext embeds the memory query ONCE per run and
+// threads the vector to all six retrieval call sites via
+// `context.memoryQueryVector`; buildAgentMemoryContext reuses it instead of
+// re-embedding. The reuse DECISION is this pure helper — tested directly so
+// buildAgentMemoryContext stays un-exported (exporting it would drag the
+// modules.ts composition root -> exa-js into the WDK vm bundle and break every
+// run). The full retrieval path is validated via preview, per this file header.
+describe("shouldReuseQueryVector — embed-once reuse decision (A1)", () => {
+  it("reuses a real precomputed vector", () => {
+    expect(shouldReuseQueryVector(new Array(1024).fill(0.42))).toBe(true);
+  });
+
+  it("re-embeds when the vector is null (embed failed or not precomputed)", () => {
+    expect(shouldReuseQueryVector(null)).toBe(false);
+  });
+
+  it("re-embeds when the vector is undefined (ad-hoc caller)", () => {
+    expect(shouldReuseQueryVector(undefined)).toBe(false);
+  });
+
+  it("re-embeds on an empty array — truthy in JS, but searching with it is junk", () => {
+    expect(shouldReuseQueryVector([])).toBe(false);
   });
 });

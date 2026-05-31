@@ -454,17 +454,11 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
       // pill reflects the final state without requiring a refresh. See
       // `realtime-reconnect-decision.ts` for the full rationale.
       if (isTerminalRunStatus(newStatus)) {
-        console.log(
-          `[chat.realtime] workflow_runs change: runId=${runId.slice(0, 8)} status=${newStatus} — terminal, skipping reconnect (the run is over, server has no more events to stream)`,
-        );
         setIsLoading(false);
         usePanelStore.getState().updateRunSummary(runId, { status: newStatus });
         return;
       }
 
-      console.log(
-        `[chat.realtime] workflow_runs change: runId=${runId.slice(0, 8)} status=${newStatus} — triggering reconnect`,
-      );
       const lastIdx = restoreWdkCursor(runId, lastWdkIdxByRunRef.current);
       const startIdx = lastIdx !== undefined ? lastIdx + 1 : 0;
       // startTrackedReconnect handles the cancel-then-open sequence so this
@@ -692,9 +686,6 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
               // fire mid-stream, when the tab's lastAppliedWdkIdx is live.
               // Only the mount path has the DB-lag asymmetry.
               const resumeIdx = 0;
-              console.log(
-                `[chat.mount-reconnect] latest run ${latestRun.id.slice(0, 8)} still running — opening live stream startIndex=${resumeIdx} (CS-F3 full replay)`,
-              );
               reconnectCleanup = startTrackedReconnect(
                 latestRun.id,
                 resumeIdx,
@@ -734,17 +725,10 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
                   (r) => r.gapArchetype && teamArchetypes.has(r.gapArchetype.toLowerCase().trim()),
                 );
                 if (resumable) {
-                  console.log(
-                    `[chat] mount: DB-backed resume — found awaiting_gap run ${resumable.id.slice(0, 8)} matching team archetype "${resumable.gapArchetype}" — triggering ResumeBanner`,
-                  );
                   // Functional form: only set if still null. If the URL-based
                   // read effect already populated resumeRunId, this is a
                   // no-op and we avoid double-firing the POST.
                   setResumeRunId((prev) => prev ?? resumable.id);
-                } else {
-                  console.log(
-                    `[chat] mount: ${awaitingGap.length} awaiting_gap run(s) found but no current team archetype matches — user hasn't created the right agent yet`,
-                  );
                 }
               }
             } catch (err) {
@@ -1112,14 +1096,7 @@ export function ChatPanel({ conversationId, onConversationCreated }: ChatPanelPr
   // no resume is pending.
   useEffect(() => {
     if (introSentRef.current) return;
-    // Auto-resume chain telemetry — pairs with [interview] finalized: log.
-    // Expected pattern on a successful gap-fill auto-resume:
-    //   [interview] finalized: ... resumeEmitted=true runId=<X>
-    //   [chat] intro effect: resume=<X> skipped=true
-    // If you see "resume=none skipped=false", the URL param didn't make it
-    // across — the upstream chain broke.
     const resumeParam = searchParams.get("resume");
-    console.log(`[chat] intro effect: resume=${resumeParam ?? "none"} skipped=${!!resumeParam}`);
     if (resumeParam) return;
 
     async function checkForNewAgents() {

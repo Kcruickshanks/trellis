@@ -1,10 +1,23 @@
 "use client";
 
 import { type ReactNode } from "react";
+import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { Sidebar } from "./Sidebar";
-import { WorkspacePanel } from "@/components/workspace/WorkspacePanel";
+
+// A2 (bundle): the workspace panel only renders on /chat and /project/*, but
+// SidebarLayout wraps EVERY page — so a static import dragged the panel's tree
+// (TaskPanel, SpecialistTabContent → react-markdown, framer-motion) into the
+// initial JS of team/settings/memory too. Lazy-loading splits it into its own
+// chunk fetched only when the panel actually mounts, and defers it behind the
+// message stream on /chat. ssr:false because it's purely client interactive
+// (Zustand panel-store, window/document drag handlers); loading:null avoids a
+// layout-shift placeholder since the panel animates from width:0 anyway.
+const WorkspacePanel = dynamic(
+  () => import("@/components/workspace/WorkspacePanel").then((m) => m.WorkspacePanel),
+  { ssr: false, loading: () => null },
+);
 
 interface SidebarLayoutProps {
   children: ReactNode;

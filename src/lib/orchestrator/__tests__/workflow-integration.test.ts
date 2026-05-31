@@ -164,6 +164,7 @@ function makeContext(overrides: Partial<RunContext> = {}): RunContext {
     workspaceHandoffBlock: null,
     workspaceDecompositionPreview: null,
     memoryQuery: "Test user message",
+    memoryQueryVector: null,
     priorWorkByAgent: [],
     priorRunOutputs: [],
     executionMode: "auto",

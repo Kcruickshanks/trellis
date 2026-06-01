@@ -27,6 +27,7 @@ import type { MessageBubbleMsg } from "./MessageBubble";
 import { usePanelStore } from "@/stores/panel-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { uuid } from "@/lib/uuid";
+import { computeRevealCount } from "./stream-reveal";
 
 type Message = MessageBubbleMsg;
 
@@ -109,7 +110,19 @@ function friendlyError(message: string): string {
 export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
   let currentAgentId: string | null = null;
   let accumulated = "";
-  let flushTimer: ReturnType<typeof setInterval> | null = null;
+  // B1: adaptive requestAnimationFrame reveal replaces the old fixed 80ms
+  // setInterval flush. `accumulated` is the full network buffer; `revealed`
+  // is how many of its characters we've written into the team-lead bubble so
+  // far. The rAF loop advances `revealed` toward `accumulated.length` at a
+  // backlog-scaled rate (stream-reveal.ts) so bursty SSE reads as smooth flow
+  // instead of landing in 80ms steps.
+  let revealed = 0;
+  let rafId: number | null = null;
+  let lastFrameTs: number | null = null;
+  // Specialist + parallel tab writes keep the original ~80ms cadence (they
+  // render in the side panel and don't need per-frame smoothing); this stamp
+  // gates them inside the shared rAF loop instead of a second timer.
+  let lastSpecialistFlushTs = 0;
   const parallelAccumulated = new Map<string, string>();
   let currentSpecialistAgentId: string | null = null;
   let currentRunId: string | null = deps.initialRunId ?? null;
@@ -137,46 +150,107 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
     }
   };
 
-  const startFlushing = () => {
-    if (flushTimer) return;
-    flushTimer = setInterval(() => {
-      if (currentAgentId) {
-        const snapshot = accumulated;
-        const id = currentAgentId;
-        deps.setMessages((prev) =>
-          prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: true } : m)),
+  // ~80ms cadence for the side-panel specialist/parallel tab writes, gated
+  // inside the rAF loop so there's a single timer mechanism.
+  const SPECIALIST_FLUSH_MS = 80;
+
+  // Write the specialist + parallel tab content (full snapshot). The panel
+  // store's monotonic content guard makes the empty-buffer write a no-op for
+  // WDK specialists (their text flows through appendSpecialistText), so this
+  // only materially drives the legacy sequential / parallel paths.
+  const flushSpecialistTabs = () => {
+    if (currentSpecialistAgentId && currentRunId) {
+      usePanelStore
+        .getState()
+        .updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);
+    }
+    if (parallelAccumulated.size > 0 && currentRunId) {
+      const store = usePanelStore.getState();
+      for (const [name, content] of parallelAccumulated) {
+        const tab = store.specialistTabs.find(
+          (t) => t.agentName === name && t.runId === currentRunId,
         );
+        if (tab) store.updateSpecialistTabContent(currentRunId, tab.agentId, content);
       }
-      if (currentSpecialistAgentId && currentRunId) {
-        usePanelStore.getState().updateSpecialistTabContent(
-          currentRunId,
-          currentSpecialistAgentId,
-          accumulated,
-        );
-      }
-      if (parallelAccumulated.size > 0 && currentRunId) {
-        const store = usePanelStore.getState();
-        for (const [name, content] of parallelAccumulated) {
-          const tab = store.specialistTabs.find(
-            (t) => t.agentName === name && t.runId === currentRunId,
-          );
-          if (tab) store.updateSpecialistTabContent(currentRunId, tab.agentId, content);
-        }
-      }
-    }, 80);
+    }
   };
 
-  const stopFlushing = (id: string) => {
-    if (flushTimer) {
-      clearInterval(flushTimer);
-      flushTimer = null;
+  // Write the currently-revealed prefix of the team-lead bubble.
+  const writeRevealedBubble = () => {
+    if (!currentAgentId) return;
+    const id = currentAgentId;
+    const visible = accumulated.slice(0, revealed);
+    deps.setMessages((prev) =>
+      prev.map((m) => (m.id === id ? { ...m, content: visible, isStreaming: true } : m)),
+    );
+  };
+
+  const frame = (ts: number) => {
+    rafId = null;
+    const delta = lastFrameTs === null ? 16 : ts - lastFrameTs;
+    lastFrameTs = ts;
+
+    // Team-lead bubble: advance the reveal toward the full buffer.
+    if (currentAgentId) {
+      const backlog = accumulated.length - revealed;
+      if (backlog > 0) {
+        revealed += computeRevealCount(backlog, delta);
+        writeRevealedBubble();
+      }
     }
+
+    // Specialist / parallel tabs: full snapshot on the original ~80ms cadence.
+    if (ts - lastSpecialistFlushTs >= SPECIALIST_FLUSH_MS) {
+      lastSpecialistFlushTs = ts;
+      flushSpecialistTabs();
+    }
+
+    // Self-terminate when there's nothing left to drive — re-armed by the
+    // next startFlushing() on agent_start. Normal flow stops the loop via
+    // stopRaf at agent_done / stream-end; this is the safety net that keeps a
+    // stream erroring out before its cleanup from leaving the loop spinning.
+    if (!currentAgentId && !currentSpecialistAgentId && parallelAccumulated.size === 0) {
+      return;
+    }
+    scheduleFrame();
+  };
+
+  const scheduleFrame = () => {
+    if (rafId !== null) return;
+    // SSR / Node test environment: rAF is unavailable. Skip the loop entirely;
+    // content still lands via the snap-to-full in stopFlushing / agent_done /
+    // cleanupAtStreamEnd, so non-DOM callers (and the Node unit tests) behave
+    // exactly as before — text is written in full at stream end.
+    if (typeof requestAnimationFrame === "undefined") return;
+    rafId = requestAnimationFrame(frame);
+  };
+
+  const stopRaf = () => {
+    if (rafId !== null && typeof cancelAnimationFrame !== "undefined") {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+    lastFrameTs = null;
+  };
+
+  // Begin (or continue) the reveal loop. Kept named startFlushing for
+  // continuity with the agent_start call sites that kick it off.
+  const startFlushing = () => {
+    scheduleFrame();
+  };
+
+  // Stop the loop and SNAP the bubble to its full content. Called on
+  // agent_done / error / stream-end — the terminal snap that stops a slow
+  // crawler from trailing a model that already finished.
+  const stopFlushing = (id: string) => {
+    stopRaf();
     if (id) {
       const snapshot = accumulated;
       deps.setMessages((prev) =>
         prev.map((m) => (m.id === id ? { ...m, content: snapshot, isStreaming: false } : m)),
       );
       accumulated = "";
+      revealed = 0;
     }
   };
 
@@ -416,15 +490,13 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           stopFlushing(currentAgentId);
         }
         if (currentSpecialistAgentId && currentRunId) {
-          if (flushTimer) {
-            clearInterval(flushTimer);
-            flushTimer = null;
-          }
+          stopRaf();
           usePanelStore
             .getState()
             .updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);
           currentSpecialistAgentId = null;
           accumulated = "";
+          revealed = 0;
         }
         deps.setHasStartedResponse(true);
         const isSpecialist = json.role !== "Team Lead" && json.role !== "Assistant";
@@ -434,6 +506,7 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           currentAgentId = null;
           currentSpecialistAgentId = json.agentId as string;
           accumulated = "";
+          revealed = 0;
           const store = usePanelStore.getState();
           const briefInfo = store.briefs.find((b) => b.agentId === json.agentId);
           store.addSpecialistTab({
@@ -465,6 +538,7 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           const newId = messageId ?? uuid();
           currentAgentId = newId;
           accumulated = "";
+          revealed = 0;
           deps.setMessages((prev) => {
             if (messageId && prev.some((m) => m.id === messageId)) {
               // Bubble already created by an earlier/concurrent stream.
@@ -506,24 +580,20 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
           // both routing identifiers happened to be set (defensive; shouldn't
           // happen in the WDK path post-Commit 2).
           if (currentSpecialistAgentId === doneAgentId) {
-            if (flushTimer) {
-              clearInterval(flushTimer);
-              flushTimer = null;
-            }
+            stopRaf();
             currentSpecialistAgentId = null;
             accumulated = "";
+            revealed = 0;
           }
         } else if (currentSpecialistAgentId && doneRunId) {
           // Legacy fallback: no event.agentId, close via closure state.
-          if (flushTimer) {
-            clearInterval(flushTimer);
-            flushTimer = null;
-          }
+          stopRaf();
           const store = usePanelStore.getState();
           store.updateSpecialistTabContent(doneRunId, currentSpecialistAgentId, accumulated);
           store.setSpecialistTabDone(doneRunId, currentSpecialistAgentId);
           currentSpecialistAgentId = null;
           accumulated = "";
+          revealed = 0;
         }
         deps.setMessages((prev) =>
           prev.map((m) =>
@@ -558,9 +628,9 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
         // fresh processor had no currentSpecialistAgentId to route to.
         //
         // Team-lead text events carry messageId (not agentId) and flow through
-        // the legacy `accumulated` + flushTimer path, which is keyed on the
-        // bubble's id in setMessages (that id is what messageId maps to via
-        // agent_start's dedup reducer). Only specialist text takes the new path.
+        // the `accumulated` + rAF-reveal path, which is keyed on the bubble's
+        // id in setMessages (that id is what messageId maps to via agent_start's
+        // dedup reducer). Only specialist text takes the new path.
         const textAgentId = json.agentId as string | undefined;
         const textRunId = (json.runId as string | undefined) ?? currentRunId;
         const textWdkIdx = typeof json._wdkIdx === "number" ? json._wdkIdx : undefined;
@@ -570,8 +640,8 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
             .appendSpecialistText(textRunId, textAgentId, json.content as string, textWdkIdx);
         } else {
           // Legacy path (handleMessage generator emits text without agentId):
-          // append to closure buffer; flushTimer writes to the current
-          // specialist tab every 80ms.
+          // append to closure buffer; the rAF loop writes to the current
+          // specialist tab on the ~80ms cadence.
           accumulated += json.content as string;
         }
       } else if (json.type === "error") {
@@ -780,10 +850,7 @@ export function createSseProcessor(deps: SseProcessorDeps): SseProcessor {
         currentAgentId = null;
       }
       if (currentSpecialistAgentId && currentRunId) {
-        if (flushTimer) {
-          clearInterval(flushTimer);
-          flushTimer = null;
-        }
+        stopRaf();
         usePanelStore
           .getState()
           .updateSpecialistTabContent(currentRunId, currentSpecialistAgentId, accumulated);

@@ -1,11 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import Markdown from "react-markdown";
 import { toast } from "sonner";
 import { usePanelStore, type ToolActivity, type SourceUrl } from "@/stores/panel-store";
 import { ARCHETYPES } from "@/lib/agent-management/archetypes";
-import { remarkPlugins, markdownComponents } from "@/components/chat/markdown-config";
+import { MemoizedMarkdown } from "@/components/chat/markdown-config";
 import { MemoryAppliedPassage } from "./memory/MemoryAppliedPassage";
 
 /* ── Tool display config ──────────────────────────────────────────── */
@@ -472,9 +471,7 @@ export function SpecialistTabContent() {
         />
         {activeTab.content ? (
           <div className="prose prose-sm max-w-none text-text-primary streaming-content">
-            <Markdown remarkPlugins={remarkPlugins} components={markdownComponents}>
-              {activeTab.content}
-            </Markdown>
+            <MemoizedMarkdown content={activeTab.content} />
             {isRunning && (
               <span className="inline-block w-[5px] h-[1.1em] ml-0.5 bg-accent-primary/60 animate-pulse rounded-sm align-text-bottom" />
             )}

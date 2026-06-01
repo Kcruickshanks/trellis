@@ -1,5 +1,8 @@
+import { memo } from "react";
+import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
+import { splitMarkdownBlocks } from "./markdown-blocks";
 
 // Shared markdown rendering config — used by MessageBubble and SpecialistTabContent
 export const remarkPlugins = [remarkGfm];
@@ -77,3 +80,42 @@ export const markdownComponents: Components = {
     <td className="px-3 py-2 border-t border-border-subtle" {...props}>{children}</td>
   ),
 };
+
+/**
+ * A single markdown block, memoized by its raw content. While a message
+ * streams, every completed block (all but the growing tail) has byte-stable
+ * content, so React.memo skips re-parsing it on each animation frame — only
+ * the tail re-parses. This is what keeps the adaptive reveal (B1) from janking
+ * on long outputs.
+ */
+const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string }) {
+  return (
+    <Markdown remarkPlugins={remarkPlugins} components={markdownComponents}>
+      {content}
+    </Markdown>
+  );
+});
+
+/**
+ * Block-memoized markdown renderer (B2). Drop-in for
+ * `<Markdown remarkPlugins={remarkPlugins} components={markdownComponents}>`
+ * that splits the document into top-level blocks and renders each through a
+ * memoized <Markdown>. A streaming document re-parses only its final (growing)
+ * block per frame instead of the whole thing, while keeping identical styling
+ * (same shared plugins + components).
+ */
+export function MemoizedMarkdown({ content }: { content: string }) {
+  const blocks = splitMarkdownBlocks(content);
+  return (
+    <>
+      {/* Index keys are correct here: the stream is append-only, so a given
+          index always maps to the same logical block — only the final (tail)
+          block's content changes as it grows, then freezes when the next block
+          starts. A content-derived key would be WRONG: it would remount the
+          growing tail every frame, defeating the per-block memo. */}
+      {blocks.map((block, i) => (
+        <MarkdownBlock key={i} content={block} />
+      ))}
+    </>
+  );
+}

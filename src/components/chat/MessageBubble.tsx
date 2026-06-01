@@ -2,8 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
-import Markdown from "react-markdown";
-import { remarkPlugins, markdownComponents } from "./markdown-config";
+import { MemoizedMarkdown } from "./markdown-config";
 import { usePanelStore } from "@/stores/panel-store";
 
 const CREATE_AGENT_MARKER = "[CREATE_AGENT]";
@@ -202,9 +201,7 @@ function StyledMarkdown({ content, isStreaming }: { content: string; isStreaming
                   prose-headings:font-display prose-a:text-accent-primary
                   ${isStreaming ? "streaming-content" : ""}`}
     >
-      <Markdown remarkPlugins={remarkPlugins} components={markdownComponents}>
-        {content}
-      </Markdown>
+      <MemoizedMarkdown content={content} />
       {isStreaming && (
         <span
           className="inline-block w-[5px] h-[1.1em] ml-0.5 bg-accent-primary/60 animate-pulse rounded-sm align-text-bottom"
